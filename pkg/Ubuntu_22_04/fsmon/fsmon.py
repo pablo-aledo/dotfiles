@@ -31,7 +31,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from fuse import FUSE, FuseOSError, Operations
+try:
+    from fuse import FUSE, FuseOSError, Operations
+except ImportError:  # permite reutilizar la UI y el servidor sin fusepy (heapmon.py)
+    FUSE = FuseOSError = None
+    Operations = object
 
 
 # --------------------------------------------------------------------------
@@ -284,7 +288,7 @@ class MonFS(Operations):
 # --------------------------------------------------------------------------
 # Servidor HTTP
 # --------------------------------------------------------------------------
-def make_handler(mon, scanner, source):
+def make_handler(mon, scanner, source, page=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -305,7 +309,7 @@ def make_handler(mon, scanner, source):
         def do_GET(self):
             u = urlparse(self.path)
             if u.path == '/':
-                self._send(PAGE, 'text/html; charset=utf-8')
+                self._send(page or PAGE, 'text/html; charset=utf-8')
             elif u.path == '/api/config':
                 self._send(json.dumps({'S': mon.S, 'decay': mon.decay, 'source': source}))
             elif u.path == '/api/activity':
@@ -331,7 +335,7 @@ def make_handler(mon, scanner, source):
                 body = {}
             if u.path == '/api/config':
                 s = int(body.get('sector_size', 0))
-                if s >= 512:
+                if s >= getattr(mon, 'min_sector', 512):
                     mon.set_sector_size(s)
                     scanner.bump()
                     self._send('{"ok":true}')
@@ -412,7 +416,7 @@ function squarify(items,x,y,w,h,emit){
 }
 
 function gridFor(f){
-  const nCells=Math.max(1,Math.ceil(f.size/cfg.S));
+  const a0=f.addr||0, nCells=Math.max(1,Math.floor((a0+f.size-1)/cfg.S)-Math.floor(a0/cfg.S)+1);
   const cap=Math.max(1,Math.floor(f.w*f.h/(MINCELL*MINCELL)));
   const g=Math.ceil(nCells/cap), n=Math.ceil(nCells/g);
   const cellpx=Math.max(MINCELL,Math.sqrt(f.w*f.h/n));
@@ -432,7 +436,7 @@ function rootLayout(){
   squarify(tree.c.slice().sort((a,b)=>b.s-a.s),cx,cy,cw,ch,(k,rx,ry,rw,rh)=>{
     if(k.c){ if(rw>=MINPX*2&&rh>=HEAD+MINPX) place2(k,k.n,rx,ry,rw,rh,1); }
     else if(rw>=1&&rh>=1){
-      const f={path:k.n,name:k.n,size:k.s,x:rx,y:ry,w:rw,h:rh}; f.grid=gridFor(f);
+      const f={path:k.n,name:k.n,size:k.s,addr:k.a||0,x:rx,y:ry,w:rw,h:rh}; f.grid=gridFor(f);
       files.push(f); fileMap.set(f.path,f);
     }
   });
@@ -445,7 +449,7 @@ function place2(node,path,x,y,w,h,depth){
     const p=path+'/'+k.n;
     if(k.c){ if(rw>=MINPX*2&&rh>=HEAD+MINPX) place2(k,p,rx,ry,rw,rh,depth+1); }
     else if(rw>=1&&rh>=1){
-      const f={path:p,name:k.n,size:k.s,x:rx,y:ry,w:rw,h:rh}; f.grid=gridFor(f);
+      const f={path:p,name:k.n,size:k.s,addr:k.a||0,x:rx,y:ry,w:rw,h:rh}; f.grid=gridFor(f);
       files.push(f); fileMap.set(p,f);
     }
   });
@@ -513,7 +517,8 @@ cv.addEventListener('mousemove',ev=>{
       hover=f; const g=f.grid;
       const col=Math.min(g.cols-1,Math.floor((x-f.x)/g.cw)), row=Math.min(g.rows-1,Math.floor((y-f.y)/g.ch));
       const s0=(row*g.cols+col)*g.g, s1=s0+g.g-1;
-      hoverTxt='/'+f.path+' · '+fmt(f.size)+' · sector '+(g.g>1?s0+'–'+s1:s0)+' (offset '+s0*cfg.S+')';
+      const a0=f.addr||0, off=Math.max(0,(Math.floor(a0/cfg.S)+s0)*cfg.S-a0);
+      hoverTxt='/'+f.path+' · '+fmt(f.size)+(a0?' · 0x'+a0.toString(16):'')+' · sector '+(g.g>1?s0+'–'+s1:s0)+' (offset '+off+')';
       break;
     }
   }
@@ -586,6 +591,8 @@ def main():
     ap.add_argument('--no-direct-io', action='store_true', help='no usar direct_io (permite page cache y mmap)')
     ap.add_argument('--allow-other', action='store_true')
     args = ap.parse_args()
+    if FUSE is None:
+        sys.exit('error: falta fusepy (pip install fusepy)')
 
     source = os.path.abspath(args.source)
     mnt = os.path.abspath(args.mountpoint)
