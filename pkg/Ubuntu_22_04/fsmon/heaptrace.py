@@ -21,6 +21,8 @@ cargas de trabajo pequeñas.
 Uso:
     ./heaptrace.py [opciones] -- ./mi_programa args...
     # abrir http://127.0.0.1:8767
+    ./heaptrace.py --record traza.jsonl.gz -- ./mi_programa args...
+    ./heapmon.py --replay traza.jsonl.gz      # las grabaciones se reproducen con heapmon.py
 """
 import argparse
 import os
@@ -73,7 +75,9 @@ def main():
         sys.exit('error: valgrind no está instalado (apt install valgrind)')
 
     model = heapmon.HeapModel(max(fsmon.parse_size(args.sector_size), 8), args.decay,
-                              args.retention, min_sector=8)
+                              args.retention, min_sector=8, tick=0.1, history=args.history)
+    model.title = 'heaptrace'
+    model.auto_tick = True      # no hay ciclos de muestreo: los accesos se agrupan en muestras de 0,1 s
     tree = heapmon.TreeBuilder(model, args.max_objects)
     tree.start()
     so = heapmon.build_shim()
@@ -84,10 +88,12 @@ def main():
     proc, rfd = heapmon.launch_target(cmd, so, args, wrapper=wrapper, sync=True, extra_fds=[log_w],
                                          target=os.path.basename(cmd[0]))
     os.close(log_w)
+    if args.record:
+        model.start_recording(args.record, 'heaptrace', cmd)
     heapmon.ShimReader(rfd, model, proc.pid).start()
     LackeyReader(log_r, model).start()
     heapmon.start_ui(model, tree, args.host, args.port, 'valgrind lackey: ' + ' '.join(cmd))
-    heapmon.wait_forever(proc)
+    heapmon.wait_forever(proc, model)
 
 
 if __name__ == '__main__':
