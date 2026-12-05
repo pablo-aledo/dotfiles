@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """PHRASE BREATHING — Fraseo consciente de frases para MIDI.
+orchestral_music_course
 
 Aplica, frase por frase:
   * diminuendo de velocidad hacia el final de cada frase (matiz),

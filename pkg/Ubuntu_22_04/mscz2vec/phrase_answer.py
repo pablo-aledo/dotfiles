@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """PHRASE ANSWER — 'Repeat, Change, Breathe' como herramienta.
+orchestral_music_course
 
 Toma una frase corta (p. ej. 4 compases), la copia para formar un periodo
 (p. ej. 8 compases) y modifica SOLO el ultimo compas de la melodia copiada,

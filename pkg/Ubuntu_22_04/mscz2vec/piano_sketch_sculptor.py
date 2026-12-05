@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """PIANO SKETCH SCULPTOR — Glue: acordes (+ melodia) -> boceto de piano.
+orchestral_music_course
 
 Encadena herramientas de la suite para producir un boceto de piano a partir
 de una progresion de acordes y, opcionalmente, una melodia:

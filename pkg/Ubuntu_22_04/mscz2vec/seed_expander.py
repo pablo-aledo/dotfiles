@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """SEED EXPANDER — Convierte una semilla corta en un periodo de 8/16 compases.
+orchestral_music_course
 
 Mantiene la semilla LITERAL en la primera mitad (idea reconocible) y la repite
 en la segunda aplicando UNA transformacion, como pide el ejercicio
