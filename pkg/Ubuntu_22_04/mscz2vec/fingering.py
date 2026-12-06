@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 fingering.py — Generador automático de digitación pianística a partir de MIDI
-(versión 6: modo acordes con consistencia por forma y armonía).
+(versión 7: modelo postural, cruces de pulgar y acoplamiento acordes ↔ sueltas).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -41,6 +41,19 @@ acordes opcional (--chord-mode) que fomenta digitaciones consistentes:
     completa (num/den); en v3 un 6/8 se interpretaba como 6 negras por compás.
   - Sin --chord-mode, --bass-prior, --tie-gestures ni --chord-report el
     comportamiento es el de v3.
+
+Novedades de v7 (corrigen digitaciones malas con música lenta y con acompañamientos):
+  - El coste era solo velocidad de dedo: con notas largas o acordes cómodos todas las
+    digitaciones costaban ~0 y decidía el orden de enumeración (tríadas 1-2-3, pulgar bajo
+    el índice, 2-1-2-1 en notas lentas). Ahora los acordes puntúan su postura (separación
+    natural de cada par de dedos → tríadas 1-3-5) y las sueltas penalizan el cruce del
+    pulgar según el dedo, el mismo dedo en notas distintas y cambiar de dedo en una nota
+    repetida.
+  - Acordes y notas sueltas se digitaban en pasadas independientes (bajo con 1-2-3 y el
+    acorde siguiente con 2-1). Ahora cada acorde y las sueltas que lo rodean (2 a cada lado)
+    se optimizan juntos (Viterbi exacto); la melodía aislada actúa como preferencia, más
+    fuerte cuanto más «línea melódica» es la nota. El bajo de acompañamiento sale con 5.
+  - --legacy reproduce exactamente el resultado de v6.
 
 Rendimiento (novedad de v6 respecto a v5): optimize_seq usa ramificación y poda
 con coste incremental (cotas exactas, todos los términos del coste son >= 0).
@@ -104,6 +117,8 @@ Opciones
                          enorme fuerza el enlace siempre).
     --chord-report       Informe: acorde por compás con margen y gestos repetidos
                          por mano con sus digitaciones. Por sí solo no cambia dedos.
+    --legacy             Modelo de v6 (sin postura de acordes, sin costes de cruce del pulgar
+                         y sin acoplar acordes y notas sueltas).
     --cost-alert X       Umbral relativo (0.5 = +50%) a partir del cual se avisa
                          (⚠) de que un compás cambiado cuesta más que con la
                          digitación agnóstica; además debe superar el 25% del
@@ -137,6 +152,7 @@ midi           file  io=in ext=mid required  # Ruta al fichero MIDI
 --chord-runs   bool  default=false  # Compara también las escaladas (≥3 notas estrictamente…
 --chord-report bool  default=false  # Informe: acorde por compás con margen y gestos repetidos por…
 --cost-alert   float default=0.5 min=0  # Umbral relativo (0.5 = +50%) a partir del cual se avisa…
+--legacy       bool  default=false  # Reproduce el modelo de v6 (sin postura, cruces ni acoplamiento)
 --tie-gestures bool  default=false  # Enlaza la digitación de los compases con exactamente el mismo…
 --tie-tol      float default=0.5 min=0  # Con --tie-gestures: máximo aumento relativo de coste…
 --json         file  io=out ext=json  # Exportar resultado a JSON
@@ -245,6 +261,10 @@ class INote:
     is_bass: bool      = False     # bajo del compás (MI, prior de bajo)
     prior_pen: list    = field(default_factory=list)  # penalización del prior por dedo 1..5
     tie_pen: list      = field(default_factory=list)  # dedo obligatorio (enlace de gestos)
+    ctx_pen: list      = field(default_factory=list)  # dedo fijado por el acoplamiento acordes↔sueltas
+    mel_f: int         = 0         # dedo de la suelta digitada sola (preferencia del acoplamiento)
+    mel_w: float       = 1.0       # peso de esa preferencia (mayor cuanto más «línea melódica»)
+    after_chord: bool  = False     # entre esta nota suelta y la suelta anterior hay un acorde
     tied: bool         = False     # la nota pertenece a un gesto enlazado
     in_run: bool       = False     # el compás es una escalada estricta (≥3 notas)
     cost_pure: float   = 0.0       # coste de ventana SIN penalizaciones (solución final)
@@ -260,6 +280,7 @@ class FingeringResult:
     measures: int
     notes: list[dict] = field(default_factory=list)
     chords: list[dict] = field(default_factory=list)   # armonía por compás (modo acordes)
+    time_signature_changes: list[dict] = field(default_factory=list)  # [{measure, time_signature}]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -284,6 +305,39 @@ _MAX_FINGER_SPAN: dict[tuple[int,int], float] = {
 }
 
 
+# ── Modelo estático (v7) ─────────────────────────────────────────────────────
+# Hasta v6 el coste de una digitación era SOLO velocidad de dedo (cm/s) y, en los
+# acordes, "no pasarse del span máximo". Con notas largas o acordes cómodos todas
+# las digitaciones costaban ~0 y decidía el orden de enumeración (→ 1-2-3 en las
+# tríadas, pulgar bajo el índice, etc.). v7 añade criterios independientes del tempo:
+#   · postura: separación natural de cada par de dedos frente a la real (acordes);
+#   · cruces del pulgar (por debajo/por encima) según el dedo implicado;
+#   · acoplamiento acordes ↔ notas sueltas (bajo + acorde) en una sola optimización.
+# `--legacy` desactiva todo esto y reproduce v6.
+_REST_X = {1: -7.0, 2: -2.8, 3: 0.0, 4: 2.8, 5: 5.6}   # reposo de cada dedo (cm, hf=1)
+_POST_STRETCH = 0.35     # coste por cm de apertura por encima de la separación natural
+_POST_SQUEEZE = 0.20     # coste por cm de cierre por debajo de la separación natural
+_CROSS_COST = {2: 12.0, 3: 3.0, 4: 3.0, 5: 10.0}   # cm/s equivalentes (cruce de pulgar)
+_SAME_FINGER_LONG = 4.0  # mismo dedo en notas distintas (solo posible con notas largas)
+_REPEAT_CHANGE = 1.5     # cambiar de dedo en una nota repetida (no rápida) sin necesidad
+_DP_CROSS = 0.3          # escala de _CROSS_COST en unidades de coste de acorde
+_DP_UNIT  = 3.0          # coste típico de acorde (para convertir el prior de bajo)
+_SAME_FINGER_DP = 4.0    # mismo dedo en dos notas distintas muy seguidas (acoplamiento)
+_MEL_COST_REF = 1.0      # coste de ventana a partir del cual la preferencia pesa al 100 %
+_MEL_PRIOR = 1.0         # preferencia por el dedo que la melodía aislada daría a una suelta
+_DP_BIG   = 1e4          # dedo fijado por el acoplamiento acordes ↔ sueltas
+_MODEL = {"static": True}
+
+
+def _posture_cost(fa: int, xa: float, fb: int, xb: float, hf: float) -> float:
+    """Coste de estirar/encoger un par de dedos respecto a su separación natural."""
+    if fa == fb:
+        return 0.0
+    rest = abs(_REST_X[fb] - _REST_X[fa]) * hf
+    d = abs(xb - xa)
+    return _POST_STRETCH * (d - rest) if d > rest else _POST_SQUEEZE * (rest - d)
+
+
 def keypos_midi(pitch: int) -> float:
     octave = pitch // 12
     semi   = pitch % 12
@@ -303,7 +357,8 @@ class TempoMap:
     """Convierte tiempo en segundos a (compás, beat) respetando cambios de tempo."""
 
     def __init__(self, pm: pretty_midi.PrettyMIDI, beats_per_measure: float = 4.0,
-                 ts: tuple[int, int] = (4, 4)) -> None:
+                 ts: tuple[int, int] = (4, 4),
+                 ts_changes: "list[tuple[float, int, int]] | None" = None) -> None:
         times, tempos = pm.get_tempo_changes()
         self.segments: list[tuple[float, float, float]] = []  # (t_start, t_end, bpm)
         self.bpm0 = float(tempos[0]) if len(tempos) > 0 else 120.0
@@ -316,6 +371,52 @@ class TempoMap:
 
         if not self.segments:
             self.segments = [(0.0, float("inf"), 120.0)]
+
+        # Segmentos de compás (cambios de time signature). Cada entrada:
+        # (beat_inicio_en_negras, num, den, beats_por_compas, primer_compas).
+        # ts_changes = [(tiempo_s, num, den), ...]. Sin él, un único segmento
+        # constante (comportamiento anterior).
+        self.ts_segments: list[tuple[float, int, int, float, int]] = []
+        changes = sorted(ts_changes or [], key=lambda c: c[0])
+        if not changes or changes[0][0] > 1e-9:
+            changes.insert(0, (0.0, self.ts_num, self.ts_den))
+        first_measure = 1
+        prev: tuple[float, int, int, float, int] | None = None
+        for t, num, den in changes:
+            b0 = self.beats_elapsed(t) if t > 0 else 0.0
+            if prev is not None:
+                if (num, den) == (prev[1], prev[2]):
+                    continue                      # repetido: no abre segmento nuevo
+                # compases completos (o el compás parcial cuenta como uno) del segmento anterior
+                n_meas = max(1, int(round((b0 - prev[0]) / prev[3])))
+                first_measure = prev[4] + n_meas
+            seg = (b0, num, den, num * 4.0 / den, first_measure)
+            self.ts_segments.append(seg)
+            prev = seg
+        # Compatibilidad: beats_per_measure = compás inicial
+        self.beats_per_measure = self.ts_segments[0][3]
+        self.ts_num, self.ts_den = self.ts_segments[0][1], self.ts_segments[0][2]
+
+    def _segment_for_beat(self, total_beats: float):
+        seg = self.ts_segments[0]
+        for s_ in self.ts_segments:
+            if s_[0] <= total_beats + 1e-6:
+                seg = s_
+        return seg
+
+    def measure_len(self, measure: int) -> float:
+        """Duración en negras del compás `measure` (respeta cambios de compás)."""
+        seg = self.ts_segments[0]
+        for s_ in self.ts_segments:
+            if s_[4] <= measure:
+                seg = s_
+        return seg[3]
+
+    @property
+    def time_signature_changes(self) -> list[dict]:
+        """[{'measure': N, 'time_signature': 'a/b'}, ...] (incluye el inicial)."""
+        return [{"measure": s_[4], "time_signature": f"{s_[1]}/{s_[2]}"}
+                for s_ in self.ts_segments]
 
     @property
     def time_signature(self) -> str:
@@ -354,8 +455,10 @@ class TempoMap:
         # compás n-1. Con un epsilon muy pequeño "empujamos" ese caso al
         # lado correcto del límite sin afectar a compases intermedios.
         eps = 1e-6
-        measure      = int((total_beats + eps) / self.beats_per_measure) + 1
-        beat_in_meas = (total_beats + eps) % self.beats_per_measure
+        b0, _n, _d, bpm_, m0 = self._segment_for_beat(total_beats)
+        rel          = total_beats + eps - b0
+        measure      = m0 + int(rel / bpm_)
+        beat_in_meas = rel % bpm_
         return measure, beat_in_meas
 
 
@@ -565,7 +668,8 @@ def load_midi(path: str, right_track: int = 0, left_track: int = 1,
     ts_den = ts[0].denominator if ts else 4
     # Los "beats" del TempoMap son negras (pretty_midi da BPM = negras/min):
     # un compás de num/den dura num·4/den negras (6/8 → 3, 3/2 → 6, 4/4 → 4).
-    tmap = TempoMap(pm, beats_per_measure=ts_num * 4.0 / ts_den, ts=(ts_num, ts_den))
+    tmap = TempoMap(pm, beats_per_measure=ts_num * 4.0 / ts_den, ts=(ts_num, ts_den),
+                    ts_changes=[(t.time, t.numerator, t.denominator) for t in ts])
     spb  = 60.0 / tmap.bpm0
 
     if auto_split or len(instruments) == 1:
@@ -699,10 +803,10 @@ def analyze_chords(seqs: Sequence[Sequence[INote]],
         for n in seq:
             by_measure[n.measure].append(n)
 
-    bpm = tmap.beats_per_measure
     out: dict[int, ChordInfo] = {}
 
     for m, notes in sorted(by_measure.items()):
+        bpm = tmap.measure_len(m)   # longitud real del compás m (puede cambiar de compás)
         profile = [0.0] * 12
         for n in notes:
             dur_b = min(n.duration / tmap.spb_at(n.time), bpm - n.beat)
@@ -1027,6 +1131,8 @@ def _fingering_cost_chord(fingers: list[int], pitches: list[int],
             pitch_dir    = 1 if xb > xa else -1
             if actual_dir * expected_dir != pitch_dir:
                 cost += 5.0
+            if _MODEL["static"]:
+                cost += _posture_cost(fa, xa, fb, xb, hf)
 
     for i, (f, p) in enumerate(zip(fingers, pitches)):
         if f == 1 and (p % 12) in {1,3,6,8,10}:
@@ -1227,8 +1333,12 @@ class Hand:
     def __init__(self, noteseq: list[INote], side: str = "right",
                  size: str = "M", chord_weight: float = 0.0,
                  chord_iters: int = 2, chord_keys: str = "both",
-                 bass_prior: float = 0.0, tie_tol: float | None = None) -> None:
+                 bass_prior: float = 0.0, tie_tol: float | None = None,
+                 legacy: bool = False) -> None:
         self.LR      = side
+        self.legacy  = legacy
+        self.couple  = not legacy        # acoplamiento acordes ↔ notas sueltas (v7)
+        self._ctx_active = False
         self.noteseq = list(noteseq)
         self.fingers = (1, 2, 3, 4, 5)
 
@@ -1356,6 +1466,25 @@ class Hand:
 
     # ── función de coste ──────────────────────────────────────────────────────
 
+    def _static_step(self, fa: int, fb: int, na: INote, nb: INote) -> float:
+        """Coste estático (independiente del tempo, ≥ 0) del paso na/fa → nb/fb.
+
+        Penaliza cruzar el pulgar (por debajo al subir, por encima al bajar) según el
+        dedo implicado —bajo el 3/4 es lo normal; bajo el 2 o el 5, no— y reutilizar el
+        mismo dedo en notas distintas (solo ocurre con notas largas, ver skip())."""
+        if nb.after_chord:
+            return 0.0                     # hay un acorde entre medias: no son notas consecutivas
+        if fa == fb:
+            return _SAME_FINGER_LONG if nb.x != na.x else 0.0
+        if nb.x == na.x:                   # misma nota repetida con otro dedo (sin necesidad)
+            return _REPEAT_CHANGE if nb.time - na.time > 0.25 else 0.0
+        xba = nb.x - na.x                  # x ya invertido en la MI: mismo criterio que MD
+        if fb == 1 and fa > 1 and xba > 0:
+            return _CROSS_COST[fa]
+        if fa == 1 and fb > 1 and xba < 0:
+            return _CROSS_COST[fb]
+        return 0.0
+
     def ave_velocity(self, fingering: Sequence[int], notes: Sequence[INote]) -> float:
         """Coste promedio de velocidad de dedo para una digitación candidata."""
         fp = list(self.finger_positions)
@@ -1366,6 +1495,8 @@ class Hand:
             fb  = fingering[i]
             pos = fp[fb]
             if pos is None:
+                if _MODEL["static"]:
+                    vmean += self._static_step(fingering[i-1], fb, na, nb)
                 continue
             dx = abs(nb.x - pos)
             dt = abs(nb.time - na.time) + 0.1
@@ -1373,6 +1504,8 @@ class Hand:
             w  = self.weights[fb] or 1.0
             bf = (self.bfactor[fb] or 1.0) if nb.isBlack else 1.0
             vmean += v / (w * bf)
+            if _MODEL["static"]:
+                vmean += self._static_step(fingering[i-1], fb, na, nb)
             self.set_fingers_positions(fingering, notes, i, fp=fp, force_relaxed=False)
         vmean /= max(1, self.depth - 1)
         self._pure_last = vmean            # coste ergonómico puro de este candidato
@@ -1403,12 +1536,20 @@ class Hand:
                 row = notes[i].tie_pen
                 if row and not (i > 0 and notes[i] is notes[i - 1]):
                     base += row[fingering[i]]
+        if self._ctx_active:
+            for i in range(self.depth):
+                row = notes[i].ctx_pen
+                if row and not (i > 0 and notes[i] is notes[i - 1]):
+                    base += row[fingering[i]]
         return base
 
     # ── reglas de poda ────────────────────────────────────────────────────────
 
     def skip(self, fa: int, fb: int, na: INote, nb: INote) -> bool:
         xba = nb.x - na.x
+
+        if nb.after_chord:
+            return False        # v7: con un acorde entre medias la mano se recoloca
 
         if not na.isChord and not nb.isChord:
             if fa == fb and xba and na.duration < 4:
@@ -1476,6 +1617,9 @@ class Hand:
         vref_c   = cons.v_ref if use_cons else 0.0
         use_pri  = self._prior_active
         use_tie  = self._tie_active
+        use_ctx  = self._ctx_active
+        use_stat = _MODEL["static"]
+        static   = self._static_step
         dm1      = max(1, depth - 1)
         can_bound = (0.0 <= w_c <= 1.0) and self.bass_prior >= 0.0
         a_v  = (1.0 - w_c) / dm1 if use_cons else 1.0 / dm1
@@ -1509,6 +1653,11 @@ class Hand:
                     row = nseq[i].tie_pen
                     if row and not (i > 0 and nseq[i] is nseq[i - 1]):
                         base += row[cand[i]]
+            if use_ctx:
+                for i in range(depth):
+                    row = nseq[i].ctx_pen
+                    if row and not (i > 0 and nseq[i] is nseq[i - 1]):
+                        base += row[cand[i]]
             return base, vmean
 
         def bt(level: int, fp: list, vsum: float, pen: float,
@@ -1525,15 +1674,16 @@ class Hand:
                     vs = 0.0
                     upd = True
                 else:
+                    st = static(cand[level-1], f, na, nb) if use_stat else 0.0
                     pos = fp[f]
                     if pos is None:
-                        vs, upd = vsum, False       # (igual que ave_velocity: no actualiza)
+                        vs, upd = vsum + st, False  # (igual que ave_velocity: no actualiza)
                     else:
                         dx = abs(nb.x - pos)
                         dt = abs(nb.time - na.time) + 0.1
                         w  = weights[f] or 1.0
                         bf = (bfactor[f] or 1.0) if nb.isBlack else 1.0
-                        vs = vsum + (dx / dt) / (w * bf)
+                        vs = vsum + (dx / dt) / (w * bf) + st
                         upd = True
                 # penalizaciones acumuladas (cotas; el valor exacto se recalcula en la hoja)
                 p2, e2 = pen, extra
@@ -1542,7 +1692,7 @@ class Hand:
                         row = nb.cons_pen
                         if row:
                             p2 += row[f]
-                    if use_pri or use_tie:
+                    if use_pri or use_tie or use_ctx:
                         if not (level > 0 and nb is na):
                             if use_pri:
                                 row = nb.prior_pen
@@ -1550,6 +1700,10 @@ class Hand:
                                     e2 += row[f]
                             if use_tie:
                                 row = nb.tie_pen
+                                if row:
+                                    e2 += row[f]
+                            if use_ctx:
+                                row = nb.ctx_pen
                                 if row:
                                     e2 += row[f]
                     lb = a_v * vs + a_p * p2 + e2
@@ -1652,6 +1806,182 @@ class Hand:
         finally:
             self.autodepth = init_autodepth
             self.depth     = init_depth
+
+    # ── acoplamiento acordes ↔ notas sueltas (v7) ─────────────────────────────
+    #
+    # Hasta v6 los acordes y las notas sueltas de una mano se digitaban en dos
+    # pasadas independientes: la de acordes no veía las sueltas y la de melodía
+    # (ventana de 9 notas) no veía los acordes. En un acompañamiento «bajo + acorde»
+    # (mano izquierda típica) el bajo salía con el 1, el 2 o el 3 y el acorde que le
+    # sigue con el 2-1: mismo dedo en notas distintas y orden de dedos invertido.
+    # Ahora, alrededor de cada acorde, se optimiza JUNTO el grupo (acordes y hasta
+    # dos notas sueltas a cada lado) con programación dinámica exacta; las sueltas del
+    # grupo quedan fijadas (ctx_pen) y la pasada de melodía digita el resto alrededor.
+
+    def _ctx_events(self) -> list[dict]:
+        """Eventos de la mano en orden temporal: acordes en bloque o notas sueltas."""
+        evs: list[dict] = []
+        seq, i = self.noteseq, 0
+        while i < len(seq):
+            n = seq[i]
+            if n.isChord:
+                j = i + 1
+                while j < len(seq) and seq[j].isChord and seq[j].chordID == n.chordID:
+                    j += 1
+                grp = sorted(seq[i:j], key=lambda x: x.pitch)
+                evs.append({"chord": True, "notes": grp, "t": min(g.time for g in grp)})
+                i = j
+            else:
+                evs.append({"chord": False, "notes": [n], "t": n.time})
+                i += 1
+        return evs
+
+    def _ctx_cands(self, ev: dict) -> list[tuple[int, ...]]:
+        n = len(ev["notes"])
+        if n == 1:
+            return [(f,) for f in range(1, 6)]
+        if n > 5:
+            return [tuple(range(1, 6))[:n]]
+        from itertools import combinations
+        rev = self.LR != "right"          # MI: más grave = dedo mayor
+        return [tuple(sorted(c, reverse=rev)) for c in combinations(range(1, 6), n)]
+
+    def _ctx_unary(self, ev: dict, cand: tuple[int, ...]) -> float:
+        notes, cons = ev["notes"], self.cons
+        use_cons = cons is not None and cons.active
+        if ev["chord"]:
+            c = _fingering_cost_chord(list(cand), [n.pitch for n in notes], self.hf, self.LR)
+            if use_cons and all(len(n.cons_pen) == 6 for n in notes):
+                pen = sum(notes[k].cons_pen[cand[k]] for k in range(len(notes))) / len(notes)
+                c = (1.0 - cons.weight) * c + cons.weight * cons.chord_scale * pen
+            return c
+        n, f, c = notes[0], cand[0], 0.0
+        if n.mel_f and f != n.mel_f:
+            # la melodía aislada solo es fiable si su coste de movimiento es real: con
+            # notas lentas o repetidas (coste ≈ 0) cualquier dedo le da igual
+            c += _MEL_PRIOR * n.mel_w * min(1.0, n.cost / _MEL_COST_REF)
+        if use_cons and len(n.cons_pen) == 6:
+            c += cons.weight * cons.chord_scale * n.cons_pen[f]
+        if self.bass_prior > 0 and n.is_bass:
+            c += self.bass_prior * _DP_UNIT * self._BASS_ROW[f]
+        return c
+
+    def _ctx_edge(self, ea: dict, ca: tuple, eb: dict, cb: tuple) -> float:
+        """Coste de tocar el evento eb tras ea (misma escala que el coste de acorde)."""
+        A, B = ea["notes"], eb["notes"]
+        if ea["chord"] and eb["chord"]:
+            return 0.4 * _transition_cost_chord(list(ca), [n.pitch for n in A],
+                                                list(cb), [n.pitch for n in B], self.hf)
+        dt = max(0.0, eb["t"] - ea["t"])
+        g  = 1.0 if dt <= 1.0 else max(0.0, 2.0 - dt)       # la postura se «olvida» con el tiempo
+        sgn = 1 if self.LR == "right" else -1
+        cost = 0.0
+        for ia, na in enumerate(A):
+            for ib, nb in enumerate(B):
+                fa, fb = ca[ia], cb[ib]
+                if na.pitch == nb.pitch:
+                    cost += 1.5 if fa != fb else 0.0
+                    continue
+                xa, xb = keypos_midi(na.pitch), keypos_midi(nb.pitch)
+                d = abs(xb - xa)
+                if fa == fb:                                  # el mismo dedo viaja de una nota a otra
+                    cost += (_SAME_FINGER_DP * g
+                             + 0.5 * min(d, 6.0) * max(g, 0.2))
+                    continue
+                pair = (min(fa, fb), max(fa, fb))
+                max_ok = _MAX_FINGER_SPAN.get(pair, 8.0) * self.hf
+                if d > max_ok:
+                    # más lejos de lo que abarca la mano: no es un estiramiento ni un cruce sino
+                    # un salto (la mano se recoloca); coste común a todos los dedos
+                    cost += 0.3 * d
+                    continue
+                up = (nb.pitch - na.pitch) * sgn              # >0: sube en el marco de la MD
+                if (up > 0) != (fb > fa):                     # orden de dedos contrario a la altura
+                    if fb == 1 and fa > 1 and up > 0:
+                        cost += _DP_CROSS * _CROSS_COST[fa]
+                    elif fa == 1 and fb > 1 and up < 0:
+                        cost += _DP_CROSS * _CROSS_COST[fb]
+                    else:
+                        cost += 5.0
+                    continue
+                cost += g * _posture_cost(fa, xa, fb, xb, self.hf)
+        return cost
+
+    def _couple_pass(self, reach: int = 2, max_gap: float = 1.5) -> None:
+        """Digitación conjunta de acordes y de las sueltas que los rodean (Viterbi exacto)."""
+        evs = self._ctx_events()
+        for n in self.noteseq:
+            n.ctx_pen = []
+        self._ctx_active = False
+        # Una suelta rodeada de otras sueltas es línea melódica: se fía más de la melodía
+        # aislada; una suelta entre acordes (bajo de acompañamiento) se deja a la postura.
+        for i, e in enumerate(evs):
+            if not e["chord"]:
+                e["notes"][0].mel_w = (1.0 + (i > 0 and not evs[i - 1]["chord"])
+                                       + (i + 1 < len(evs) and not evs[i + 1]["chord"]))
+
+        active = [False] * len(evs)
+        for i, e in enumerate(evs):
+            if not e["chord"]:
+                continue
+            active[i] = True
+            for k in range(max(0, i - reach), min(len(evs), i + reach + 1)):
+                if abs(evs[k]["t"] - e["t"]) <= max_gap * (abs(k - i) or 1):
+                    active[k] = True
+
+        i = 0
+        while i < len(evs):
+            if not active[i]:
+                i += 1
+                continue
+            j = i + 1
+            while j < len(evs) and active[j] and evs[j]["t"] - evs[j - 1]["t"] <= max_gap:
+                j += 1
+            seg = evs[i:j]
+            i = j
+
+            cands = [self._ctx_cands(e) for e in seg]
+            acc = [[self._ctx_unary(e, c) for c in cs] for e, cs in zip(seg, cands)]
+            back: list[list[int]] = [[]]
+            for k in range(1, len(seg)):
+                nxt, bk = [], []
+                for jj, cb in enumerate(cands[k]):
+                    best_v, best_i = float("inf"), 0
+                    for ii, ca in enumerate(cands[k - 1]):
+                        v = acc[k - 1][ii] + self._ctx_edge(seg[k - 1], ca, seg[k], cb)
+                        if v < best_v:
+                            best_v, best_i = v, ii
+                    nxt.append(best_v + self._ctx_unary(seg[k], cb))
+                    bk.append(best_i)
+                acc[k] = nxt
+                back.append(bk)
+            idx = min(range(len(acc[-1])), key=lambda q: acc[-1][q])
+            for k in range(len(seg) - 1, -1, -1):
+                ev, fingers = seg[k], cands[k][idx]
+                if ev["chord"]:
+                    for note, f in zip(ev["notes"], fingers):
+                        note.fingering, note.confidence = f, 0.9
+                else:
+                    ev["notes"][0].ctx_pen = [0.0] + [0.0 if f == fingers[0] else _DP_BIG
+                                                      for f in range(1, 6)]
+                    self._ctx_active = True
+                if k:
+                    idx = back[k][idx]
+
+    def _assign(self, chord_groups: dict[int, list[INote]],
+                melody_notes: list[INote]) -> None:
+        """Una pasada completa de asignación: acordes (+ acoplamiento) y melodía."""
+        if self.couple and chord_groups and melody_notes:
+            for n in melody_notes:                 # 1) melodía aislada = preferencia de partida
+                n.ctx_pen = []
+            self._ctx_active = False
+            self._melody_pass(melody_notes)
+            for n in melody_notes:
+                n.mel_f = n.fingering
+            self._couple_pass()                    # 2) acordes + sueltas cercanas, juntos
+        else:
+            self._chords_pass(chord_groups)
+        self._melody_pass(melody_notes)
 
     def _repair_zeros(self) -> None:
         """Reparar ceros residuales (todas las rutas podadas)."""
@@ -1938,10 +2268,18 @@ class Hand:
             else:
                 melody_notes.append(n)
 
+        if self.couple:
+            seen_chord = False
+            for n in self.noteseq:
+                if n.isChord:
+                    seen_chord = True
+                else:
+                    n.after_chord = seen_chord
+                    seen_chord = False
+
         try:
             # ── Pasada 0: agnóstica ───────────────────────────────────────────
-            self._chords_pass(chord_groups)
-            self._melody_pass(melody_notes)
+            self._assign(chord_groups, melody_notes)
             self._repair_zeros()
             for n in self.noteseq:
                 n.finger_agnostic = n.fingering
@@ -1963,8 +2301,7 @@ class Hand:
                     if use_cons:
                         self.cons.rebuild(self.noteseq)
                         self.cons.prepare(self.noteseq)
-                    self._chords_pass(chord_groups)
-                    self._melody_pass(melody_notes)
+                    self._assign(chord_groups, melody_notes)
                     self._repair_zeros()
                     # sin consenso que reconstruir, una pasada basta (el prior es fijo)
                     if not use_cons or [n.fingering for n in self.noteseq] == before:
@@ -2031,6 +2368,7 @@ def build_result(midi_path: str, tmap: TempoMap,
         bpm=round(tmap.bpm0, 1),
         time_signature=tmap.time_signature,
         measures=max(all_measures) if all_measures else 0,
+        time_signature_changes=tmap.time_signature_changes,
         notes=notes_out,
         chords=[{"measure": m, "chord": c.name, "label": c.label(),
                  "root": _CHORD_ROOT_NAMES[c.root], "quality": c.quality,
@@ -2251,6 +2589,8 @@ def export_json(result: FingeringResult, path: str) -> None:
         "measures":       result.measures,
         "notes":          result.notes,
     }
+    if len(result.time_signature_changes) > 1:
+        data["time_signature_changes"] = result.time_signature_changes
     if result.chords:
         data["chords"] = result.chords
     with open(_ensure_parent(path), "w", encoding="utf-8") as f:
@@ -2285,6 +2625,7 @@ def export_musicxml(result: FingeringResult, rh_seq: list[INote],
         bpm = result.bpm
         quarter_s = 60.0 / bpm
 
+        ts_at = {c["measure"]: c["time_signature"] for c in result.time_signature_changes}
         for m in sorted(by_m):
             out.append(f'    <measure number="{m}">')
             if m == 1:
@@ -2293,6 +2634,11 @@ def export_musicxml(result: FingeringResult, rh_seq: list[INote],
                 num, den = result.time_signature.split("/")
                 out.append(f'        <time><beats>{num}</beats><beat-type>{den}</beat-type></time>')
                 out.append(f'        <clef><sign>{clef}</sign></clef>')
+                out.append(f'      </attributes>')
+            elif m in ts_at:
+                num, den = ts_at[m].split("/")
+                out.append(f'      <attributes>')
+                out.append(f'        <time><beats>{num}</beats><beat-type>{den}</beat-type></time>')
                 out.append(f'      </attributes>')
 
             for n in sorted(by_m[m], key=lambda x: x.time):
@@ -2403,6 +2749,9 @@ def main() -> None:
                         help="Con --tie-gestures: máximo aumento relativo de coste permitido "
                              "en cualquier compás del grupo (defecto 0.5 = 50%%; un valor "
                              "enorme fuerza el enlace siempre)")
+    parser.add_argument("--legacy", action="store_true",
+                        help="Reproduce el modelo de v6 (sin postura de acordes, sin costes de "
+                             "cruce del pulgar y sin acoplar acordes y notas sueltas)")
     parser.add_argument("--json", metavar="FICHERO",
                         help="Exportar resultado a JSON")
     parser.add_argument("--xml", metavar="FICHERO",
@@ -2421,6 +2770,7 @@ def main() -> None:
 
     import warnings
     warnings.filterwarnings("ignore")
+    _MODEL["static"] = not args.legacy
 
     try:
         pm, rh_seq, lh_seq, rh_sus, lh_sus, tmap = load_midi(
@@ -2435,7 +2785,11 @@ def main() -> None:
 
     instruments = [i for i in pm.instruments if not i.is_drum]
     print(f"MIDI cargado: {args.midi}")
-    print(f"  Tempo: {tmap.bpm0:.1f} bpm  |  Compás: {tmap.time_signature}")
+    _tsc = tmap.time_signature_changes
+    _ts_txt = tmap.time_signature + (
+        "  (cambios: " + ", ".join(f"c{c['measure']}→{c['time_signature']}" for c in _tsc[1:]) + ")"
+        if len(_tsc) > 1 else "")
+    print(f"  Tempo: {tmap.bpm0:.1f} bpm  |  Compás: {_ts_txt}")
     print(f"  Tracks (no-drum): {len(instruments)}")
     for idx, inst in enumerate(instruments):
         print(f"    [{idx}] {inst.name or '(sin nombre)'} — {len(inst.notes)} notas")
@@ -2480,7 +2834,7 @@ def main() -> None:
         print("Calculando digitación mano derecha (melodía)…")
         _h = Hand(rh_seq, side="right", size=args.hand_size,
                   chord_weight=cw, chord_iters=args.chord_iters,
-                  chord_keys=args.chord_keys, tie_tol=tie_tol)
+                  chord_keys=args.chord_keys, tie_tol=tie_tol, legacy=args.legacy)
         _h.generate()
         tie_reports.append(("MD", _h.tie_report))
 
@@ -2489,7 +2843,7 @@ def main() -> None:
         _h = Hand(lh_seq, side="left",  size=args.hand_size,
                   chord_weight=cw, chord_iters=args.chord_iters,
                   chord_keys=args.chord_keys, bass_prior=args.bass_prior,
-                  tie_tol=tie_tol)
+                  tie_tol=tie_tol, legacy=args.legacy)
         _h.generate()
         tie_reports.append(("MI", _h.tie_report))
 
