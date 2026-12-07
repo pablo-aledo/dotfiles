@@ -2,7 +2,7 @@
 r"""
 ml_expander.py — Ml Expander: expansión orquestal de bocetos pianísticos
 mediante machine learning
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -10,6 +10,20 @@ Fundamento
 Aprende la transformación piano→orquesta desde partituras reales usando
 reducción sintética: colapsa obras orquestales a piano para generar pares
 de entrenamiento (piano_reducido, orquesta_original).
+
+QUÉ APRENDE REALMENTE (v1.1, tras corregir el etiquetado):
+· Etiquetas de instrumento = pista/programa GM de la orquesta original (antes:
+  registro de pitch). Las pistas sin instrumento reconocible se descartan; el
+  corpus necesita una pista por instrumento (no vale uno de piano).
+· M1: arquetipo y tensión medidos en la ORQUESTACIÓN original (no en las
+  features del piano que recibe como entrada).
+· M2: preferencia de registro/dinámica por rol. Las alturas (clase y contorno)
+  las deciden las reglas armónicas; M2 solo elige octava y velocidad.
+· M3: aprende de CC1/CC11 reales si las pistas los traen; si no, es una regla
+  fija y el entrenamiento lo avisa.
+· train valida POR OBRA contra líneas base (clase mayoritaria, media,
+  histograma por rol) y escribe train_report.json: si el modelo no las supera,
+  lo dice.
 
 TRES MODELOS PyTorch (MLP, entrenables en CPU):
 [M1] TextureNet     — features de sección → arquetipo + tensión
@@ -1133,6 +1147,7 @@ class OrchestraDataset(Dataset):
     """
     def __init__(self, samples: list):
         self.samples = samples
+        self.expr: list = []      # muestras (tension, instr, cc1, cc11) con CC REALES
 
     def __len__(self):
         return len(self.samples)
@@ -1152,134 +1167,277 @@ class OrchestraDataset(Dataset):
         )
 
 
-def _classify_texture_heuristic(section: dict, tpb: int) -> int:
-    """
-    Heurístico de arquetipo para generar labels de entrenamiento desde
-    secciones de orquesta real (donde no hay un label "ground truth" explícito).
-    Devuelve índice 0-4 (A-E).
-    """
-    density  = section['density']
-    mean_vel = section['mean_vel']
-    mean_dur = section['mean_dur']
-    notes    = section['notes']
-    ns       = sorted(notes, key=lambda x: x['tick'])
-    steps    = sum(1 for i in range(1, len(ns))
-                   if abs(ns[i]['pitch'] - ns[i-1]['pitch']) <= 2)
-    step_r   = steps / max(len(ns) - 1, 1)
+# ── Etiquetas REALES desde las pistas de la orquesta original ────────────────
+# (v1.1) Antes: el instrumento se etiquetaba por REGISTRO de pitch (nota >= 72
+# -> violin1 ...), el arquetipo por una heurística sobre las MISMAS features de
+# entrada y la tensión era la propia feature 30: M1 aprendía a copiar su entrada
+# y M2 aprendía "qué registro suena" con nombres de instrumento inventados.
+# Ahora todo sale de la orquestación original (pista/programa GM, qué pistas
+# suenan, cómo) y las pistas sin instrumento reconocible se descartan.
 
-    scores = [0.0] * 5
-    scores[0] += density * 0.4 + (mean_vel / 127) * 0.4 + (1 - step_r) * 0.2
-    scores[1] += (1 - density) * 0.3 + step_r * 0.4 + (mean_dur / (tpb * 2)) * 0.3
-    scores[2] += density * 0.3 + (1 - mean_dur / (tpb * 2)) * 0.4 + step_r * 0.3
-    scores[3] += density * 0.3 + (1 - step_r) * 0.4 + (1 - mean_vel / 127) * 0.3
-    scores[4] += (1 - density) * 0.5 + (mean_dur / (tpb * 4)) * 0.3 + (1 - mean_vel / 127) * 0.2
-    return int(np.argmax(scores))
+_NAME_HINTS = [
+    ('double bass', 'contrabass'), ('contrabass', 'contrabass'), ('contrabajo', 'contrabass'),
+    ('violoncello', 'cello'), ('cello', 'cello'), ('violonc', 'cello'),
+    ('viola', 'viola'), ('violin', 'violin'), ('violín', 'violin'),
+    ('piccolo', 'flute'), ('flute', 'flute'), ('flauta', 'flute'),
+    ('english horn', 'oboe'), ('oboe', 'oboe'),
+    ('clarinet', 'clarinet'), ('clarinete', 'clarinet'),
+    ('bassoon', 'bassoon'), ('fagot', 'bassoon'),
+    ('trumpet', 'trumpet'), ('trompeta', 'trumpet'),
+    ('trombone', 'trombone'), ('tuba', 'tuba'), ('horn', 'horn'), ('corno', 'horn'),
+]
+_GM_PROGRAM = {40: 'violin', 41: 'viola', 42: 'cello', 43: 'contrabass',
+               56: 'trumpet', 57: 'trombone', 58: 'tuba', 60: 'horn',
+               68: 'oboe', 69: 'oboe', 70: 'bassoon', 71: 'clarinet',
+               72: 'flute', 73: 'flute'}
+_GM_STRING_ENSEMBLE = {44, 45, 48, 49, 50, 51}   # sin instrumento concreto
+
+
+def _instrument_from_track(name: str, program: Optional[int],
+                           mean_pitch: float) -> Tuple[Optional[str], str]:
+    """(instrumento del vocabulario | None, origen). Origen: 'nombre', 'programa',
+    'registro-conjunto' (cuerda de conjunto: unico caso en que se usa el registro)."""
+    low = (name or '').lower()
+    base = None
+    for key, inst in _NAME_HINTS:
+        if key in low:
+            base, how = inst, 'nombre'
+            break
+    if base is None and program in _GM_PROGRAM:
+        base, how = _GM_PROGRAM[program], 'programa'
+    if base is None and program in _GM_STRING_ENSEMBLE:
+        for thr, inst in ((67, 'violin1'), (57, 'violin2'), (48, 'viola'), (36, 'cello')):
+            if mean_pitch >= thr:
+                return inst, 'registro-conjunto'
+        return 'contrabass', 'registro-conjunto'
+    if base is None:
+        return None, ''
+    if base == 'violin':
+        second = any(t in low for t in (' ii', ' 2', 'second', 'secondo', 'violin2', 'violin 2'))
+        return ('violin2' if second else 'violin1'), how
+    return base, how
+
+
+def extract_instrument_tracks(mid: MidiFile) -> List[dict]:
+    """Pistas con instrumento reconocible: [{instr, notes, cc1, cc11}], donde
+    cc1/cc11 son listas (tick, valor) REALES de la pista."""
+    out = []
+    for i, track in enumerate(mid.tracks):
+        name = (track.name or '').strip().rstrip('\x00')
+        program, t = None, 0
+        on, notes, cc1, cc11 = {}, [], [], []
+        for msg in track:
+            t += msg.time
+            if msg.type == 'program_change' and getattr(msg, 'channel', 0) != PERC_CH and program is None:
+                program = msg.program
+            elif msg.type == 'control_change' and msg.control in (1, 11):
+                (cc1 if msg.control == 1 else cc11).append((t, msg.value))
+            elif msg.type == 'note_on' and msg.velocity > 0 and msg.channel != PERC_CH:
+                on[(msg.channel, msg.note)] = (t, msg.velocity)
+            elif (msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0)) \
+                    and msg.channel != PERC_CH:
+                mk = (msg.channel, msg.note)
+                if mk in on:
+                    t0, vel = on.pop(mk)
+                    if t - t0 > 0:
+                        notes.append({'tick': t0, 'pitch': msg.note, 'velocity': vel,
+                                      'duration': t - t0, 'channel': msg.channel})
+        if not notes:
+            continue
+        mp = float(np.mean([n['pitch'] for n in notes]))
+        instr, how = _instrument_from_track(name, program, mp)
+        if instr is None:
+            continue
+        notes.sort(key=lambda n: n['tick'])
+        out.append({'instr': instr, 'how': how, 'notes': notes, 'cc1': cc1, 'cc11': cc11})
+    return out
+
+
+def _cc_mean(events: List[tuple], ts: int, te: int) -> Optional[float]:
+    """Valor medio (0-1) de un CC en [ts,te); si no hay eventos dentro, el último
+    valor anterior (el CC se mantiene); None si no hay datos."""
+    inside = [v for (tk, v) in events if ts <= tk < te]
+    if inside:
+        return float(np.mean(inside)) / 127.0
+    before = [v for (tk, v) in events if tk < ts]
+    return (before[-1] / 127.0) if before else None
+
+
+def _classify_texture_orchestral(by_instr: Dict[str, List[dict]], n_tracks: int,
+                                 tpb: int, ts: int, te: int) -> int:
+    """Arquetipo A-E (0-4) medido en la ORQUESTACION ORIGINAL de la sección
+    (qué instrumentos suenan, ritmo y movimiento de cada uno). No usa las
+    features del piano reducido que recibe M1, así M1 aprende piano -> textura
+    orquestal en vez de reproducir su propia entrada."""
+    beats = max((te - ts) / tpb, 1e-6)
+    active = {k: v for k, v in by_instr.items() if v}
+    if not active:
+        return 4
+    af = len(active) / max(n_tracks, 1)
+    total = sum(len(v) for v in active.values())
+    rate = total / beats
+    mean_vel = float(np.mean([n['velocity'] for v in active.values() for n in v]))
+    q = max(tpb // 4, 1)
+    onsets = {k: {n['tick'] // q for n in v} for k, v in active.items()}
+    top = sorted(active, key=lambda k: -len(active[k]))[:2]
+    if len(top) == 2:
+        a_, b_ = onsets[top[0]], onsets[top[1]]
+        indep = 1.0 - len(a_ & b_) / max(len(a_ | b_), 1)
+    else:
+        indep = 0.0
+    sync = 1.0 - indep
+    sustained = sum(1 for v in active.values()
+                    if np.mean([n['duration'] for n in v]) / tpb >= 1.5)
+    arp, steps_r = 0, []
+    for v in active.values():
+        if len(v) >= 3:
+            ivs = [abs(y['pitch'] - x['pitch']) for x, y in zip(v, v[1:])]
+            steps_r.append(float(np.mean([i <= 2 for i in ivs])))
+            if len(v) / beats >= 1.5 and len(v) >= 6 and \
+                    float(np.mean([3 <= i <= 9 for i in ivs])) >= 0.5:
+                arp += 1
+    step_r = float(np.mean(steps_r)) if steps_r else 0.0
+    if af < 0.3 or rate < 0.5:
+        return 4                                         # E sparse
+    if af >= 0.6 and sync >= 0.5 and mean_vel >= 70:
+        return 0                                         # A tutti
+    if arp >= 1 and rate >= 2.0:
+        return 2                                         # C arpegios
+    if len(active) >= 2 and indep >= 0.5 and step_r >= 0.4:
+        return 3                                         # D contrapunto
+    if sustained >= 0.5 * len(active):
+        return 1                                         # B colchón
+    return 0 if sync >= 0.5 else 3
+
+
+def _orchestral_tension(by_instr: Dict[str, List[dict]], n_tracks: int,
+                        tpb: int, ts: int, te: int) -> float:
+    """Tensión 0-1 de la orquestación original: instrumentos activos, dinámica
+    y densidad. Es el objetivo de M1 (regresión piano reducido -> tensión)."""
+    beats = max((te - ts) / tpb, 1e-6)
+    active = [v for v in by_instr.values() if v]
+    if not active:
+        return 0.0
+    af = len(active) / max(n_tracks, 1)
+    mv = float(np.mean([n['velocity'] for v in active for n in v])) / 127.0
+    rate = min(sum(len(v) for v in active) / beats / 6.0, 1.0)
+    return float(np.clip(0.4 * af + 0.35 * mv + 0.25 * rate, 0.0, 1.0))
 
 
 def build_dataset(midi_dir: str, quantizer: EventQuantizer,
                   verbose: bool = False) -> OrchestraDataset:
     """
-    Construye el dataset de entrenamiento desde un directorio de MIDIs orquestales.
-
-    Para cada MIDI:
-      1. Extrae todas las notas como orquesta original
-      2. Aplica SyntheticReducer → piano reducido
-      3. Segmenta el piano reducido en secciones
-      4. Extrae features de cada sección
-      5. Para cada nota de la orquesta original, la asigna a la sección
-         correspondiente y genera una muestra de entrenamiento.
+    Dataset desde MIDIs orquestales REALES con pistas por instrumento.
+    Para cada MIDI: reduce a piano (entrada), segmenta, y por cada sección
+    toma de la orquesta ORIGINAL: instrumento real de cada pista, arquetipo y
+    tensión de la orquestación, y los CC1/CC11 reales si la pista los trae.
+    Pistas sin instrumento reconocible (nombre/programa GM) se descartan.
     """
-    samples   = []
+    samples, expr = [], []
     midi_dir  = Path(midi_dir)
-    midi_files= list(midi_dir.rglob('*.mid')) + list(midi_dir.rglob('*.midi'))
+    midi_files= sorted(list(midi_dir.rglob('*.mid')) + list(midi_dir.rglob('*.midi')))
 
     if not midi_files:
         print(f"  ⚠ No se encontraron MIDIs en {midi_dir}")
         return OrchestraDataset([])
 
     print(f"  Procesando {len(midi_files)} MIDIs...")
+    used_files, how_count = 0, {}
 
     for midi_path in midi_files:
         try:
             mid, tpb, tempo = load_midi(str(midi_path))
-            all_notes       = extract_notes_flat(mid)
+            tracks = extract_instrument_tracks(mid)
+            n_tr = len({t['instr'] for t in tracks})
+            if n_tr < 2:
+                if verbose:
+                    print(f"    {midi_path.name}: <2 instrumentos reconocibles, omitido")
+                continue
+            all_notes = sorted([n for t in tracks for n in t['notes']],
+                               key=lambda n: n['tick'])
             if len(all_notes) < 20:
                 continue
+            for t in tracks:
+                how_count[t['how']] = how_count.get(t['how'], 0) + 1
 
-            # Reducción sintética: orquesta → piano
             rh, lh   = reduce_orchestra_to_piano(all_notes, tpb)
             piano    = sorted(rh + lh, key=lambda n: n['tick'])
-            if not piano:
-                continue
-
-            # Segmentar el piano reducido
-            sections = segment_sections(piano, tpb)
+            sections = segment_sections(piano, tpb) if piano else []
             if not sections:
                 continue
-
             total_sec = len(sections)
+            used_files += 1
 
             for sec_idx, section in enumerate(sections):
-                feat      = section_to_feature_vector(section, tpb, total_sec)
-                arch_idx  = _classify_texture_heuristic(section, tpb)
-                tension   = float(feat[30])  # último elemento del vector
-
-                # Notas de orquesta que caen en esta sección
-                ts, te    = section['tick_start'], section['tick_end']
-                orch_notes= [n for n in all_notes if ts <= n['tick'] < te]
-                if not orch_notes:
+                feat = section_to_feature_vector(section, tpb, total_sec)
+                ts, te = section['tick_start'], section['tick_end']
+                by_instr: Dict[str, List[dict]] = {}
+                for t in tracks:
+                    inside = [n for n in t['notes'] if ts <= n['tick'] < te]
+                    by_instr.setdefault(t['instr'], []).extend(inside)
+                if not any(by_instr.values()):
                     continue
+                arch_idx = _classify_texture_orchestral(by_instr, n_tr, tpb, ts, te)
+                tension  = _orchestral_tension(by_instr, n_tr, tpb, ts, te)
 
-                # Agrupar por instrumento aproximado (por pitch register)
-                # En orquestales reales sin tracks etiquetados, usamos heurístico
-                # de registro para asignar rol
-                orch_notes.sort(key=lambda n: n['tick'])
+                for t in tracks:                                   # CC reales
+                    inside = [n for n in t['notes'] if ts <= n['tick'] < te]
+                    if not inside:
+                        continue
+                    c1, c11 = _cc_mean(t['cc1'], ts, te), _cc_mean(t['cc11'], ts, te)
+                    if c1 is not None and c11 is not None:
+                        expr.append({'tension': tension, 'cc1': c1, 'cc11': c11,
+                                     'instr_idx': INSTR_IDX.get(t['instr'], 0),
+                                     'file': str(midi_path)})
 
-                # Crear muestras: una por nota de orquesta en la sección
-                prev_tick = ts
-                for note in orch_notes[:64]:  # máx 64 eventos por sección
-                    delta_tick = note['tick'] - prev_tick
-                    prev_tick  = note['tick']
-
-                    # Asignar instrumento/rol por registro (heurístico)
-                    p = note['pitch']
-                    if p >= 72:   instr_name = 'violin1'
-                    elif p >= 60: instr_name = 'violin2'
-                    elif p >= 48: instr_name = 'viola'
-                    elif p >= 36: instr_name = 'cello'
-                    else:         instr_name = 'contrabass'
-
-                    rol_name  = INSTR_ROLE.get(instr_name, 'harmony')
-                    rol_idx   = ROLE_IDX.get(rol_name, 0)
+                for instr_name, inside in by_instr.items():       # eventos M2
+                    inside = sorted(inside, key=lambda n: n['tick'])[:24]
+                    rol_idx = ROLE_IDX.get(INSTR_ROLE.get(instr_name, 'harmony'), 0)
                     instr_idx = INSTR_IDX.get(instr_name, 0)
-
-                    d_bin, p_bin, v_bin, dur_bin = quantizer.encode(
-                        delta_tick, note['pitch'],
-                        note['velocity'], note['duration']
-                    )
-
-                    samples.append({
-                        'feat':      feat,
-                        'arch_idx':  arch_idx,
-                        'tension':   tension,
-                        'rol_idx':   rol_idx,
-                        'instr_idx': instr_idx,
-                        'delta_bin': d_bin,
-                        'pitch_bin': p_bin,
-                        'vel_bin':   v_bin,
-                        'dur_bin':   dur_bin,
-                    })
-
+                    prev_tick = ts
+                    for note in inside:
+                        delta_tick = note['tick'] - prev_tick
+                        prev_tick  = note['tick']
+                        d_bin, p_bin, v_bin, dur_bin = quantizer.encode(
+                            delta_tick, note['pitch'], note['velocity'], note['duration'])
+                        samples.append({
+                            'feat': feat, 'arch_idx': arch_idx, 'tension': tension,
+                            'rol_idx': rol_idx, 'instr_idx': instr_idx,
+                            'delta_bin': d_bin, 'pitch_bin': p_bin,
+                            'vel_bin': v_bin, 'dur_bin': dur_bin,
+                            'file': str(midi_path)})
             if verbose:
-                print(f"    {midi_path.name}: {len(sections)} secciones → {len(samples)} muestras acumuladas")
-
+                print(f"    {midi_path.name}: {len(sections)} secciones → "
+                      f"{len(samples)} muestras acumuladas")
         except Exception as e:
             if verbose:
                 print(f"    ⚠ {midi_path.name}: {e}")
             continue
 
-    print(f"  Dataset: {len(samples)} muestras desde {len(midi_files)} MIDIs")
-    return OrchestraDataset(samples)
+    print(f"  Dataset: {len(samples)} muestras desde {used_files}/{len(midi_files)} MIDIs "
+          f"con ≥2 instrumentos reconocibles")
+    if how_count:
+        print(f"  Origen de la etiqueta de instrumento: {how_count}")
+    if used_files == 0:
+        print("  ⚠ Ningún MIDI tiene pistas con nombre/programa GM de instrumentos de "
+              "orquesta. Este modelo necesita partituras orquestales con una pista por "
+              "instrumento (no sirve un corpus de piano).")
+    ds = OrchestraDataset(samples)
+    ds.expr = expr
+    return ds
+
+
+def _split_by_file(samples: list, val_frac: float = 0.2, seed: int = 0):
+    """Separa por MIDI (no por nota): las notas de una misma obra comparten
+    features y no deben repartirse entre entrenamiento y validación."""
+    files = sorted({s['file'] for s in samples})
+    rnd = random.Random(seed)
+    rnd.shuffle(files)
+    n_val = int(round(len(files) * val_frac)) if len(files) >= 5 else 0
+    val_files = set(files[:n_val])
+    tr = [s for s in samples if s['file'] not in val_files]
+    va = [s for s in samples if s['file'] in val_files]
+    return tr, va
 
 
 def train(midi_dir: str, checkpoint_dir: str, quantizer: EventQuantizer,
@@ -1289,112 +1447,156 @@ def train(midi_dir: str, checkpoint_dir: str, quantizer: EventQuantizer,
           batch_size: int = DEFAULT_BATCH_SIZE,
           verbose: bool = False):
     """
-    Loop de entrenamiento unificado para M1, M2 y M3.
-    Guarda m1.pt, m2.pt, m3.pt en checkpoint_dir.
+    Entrenamiento de M1/M2/M3 con validación por obra y líneas base.
+    Guarda m1.pt, m2.pt, m3.pt y train_report.json en checkpoint_dir.
+    M3 solo aprende de CC1/CC11 REALES; sin ellos usa la regla analítica y lo dice.
     """
     if not TORCH_OK:
         print("ERROR: pip install torch"); sys.exit(1)
 
     Path(checkpoint_dir).mkdir(parents=True, exist_ok=True)
 
-    # ── Dataset ─────────────────────────────────────────────────────────────
     dataset = build_dataset(midi_dir, quantizer, verbose=verbose)
     if len(dataset) == 0:
-        print("ERROR: dataset vacío. Verifica que el directorio contiene MIDIs.")
+        print("ERROR: dataset vacío. Verifica que el directorio contiene MIDIs "
+              "orquestales con una pista por instrumento.")
         sys.exit(1)
 
-    loader = DataLoader(dataset, batch_size=batch_size,
-                        shuffle=True, drop_last=True)
+    tr_samples, va_samples = _split_by_file(dataset.samples)
+    if not va_samples:
+        print("  ⚠ Menos de 5 obras: no hay validación independiente; las métricas "
+              "de abajo NO se calculan y el modelo no está validado.")
+    train_ds = OrchestraDataset(tr_samples)
+    loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
+                        drop_last=len(train_ds) > batch_size)
 
-    # ── Instanciar modelos ───────────────────────────────────────────────────
     d_bins, p_bins, v_bins, dur_bins = quantizer.total_bins()
-
     m1 = TextureNet(FEAT_DIM, hidden_dim, N_ARCHETYPES)
     m2 = InstrumentNet(FEAT_DIM, hidden_dim, N_ROLES, 8,
                        d_bins, p_bins, v_bins, dur_bins)
     m3 = ExpressionNet(32, N_INSTRUMENTS, 4)
-
     opt1 = optim.Adam(m1.parameters(), lr=lr)
     opt2 = optim.Adam(m2.parameters(), lr=lr)
     opt3 = optim.Adam(m3.parameters(), lr=lr)
+    ce, mse = nn.CrossEntropyLoss(), nn.MSELoss()
 
-    ce   = nn.CrossEntropyLoss()
-    mse  = nn.MSELoss()
-
-    print(f"\n  Entrenando M1/M2/M3  |  epochs={epochs}  lr={lr}  batch={batch_size}")
-    print(f"  Muestras: {len(dataset)}  |  Pasos por epoch: {len(loader)}")
-    print(f"  Checkpoint dir: {checkpoint_dir}")
-    print()
+    print(f"\n  Entrenando M1/M2  |  epochs={epochs}  lr={lr}  batch={batch_size}")
+    print(f"  Muestras: {len(tr_samples)} train · {len(va_samples)} validación  "
+          f"|  Pasos por epoch: {len(loader)}")
+    print(f"  Checkpoint dir: {checkpoint_dir}\n")
 
     for epoch in range(1, epochs + 1):
-        m1.train(); m2.train(); m3.train()
-        total_l1 = total_l2 = total_l3 = 0.0
-
+        m1.train(); m2.train()
+        total_l1 = total_l2 = 0.0
         for batch in loader:
             (feat, arch_idx, tension, rol_idx, instr_idx,
              d_bin, p_bin, v_bin, dur_bin) = batch
-
-            # ── M1: TextureNet ───────────────────────────────────────────────
             opt1.zero_grad()
             arch_logits, pred_tension = m1(feat)
             loss1 = ce(arch_logits, arch_idx) + mse(pred_tension, tension)
-            loss1.backward()
-            opt1.step()
-            total_l1 += loss1.item()
+            loss1.backward(); opt1.step(); total_l1 += loss1.item()
 
-            # ── M2: InstrumentNet ────────────────────────────────────────────
             opt2.zero_grad()
-            d_logits, p_logits, v_logits, dur_logits = m2(feat, rol_idx)
-            loss2 = (ce(d_logits,   d_bin)   +
-                     ce(p_logits,   p_bin)   +
-                     ce(v_logits,   v_bin)   +
-                     ce(dur_logits, dur_bin))
-            loss2.backward()
-            opt2.step()
-            total_l2 += loss2.item()
-
-            # ── M3: ExpressionNet ────────────────────────────────────────────
-            opt3.zero_grad()
-            pred_cc = m3(tension, instr_idx)   # [batch, 2]
-            # Target: cc1/cc11 desde tensión (supervisión débil)
-            cc1_target  = (tension * 0.8 + 0.1).unsqueeze(-1)
-            cc11_target = (tension * 0.6 + 0.2).unsqueeze(-1)
-            target_cc   = torch.cat([cc1_target, cc11_target], dim=-1)
-            loss3       = mse(pred_cc, target_cc)
-            loss3.backward()
-            opt3.step()
-            total_l3 += loss3.item()
-
-        n = len(loader)
+            d_l, p_l, v_l, dur_l = m2(feat, rol_idx)
+            loss2 = ce(d_l, d_bin) + ce(p_l, p_bin) + ce(v_l, v_bin) + ce(dur_l, dur_bin)
+            loss2.backward(); opt2.step(); total_l2 += loss2.item()
+        n = max(len(loader), 1)
         if epoch % max(1, epochs // 10) == 0 or epoch == epochs:
-            print(f"  Epoch {epoch:>3}/{epochs}  "
-                  f"L1(texture)={total_l1/n:.4f}  "
-                  f"L2(instr)={total_l2/n:.4f}  "
-                  f"L3(expr)={total_l3/n:.4f}")
+            print(f"  Epoch {epoch:>3}/{epochs}  L1(texture)={total_l1/n:.4f}  "
+                  f"L2(instr)={total_l2/n:.4f}")
 
-    # ── Guardar checkpoints ──────────────────────────────────────────────────
+    # ── M3: solo con CC reales ────────────────────────────────────────────────
+    expr_tr = [e for e in dataset.expr if e['file'] in {s['file'] for s in tr_samples}]
+    expr_va = [e for e in dataset.expr if e['file'] not in {s['file'] for s in tr_samples}]
+    m3_supervision = 'rule'
+    if len(expr_tr) >= 50:
+        m3_supervision = 'real_cc'
+        T = torch.tensor([e['tension'] for e in expr_tr], dtype=torch.float32)
+        I = torch.tensor([e['instr_idx'] for e in expr_tr], dtype=torch.long)
+        Y = torch.tensor([[e['cc1'], e['cc11']] for e in expr_tr], dtype=torch.float32)
+        for _ in range(max(epochs * 5, 100)):
+            opt3.zero_grad(); l3 = mse(m3(T, I), Y); l3.backward(); opt3.step()
+        print(f"  M3 entrenado con {len(expr_tr)} medidas reales de CC1/CC11")
+    else:
+        # Sin CC reales no hay nada que aprender: se ajusta a la regla analítica
+        # (cc1=0.8t+0.1, cc11=0.6t+0.2) y se declara como tal.
+        T = torch.rand(512); I = torch.randint(0, N_INSTRUMENTS, (512,))
+        Y = torch.stack([T * 0.8 + 0.1, T * 0.6 + 0.2], dim=-1)
+        for _ in range(300):
+            opt3.zero_grad(); l3 = mse(m3(T, I), Y); l3.backward(); opt3.step()
+        print("  ⚠ El corpus no trae CC1/CC11 suficientes: M3 reproduce una REGLA "
+              "analítica fija (no aprende expresión de orquestas reales).")
+
+    # ── Diagnósticos de validación vs líneas base ───────────────────────────
+    report = {'n_train': len(tr_samples), 'n_val': len(va_samples),
+              'm3_supervision': m3_supervision, 'validated': bool(va_samples)}
+    if va_samples:
+        m1.eval(); m2.eval(); m3.eval()
+        feat = torch.tensor([s['feat'] for s in va_samples], dtype=torch.float32)
+        arch = torch.tensor([s['arch_idx'] for s in va_samples])
+        ten  = torch.tensor([s['tension'] for s in va_samples], dtype=torch.float32)
+        rol  = torch.tensor([s['rol_idx'] for s in va_samples])
+        pb   = torch.tensor([s['pitch_bin'] for s in va_samples])
+        with torch.no_grad():
+            logits, pten = m1(feat)
+            acc = float((logits.argmax(-1) == arch).float().mean())
+            tr_arch = np.bincount([s['arch_idx'] for s in tr_samples], minlength=N_ARCHETYPES)
+            maj = int(tr_arch.argmax())
+            maj_acc = float((arch == maj).float().mean())
+            ten_mse = float(((pten - ten) ** 2).mean())
+            ten_base = float(((torch.tensor(np.mean([s['tension'] for s in tr_samples]))
+                               - ten) ** 2).mean())
+            _, p_l, _, _ = m2(feat, rol)
+            nll = float(ce(p_l, pb))
+            # línea base: histograma de pitch por rol (suavizado)
+            hist = np.ones((N_ROLES, p_bins))
+            for s_ in tr_samples:
+                hist[s_['rol_idx'], s_['pitch_bin']] += 1
+            hist /= hist.sum(axis=1, keepdims=True)
+            base_nll = float(-np.mean([np.log(hist[s_['rol_idx'], s_['pitch_bin']])
+                                       for s_ in va_samples]))
+        report['m1'] = {'val_acc': acc, 'majority_acc': maj_acc,
+                        'tension_mse': ten_mse, 'tension_mse_mean_baseline': ten_base}
+        report['m2_pitch'] = {'val_nll': nll, 'per_role_histogram_nll': base_nll}
+        print("\n  Validación por obra (datos que el modelo no ha visto):")
+        print(f"    M1 arquetipo: acc={acc:.3f}  (línea base «clase mayoritaria»: {maj_acc:.3f})")
+        print(f"    M1 tensión:   MSE={ten_mse:.4f}  (línea base «media»: {ten_base:.4f})")
+        print(f"    M2 pitch:     NLL={nll:.3f}  (línea base «histograma por rol»: {base_nll:.3f})")
+        if acc < maj_acc + 0.03:
+            print("    ⚠ M1 no supera a predecir siempre el arquetipo más frecuente.")
+        if ten_mse > 0.9 * ten_base:
+            print("    ⚠ M1 no mejora a predecir la tensión media.")
+        if nll > base_nll - 0.05:
+            print("    ⚠ M2 no supera a un histograma de pitch por rol: su "
+                  "información de contexto no aporta; en expand solo se usa como "
+                  "preferencia de registro.")
+        if expr_va and m3_supervision == 'real_cc':
+            Tv = torch.tensor([e['tension'] for e in expr_va], dtype=torch.float32)
+            Iv = torch.tensor([e['instr_idx'] for e in expr_va], dtype=torch.long)
+            Yv = torch.tensor([[e['cc1'], e['cc11']] for e in expr_va], dtype=torch.float32)
+            with torch.no_grad():
+                m3_mse = float(mse(m3(Tv, Iv), Yv))
+            m3_base = float(((Y.mean(dim=0) - Yv) ** 2).mean())
+            report['m3'] = {'val_mse': m3_mse, 'mean_baseline_mse': m3_base}
+            print(f"    M3 CC:        MSE={m3_mse:.4f}  (línea base «media»: {m3_base:.4f})")
+
     cfg_quantizer = {'delta_bins': d_bins, 'pitch_bins': p_bins,
-                     'vel_bins': v_bins, 'dur_bins': dur_bins,
-                     'tpb': quantizer.tpb}
-
+                     'vel_bins': v_bins, 'dur_bins': dur_bins, 'tpb': quantizer.tpb}
     torch.save({'model_state': m1.state_dict(),
                 'config': {'feat_dim': FEAT_DIM, 'hidden_dim': hidden_dim,
                            'n_archetypes': N_ARCHETYPES}},
                Path(checkpoint_dir) / 'm1.pt')
-
-    torch.save({'model_state': m2.state_dict(),
-                'config': {**m2.cfg, **cfg_quantizer}},
+    torch.save({'model_state': m2.state_dict(), 'config': {**m2.cfg, **cfg_quantizer}},
                Path(checkpoint_dir) / 'm2.pt')
-
-    torch.save({'model_state': m3.state_dict(),
-                'config': m3.cfg},
+    torch.save({'model_state': m3.state_dict(), 'config': m3.cfg},
                Path(checkpoint_dir) / 'm3.pt')
+    with open(Path(checkpoint_dir) / 'train_report.json', 'w') as f:
+        json.dump(report, f, indent=2)
 
-    print(f"\n  Checkpoints guardados en {checkpoint_dir}/")
+    print(f"\n  Checkpoints guardados en {checkpoint_dir}/  (+ train_report.json)")
     print(f"    m1.pt  (TextureNet)     — arquetipo + tensión")
-    print(f"    m2.pt  (InstrumentNet)  — generación de eventos")
-    print(f"    m3.pt  (ExpressionNet)  — CC1/CC11")
-
+    print(f"    m2.pt  (InstrumentNet)  — preferencia de registro/dinámica")
+    print(f"    m3.pt  (ExpressionNet)  — CC1/CC11 ({m3_supervision})")
     return m1, m2, m3
 
 
@@ -1413,8 +1615,9 @@ def load_checkpoints(checkpoint_dir: str):
             print("\nPara entrenar el modelo primero ejecuta:")
             print(f"  python ml_expander.py train <directorio_midis> "
                   f"--checkpoint-dir {checkpoint_dir}")
-            print("\nDescarga MIDIs orquestales desde:")
-            print("  https://magenta.tensorflow.org/datasets/maestro")
+            print("\nNecesitas MIDIs orquestales con UNA PISTA POR INSTRUMENTO "
+                  "(nombre o programa GM reconocible).")
+            print("Un corpus de piano (p.ej. MAESTRO) NO sirve para entrenar este modelo.")
             sys.exit(1)
 
     ck1 = torch.load(cdir / 'm1.pt', map_location='cpu')
@@ -1966,33 +2169,42 @@ def _apply_m2_pitch(raw_notes: List[dict], feat_t: 'torch.Tensor',
                     instr_name: str, chord_pcs: List[int],
                     scale: List[int], tension: float) -> List[dict]:
     """
-    Sustituye el pitch de cada nota del patrón de figuración por el pitch
-    que propone M2, corregido idiomáticamente.
-    Si M2 propone un pitch inválido, se conserva el pitch del patrón.
+    Usa M2 como PREFERENCIA DE REGISTRO, no como compositor de alturas.
+    (v1.1) Antes se muestreaba un pitch independiente por nota, sin contexto
+    melódico ni armónico, y las reglas lo corregían después: el resultado
+    dependía del azar. Ahora la clase de altura y el contorno vienen del patrón
+    de figuración (reglas armónicas) y M2 solo elige entre las octavas del
+    mismo pitch class dentro del rango del instrumento, con una penalización
+    por salto respecto a la nota anterior para no romper la línea.
+    La velocidad sí se muestrea de M2.
     """
+    lo, hi = RANGES.get(instr_name, (quantizer.pitch_min, quantizer.pitch_max))
     result = []
     prev_pitch = None
+    with torch.no_grad():
+        _, p_l, v_l, _ = m2(feat_t, rol_t)
+    temp = max(1.5 - tension * 0.7, 0.2)
+    probs_v = torch.softmax(v_l / 1.0, dim=-1)
     for n in raw_notes:
-        with torch.no_grad():
-            _, p_l, v_l, _ = m2(feat_t, rol_t)
-
-        # Temperatura adaptativa: alta tensión → más determinista
-        temp = 1.5 - tension * 0.7
-        probs_p = torch.softmax(p_l / max(temp, 0.2), dim=-1)
-        p_bin   = int(torch.multinomial(probs_p, 1).item())
-        probs_v = torch.softmax(v_l / 1.0, dim=-1)
-        v_bin   = int(torch.multinomial(probs_v, 1).item())
-
-        _, raw_pitch, velocity, _ = quantizer.decode(p_bin, p_bin, v_bin, 0)
-        # decode usa p_bin en posición de pitch
-        raw_pitch = clamp(p_bin + quantizer.pitch_min,
-                          quantizer.pitch_min, quantizer.pitch_max)
+        pcls = n['pitch'] % 12
+        cands = [pp for pp in range(lo, hi + 1) if pp % 12 == pcls]
+        if cands:
+            ref = prev_pitch if prev_pitch is not None else n['pitch']
+            sc = []
+            for pp in cands:
+                b = clamp(pp - quantizer.pitch_min, 0, quantizer.pitch_bins - 1)
+                sc.append(float(p_l[0, b]) / temp - 0.12 * abs(pp - ref))
+            sc_t = torch.softmax(torch.tensor(sc), dim=0)
+            raw_pitch = cands[int(torch.multinomial(sc_t, 1).item())]
+        else:
+            raw_pitch = n['pitch']
+        v_bin = int(torch.multinomial(probs_v, 1).item())
+        velocity = quantizer.decode(0, 0, v_bin, 0)[2]
 
         corrected = correct_note(raw_pitch, instr_name, chord_pcs, scale,
                                  prev_pitch, n['pitch'], tension)
         if corrected is None:
-            corrected = n['pitch']  # fallback: pitch del patrón
-
+            corrected = n['pitch']
         result.append({**n, 'pitch': corrected,
                         'velocity': clamp(velocity, 20, 120)})
         prev_pitch = corrected
@@ -2484,7 +2696,7 @@ def _select_variants(n_sections: int, n_target: int = 8,
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description='ML Expander v1.0 — Expansión orquestal por machine learning',
+        description='ML Expander v1.1 — Expansión orquestal por machine learning',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 modos:

@@ -16,9 +16,16 @@ FLUJO:
 [1] Vectorización de los tres MIDIs (17 dimensiones perceptuales)
 [2] Cálculo del vector diferencial: Δ = deseado − rechazado
 [3] Proyección del vector diferencial sobre el MIDI de referencia
-[4] Construcción de la función de fitness dirigida:
-      fitness = sim(candidato, deseado) − λ·sim(candidato, rechazado)
-      + α·score_musical(candidato)
+[4] Construcción de la función de fitness dirigida POR EL DIFERENCIAL:
+      s      = (cand − rechazado)·Δ / |Δ|²   (0 = rechazado, 1 = deseado)
+      perp   = distancia de (cand − referencia) fuera del eje Δ
+      fitness = A·clip(s) − λ·sim(cand, rechazado) − β·perp + α·score_musical
+    El diferencial define el EJE del gusto: solo se premia avanzar a lo largo
+    de Δ y no se penalizan (apenas) las dimensiones en que deseado y rechazado
+    coinciden. El vector de la referencia ancla las dimensiones ajenas al gusto
+    (β·perp evita que el candidato se desvíe en lo que el gusto no pide).
+    NOTA: con un solo par de ejemplos Δ es UNA hipótesis de gusto (17D, n=1);
+    el informe muestra la dirección y la confianza (|Δ| y nº de dims activas).
 [5] Evolución genética de la referencia guiada por ese fitness
 [6] Exportación de los mejores candidatos con informe de distancias
 
@@ -380,29 +387,57 @@ def cosine_similarity(a, b):
     return float(np.dot(a, b) / (na * nb))
 
 
+OFFAXIS_PENALTY = 0.25   # β: peso de la desviación fuera del eje Δ
+
+
+def differential_terms(vec_candidate, vec_desired, vec_rejected, vec_reference=None):
+    """
+    Descompone un candidato respecto al eje del gusto Δ = deseado − rechazado.
+
+    Devuelve dict con:
+      s     — posición sobre el eje (0 = rechazado, 1 = deseado; puede salir de [0,1])
+      perp  — desviación ortogonal a Δ respecto a la referencia, en unidades de |Δ|
+      sim_d — cercanía al deseado   1/(1+dist/|Δ|)
+      sim_r — cercanía al rechazado 1/(1+dist/|Δ|)
+      degenerate — True si deseado≈rechazado (Δ no define dirección)
+    Todo se mide en el espacio de dimensiones ya normalizadas por escala fija
+    (vectorize_midi), sin coseno sobre vectores no centrados.
+    """
+    delta = np.asarray(vec_desired, float) - np.asarray(vec_rejected, float)
+    dn = float(np.linalg.norm(delta))
+    vc = np.asarray(vec_candidate, float)
+    if dn < 1e-6:
+        return dict(s=0.0, perp=0.0, sim_d=0.5, sim_r=0.5, degenerate=True)
+    s = float(np.dot(vc - vec_rejected, delta) / (dn * dn))
+    anchor = vec_reference if vec_reference is not None else vec_rejected
+    rel = vc - np.asarray(anchor, float)
+    along = np.dot(rel, delta) / (dn * dn) * delta
+    perp = float(np.linalg.norm(rel - along) / dn)
+    sim_d = 1.0 / (1.0 + float(np.linalg.norm(vc - vec_desired)) / dn)
+    sim_r = 1.0 / (1.0 + float(np.linalg.norm(vc - vec_rejected)) / dn)
+    return dict(s=s, perp=perp, sim_d=sim_d, sim_r=sim_r, degenerate=False)
+
+
 def directional_fitness(vec_candidate, vec_desired, vec_rejected,
                          attraction=1.0, repulsion=1.2, musical_score=0.0,
-                         musical_weight=0.3):
+                         musical_weight=0.3, vec_reference=None,
+                         offaxis_penalty=OFFAXIS_PENALTY):
     """
-    Función de fitness dirigida por contraejemplo.
+    Fitness dirigido por el diferencial (ver cabecera, paso [4]).
 
-    fitness = attraction · sim(candidato, deseado)
-            − repulsion · sim(candidato, rechazado)
-            + musical_weight · musical_score
+    raw = A·clip(s,-0.5,1) − λ·sim_rechazado − β·min(perp,2) + α·musical
+    Devuelve (fitness∈[0,1], sim_deseado, sim_rechazado).
     """
-    sim_desired  = cosine_similarity(vec_candidate, vec_desired)
-    sim_rejected = cosine_similarity(vec_candidate, vec_rejected)
-
-    raw_fitness = (attraction  * sim_desired
-                 - repulsion   * sim_rejected
-                 + musical_weight * musical_score)
-
-    # Normalizar a [0, 1] aproximadamente
-    # El rango teórico es [-repulsion, attraction + musical_weight]
+    t = differential_terms(vec_candidate, vec_desired, vec_rejected, vec_reference)
+    prog = float(np.clip(t['s'], -0.5, 1.0))
+    raw = (attraction * prog
+           - repulsion * t['sim_r']
+           - offaxis_penalty * min(t['perp'], 2.0)
+           + musical_weight * musical_score)
     max_val = attraction + musical_weight
-    min_val = -repulsion
-    normalized = (raw_fitness - min_val) / max((max_val - min_val), 1e-9)
-    return float(np.clip(normalized, 0.0, 1.0)), sim_desired, sim_rejected
+    min_val = -0.5 * attraction - repulsion - offaxis_penalty * 2.0
+    normalized = (raw - min_val) / max((max_val - min_val), 1e-9)
+    return float(np.clip(normalized, 0.0, 1.0)), t['sim_d'], t['sim_r']
 
 
 def describe_differential(delta, significant_mask, verbose=True):
@@ -434,7 +469,7 @@ def describe_differential(delta, significant_mask, verbose=True):
 
 def _score_midi_for_fitness(midi_path, vec_desired, vec_rejected,
                              attraction, repulsion, musical_weight,
-                             key_obj=None):
+                             key_obj=None, vec_reference=None):
     """
     Vectoriza un MIDI generado y calcula su fitness dirigido.
     Combina el score musical de evolver con la distancia vectorial.
@@ -472,7 +507,8 @@ def _score_midi_for_fitness(midi_path, vec_desired, vec_rejected,
     fitness, sim_d, sim_r = directional_fitness(
         vec, vec_desired, vec_rejected,
         attraction=attraction, repulsion=repulsion,
-        musical_score=musical_sc, musical_weight=musical_weight
+        musical_score=musical_sc, musical_weight=musical_weight,
+        vec_reference=vec_reference
     )
     return fitness, vec, sim_d, sim_r
 
@@ -488,7 +524,7 @@ class CounterexampleEvolver:
                  mutation_rate=0.35, crossover_rate=0.6,
                  n_generations=6, top_n=3,
                  attraction=1.0, repulsion=1.2, musical_weight=0.3,
-                 verbose=False):
+                 verbose=False, vec_reference=None):
 
         if not EVOLVER_OK:
             raise ImportError("evolver.py no encontrado. Colócalo en el mismo directorio.")
@@ -497,6 +533,7 @@ class CounterexampleEvolver:
         self.params_base    = params_base
         self.vec_desired    = vec_desired
         self.vec_rejected   = vec_rejected
+        self.vec_reference  = vec_reference
         self.output_dir     = output_dir
         self.mixer_script   = mixer_script
         self.pop_size       = population_size
@@ -638,7 +675,8 @@ class CounterexampleEvolver:
 
         fitness, vec, sim_d, sim_r = _score_midi_for_fitness(
             out_path, self.vec_desired, self.vec_rejected,
-            self.attraction, self.repulsion, self.musical_weight, self.key_obj
+            self.attraction, self.repulsion, self.musical_weight, self.key_obj,
+            vec_reference=self.vec_reference
         )
         return fitness, out_path, vec, sim_d, sim_r
 
@@ -1030,13 +1068,21 @@ def main():
     print(describe_differential(delta, significant_mask))
 
     # Similitud inicial de la referencia con deseado/rechazado
-    sim_ref_d = cosine_similarity(vec_ref, vec_desired)
-    sim_ref_r = cosine_similarity(vec_ref, vec_rejected)
+    t_ref = differential_terms(vec_ref, vec_desired, vec_rejected, vec_ref)
     fit_ref, _, _ = directional_fitness(
         vec_ref, vec_desired, vec_rejected,
-        args.attraction, args.repulsion, 0.0, 0.0)
-    print(f"\n  Referencia — sim_deseado={sim_ref_d:.3f}  "
-          f"sim_rechazado={sim_ref_r:.3f}  fitness_base={fit_ref:.3f}")
+        args.attraction, args.repulsion, 0.0, 0.0, vec_reference=vec_ref)
+    dn = float(np.linalg.norm(delta))
+    print(f"\n  |Δ|={dn:.3f}  dims activas={int(significant_mask.sum())}/{N_DIMS}")
+    if t_ref['degenerate']:
+        print("  [AVISO] deseado ≈ rechazado: Δ no define dirección; el fitness "
+              "solo usará el score musical.")
+    elif significant_mask.sum() <= 2:
+        print("  [AVISO] Δ depende de ≤2 dimensiones: hipótesis de gusto muy débil "
+              "(n=1 par de ejemplos).")
+    print(f"  Referencia — posición en el eje s={t_ref['s']:.3f} "
+          f"(0=rechazado, 1=deseado)  sim_deseado={t_ref['sim_d']:.3f}  "
+          f"sim_rechazado={t_ref['sim_r']:.3f}  fitness_base={fit_ref:.3f}")
 
     if args.dry_run:
         print("\n  [--dry-run] Análisis completado. Sin generación de MIDIs.")
@@ -1089,6 +1135,7 @@ def main():
         params_base    = params_base,
         vec_desired    = vec_desired,
         vec_rejected   = vec_rejected,
+        vec_reference  = vec_ref,
         output_dir     = args.output_dir,
         mixer_script   = mixer_script,
         population_size = args.population,

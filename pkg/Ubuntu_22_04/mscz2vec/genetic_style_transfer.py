@@ -48,6 +48,16 @@ Grupo: Armonia (nuevos en v3)
   harmony_density      Prob. de añadir una nota del        0.0  ..   0.5
                        acorde activo inferido (no aleatoria).
 
+EVALUACION (v3.1): el GA optimiza la similitud en las 16 dimensiones de abajo,
+asi que esa similitud NO prueba transferencia de estilo (circular). `train`
+evalua ademas con (a) rasgos independientes que el GA no ve (histograma de
+clases de altura relativo a la tonica, de intervalos, de duraciones y de fase
+metrica) medidos contra la COLECCION destino, (b) validacion cruzada por pares
+reales (la augmentacion solo se aplica dentro de cada pliegue de entrenamiento)
+y (c) lineas base: parametros neutros, parametros medios y parametros aleatorios.
+El informe dice sin rodeos si el modelo NO supera a predecir los parametros
+medios o si la transformacion no acerca al estilo destino.
+
 ARQUITECTURA INTERNA:
 Vectorizacion  16 dimensiones calculadas con mido+numpy: pitch_mean/std/
                range, velocity_mean/std, density, interval_large_ratio,
@@ -164,13 +174,13 @@ input_midi  file  io=in required
 Ejemplos de uso
 ────────────────────────────────────────────────────────────────────────────
 ── USO — TRAIN ──
-  python genetic_style_transfer.py train \
+  python style_transfer_v3.py train \
       --src  carpeta_origen/ \
       --dst  carpeta_destino/ \
       --model modelo.pkl
 
   # Con todas las mejoras v3 activas y GA mas intenso:
-  python genetic_style_transfer.py train \
+  python style_transfer_v3.py train \
       --src  tango/      --dst  epico/ \
       --model tango2epico.pkl \
       --segments 4       # vectorizar en 4 ventanas temporales \
@@ -199,12 +209,12 @@ Ejemplos de uso
     --verbose          Mostrar detalle por generacion y par
 
 ── USO — TRANSFORM ──
-  python genetic_style_transfer.py transform entrada.mid \
+  python style_transfer_v3.py transform entrada.mid \
       --model  modelo.pkl \
       --output salida.mid
 
   # Transferencia parcial (50%% de intensidad):
-  python genetic_style_transfer.py transform entrada.mid \
+  python style_transfer_v3.py transform entrada.mid \
       --model modelo.pkl  --intensity 0.5  --output salida_suave.mid
 
   Opciones de transform:
@@ -216,13 +226,13 @@ Ejemplos de uso
 
 ── USO — VERBOSE ──
   # Con modelo (igual que transform pero con salida detallada):
-  python genetic_style_transfer.py verbose entrada.mid \
+  python style_transfer_v3.py verbose entrada.mid \
       --model  modelo.pkl \
       --output salida.mid \
       --max-events 50
 
   # Sin modelo, inspeccionando parametros manuales:
-  python genetic_style_transfer.py verbose entrada.mid \
+  python style_transfer_v3.py verbose entrada.mid \
       --params "tempo_factor=1.8, pitch_shift=3, modal_remap=0.7" \
       --max-events 30 \
       --log-json log_eventos.json
@@ -237,18 +247,18 @@ Ejemplos de uso
 
 ── USO — APPLY ──
   # Subir tempo y transponer sin modelo:
-  python genetic_style_transfer.py apply entrada.mid \
+  python style_transfer_v3.py apply entrada.mid \
       --params "tempo_factor=1.6, pitch_shift=2" \
       --output salida.mid
 
   # Cuantizar, añadir subdivision y remap armonico:
-  python genetic_style_transfer.py apply entrada.mid \
+  python style_transfer_v3.py apply entrada.mid \
       --params "quantize_strength=0.8, note_subdivision=0.4, \
                 modal_remap=0.9, harmony_density=0.3" \
       --output salida.mid
 
   # Comprimir registro hacia zona aguda:
-  python genetic_style_transfer.py apply entrada.mid \
+  python style_transfer_v3.py apply entrada.mid \
       --params "register_remap_low=0.45, register_remap_high=0.85, \
                 velocity_scale=1.3, velocity_shape=0.6" \
       --output salida.mid
@@ -260,13 +270,13 @@ Ejemplos de uso
 
 ── USO — BLOCK ──
   # Aplicar modelo pero sin tocar el tempo ni el registro:
-  python genetic_style_transfer.py block entrada.mid \
+  python style_transfer_v3.py block entrada.mid \
       --model  modelo.pkl \
       --block  "tempo_factor, register_remap_low, register_remap_high" \
       --output salida.mid
 
   # Conservar la dinamica original, solo transformar altura y textura:
-  python genetic_style_transfer.py block entrada.mid \
+  python style_transfer_v3.py block entrada.mid \
       --model  modelo.pkl \
       --block  "velocity_scale, velocity_offset, velocity_shape" \
       --output salida.mid
@@ -280,20 +290,20 @@ Ejemplos de uso
 ── Más modos ──
 
   # Entrenar el modelo v3
-  python genetic_style_transfer.py train --src carpeta_origen/ --dst carpeta_destino/
+  python genetic_style_transfer.py train --src entrada.mid --dst valor
 
   # Transformar un MIDI usando el modelo entrenado
-  python genetic_style_transfer.py transform entrada.mid --model modelo.pkl
+  python genetic_style_transfer.py transform entrada.mid --model modelo.pt
 
   # Mostrar detalle nota a nota de las transformaciones aplicadas
-  python genetic_style_transfer.py verbose entrada.mid --params "tempo_factor=1.4"
+  python genetic_style_transfer.py verbose entrada.mid
 
   # Aplicar parámetros de transformación concretos (sin modelo)
-  python genetic_style_transfer.py apply entrada.mid --params "tempo_factor=1.6, pitch_shift=2"
+  python genetic_style_transfer.py apply entrada.mid --params entrada.mid
 
   # Como transform pero omitiendo los operadores indicados
-  python genetic_style_transfer.py block entrada.mid --model modelo.pkl \
-        --block "tempo_factor, register_remap_low"
+  python genetic_style_transfer.py block entrada.mid --model modelo.pt \
+        --block entrada.mid
 
 ────────────────────────────────────────────────────────────────────────────
 Dependencias
@@ -349,7 +359,7 @@ try:
 except ImportError:
     HAS_SCIPY = False
 
-VERSION = "3.0"
+VERSION = "3.1"
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  COLORES ANSI
@@ -1033,80 +1043,6 @@ def neutral_params() -> dict:
     for name in TRANSFORM_PARAM_NAMES:
         lo, hi = PARAM_RANGES[name]
         params[name] = lo + (hi - lo) * NEUTRAL_NORM[name]
-    return params
-
-
-_NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-
-
-def midi_note_name(n) -> str:
-    """Nombre de nota para un número MIDI (60 → 'C4')."""
-    n = int(n)
-    return f"{_NOTE_NAMES[n % 12]}{n // 12 - 1}"
-
-
-def parse_block_list(text: str) -> set:
-    """Parsea "op1, op2, ..." (operadores a neutralizar) → set de nombres.
-
-    Cadena vacía → set vacío. Lanza ValueError si algún nombre no existe.
-    """
-    names = [p.strip() for p in str(text).replace("\n", ",").split(",")]
-    names = [p for p in names if p]
-    unknown = [p for p in names if p not in PARAM_RANGES]
-    if unknown:
-        raise ValueError("operador(es) desconocido(s): " + ", ".join(unknown)
-                         + ". Válidos: " + ", ".join(TRANSFORM_PARAM_NAMES))
-    return set(names)
-
-
-def print_params_table(params: dict, title: str = "Parámetros", blocked=None) -> None:
-    """Tabla de parámetros: valor, rango y desviación respecto al neutro.
-    Los operadores de `blocked` se muestran en gris y marcados."""
-    blocked = set(blocked or ())
-    neutral = neutral_params()
-    print(f"\n  {c('bold')}{title}{c('reset')}")
-    print(f"  {'Operador':<22} {'Valor':>9}  {'Neutro':>9}  {'Rango':>16}")
-    print(f"  {'─' * 62}")
-    for name in TRANSFORM_PARAM_NAMES:
-        if name not in params:
-            continue
-        lo, hi = PARAM_RANGES[name]
-        val, neu = float(params[name]), neutral[name]
-        active = abs(val - neu) > 1e-4
-        col = c("gray") if (name in blocked or not active) else c("green")
-        mark = "  [bloqueado]" if name in blocked else ""
-        print(f"  {col}{name:<22} {val:>+9.3f}  {neu:>+9.3f}  "
-              f"{f'[{lo}, {hi}]':>16}{mark}{c('reset')}")
-
-
-def parse_params_string(text: str) -> dict:
-    """Parsea "nombre=valor, nombre=valor, ..." (comas y/o saltos de línea).
-
-    Devuelve un dict completo de parámetros: los no indicados quedan en su
-    valor neutro (sin transformación). Lanza ValueError si hay un nombre
-    desconocido, un valor no numérico o un valor fuera de PARAM_RANGES.
-    """
-    params = neutral_params()
-    items = [p.strip() for p in str(text).replace("\n", ",").split(",")]
-    items = [p for p in items if p]
-    if not items:
-        raise ValueError("no se ha indicado ningún parámetro "
-                         "(formato: \"nombre=valor, nombre=valor\")")
-    for item in items:
-        if "=" not in item:
-            raise ValueError(f"'{item}': falta '=' (formato nombre=valor)")
-        name, raw = (x.strip() for x in item.split("=", 1))
-        if name not in PARAM_RANGES:
-            raise ValueError(f"parámetro desconocido '{name}'. Válidos: "
-                             + ", ".join(TRANSFORM_PARAM_NAMES))
-        try:
-            val = float(raw)
-        except ValueError:
-            raise ValueError(f"'{name}': el valor '{raw}' no es numérico") from None
-        lo, hi = PARAM_RANGES[name]
-        if not (lo <= val <= hi):
-            raise ValueError(f"'{name}'={val:g} fuera de rango [{lo}, {hi}]")
-        params[name] = val
     return params
 
 
@@ -2091,10 +2027,14 @@ class StyleTransferModel:
             ("regressor", MultiOutputRegressor(base, n_jobs=-1)),
         ])
 
-    def fit(self, X: np.ndarray, Y: np.ndarray, meta: dict = None):
+    def fit(self, X: np.ndarray, Y: np.ndarray, meta: dict = None,
+            groups: Optional[np.ndarray] = None):
         """
         Entrena MLP y GBR y elige el mejor por CV si hay suficientes muestras.
         Con pocas muestras (<20), usa directamente GBR.
+        `groups`: id del par real de cada fila; con groups la CV es por grupos
+        (las replicas aumentadas de un mismo par nunca se reparten entre
+        entrenamiento y validacion; antes se filtraban y el CV era optimista).
         """
         n_samples = len(X)
         self.training_meta = meta or {}
@@ -2130,10 +2070,16 @@ class StyleTransferModel:
                                      max_iter=500, random_state=42,
                                      early_stopping=False))])
 
-            gbr_cv = cross_val_score(gbr_simple, X, y_first, cv=cv_folds,
-                                      scoring="neg_mean_squared_error").mean()
-            mlp_cv = cross_val_score(mlp_simple, X, y_first, cv=cv_folds,
-                                      scoring="neg_mean_squared_error").mean()
+            if groups is not None and len(set(groups.tolist())) >= 3:
+                from sklearn.model_selection import GroupKFold
+                cv_obj = GroupKFold(n_splits=min(cv_folds, len(set(groups.tolist()))))
+                cv_kw = {"groups": groups}
+            else:
+                cv_obj, cv_kw = cv_folds, {}
+            gbr_cv = cross_val_score(gbr_simple, X, y_first, cv=cv_obj,
+                                      scoring="neg_mean_squared_error", **cv_kw).mean()
+            mlp_cv = cross_val_score(mlp_simple, X, y_first, cv=cv_obj,
+                                      scoring="neg_mean_squared_error", **cv_kw).mean()
 
             print(f"    CV MSE — GBR: {-gbr_cv:.5f}  MLP: {-mlp_cv:.5f}")
 
@@ -2191,6 +2137,136 @@ class StyleTransferModel:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  EVALUACION NO CIRCULAR (v3.1)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def independent_style_features(midi_path: str) -> Optional[np.ndarray]:
+    """
+    40 rasgos de estilo que el GA NO usa en su fitness:
+      12  histograma de clases de altura relativo a la tonica detectada
+      13  histograma de |intervalo| entre notas sucesivas por pista (0..12+)
+       7  histograma de duraciones (log2 en pulsos, -4..2)
+       8  histograma de fase metrica (posicion del ataque dentro del pulso)
+    Todos normalizados a suma 1 (invariantes a transposicion y a tempo).
+    """
+    try:
+        mid = mido.MidiFile(midi_path)
+    except Exception:
+        return None
+    tpb = mid.ticks_per_beat or 480
+    notes_all, ivs, durs, phases = [], [], [], []
+    for track in mid.tracks:
+        tick, active, last_pitch = 0, {}, None
+        for msg in track:
+            tick += msg.time
+            if msg.type not in ("note_on", "note_off"):
+                continue
+            if getattr(msg, "channel", 0) == 9:
+                continue
+            if msg.type == "note_on" and msg.velocity > 0:
+                active[msg.note] = tick
+                notes_all.append(msg.note)
+                phases.append((tick % tpb) / tpb)
+                if last_pitch is not None:
+                    ivs.append(min(abs(msg.note - last_pitch), 12))
+                last_pitch = msg.note
+            elif msg.note in active:
+                d = (tick - active.pop(msg.note)) / tpb
+                if d > 0:
+                    durs.append(d)
+    if len(notes_all) < 8:
+        return None
+    root, _mode = detect_tonality(notes_all)
+    pc = np.zeros(12)
+    for n in notes_all:
+        pc[(n - root) % 12] += 1
+    iv = np.bincount(ivs, minlength=13)[:13].astype(float) if ivs else np.zeros(13)
+    dh = np.zeros(7)
+    for d in durs:
+        dh[int(np.clip(round(math.log2(d)) + 4, 0, 6))] += 1
+    ph = np.zeros(8)
+    for f in phases:
+        ph[min(int(f * 8), 7)] += 1
+    parts = [pc, iv, dh, ph]
+    return np.concatenate([x / max(x.sum(), 1e-9) for x in parts])
+
+
+class StyleGap:
+    """Distancia estandarizada de un MIDI a la COLECCION destino en los rasgos
+    independientes (0 = tipico del destino; ~1 = un desvio tipico de distancia)."""
+
+    def __init__(self, dst_paths: list):
+        feats = [f for f in (independent_style_features(p) for p in dst_paths)
+                 if f is not None]
+        self.ok = len(feats) >= 3
+        if self.ok:
+            F = np.array(feats)
+            self.mu = F.mean(axis=0)
+            self.sd = F.std(axis=0) + 0.03     # suelo: evita dividir por ~0
+        self.n = len(feats)
+
+    def __call__(self, midi_path: str) -> Optional[float]:
+        f = independent_style_features(midi_path)
+        if f is None or not self.ok:
+            return None
+        return float(np.sqrt(np.mean(((f - self.mu) / self.sd) ** 2)))
+
+
+def evaluate_transfer(src_paths: list, params_by_method: dict, gap: "StyleGap",
+                      tmp_dir: str) -> dict:
+    """Aplica, para cada origen, los parametros de cada metodo y mide el gap
+    de estilo (rasgos independientes) antes y despues.
+    params_by_method: {metodo: [params_dict por origen]}"""
+    out = {}
+    base = [gap(p) for p in src_paths]
+    for method, plist in params_by_method.items():
+        deltas, wins, n = [], 0, 0
+        for i, (sp, prm) in enumerate(zip(src_paths, plist)):
+            if base[i] is None or prm is None:
+                continue
+            outp = os.path.join(tmp_dir, f"ev_{method}_{i}.mid")
+            if not apply_transforms(sp, prm, outp):
+                continue
+            g = gap(outp)
+            if g is None:
+                continue
+            n += 1
+            deltas.append((base[i] - g) / max(base[i], 1e-9))   # >0 = mas cerca
+            wins += int(g < base[i])
+        out[method] = {"n": n, "mean_rel_gap_reduction": float(np.mean(deltas)) if deltas else None,
+                       "win_rate": (wins / n) if n else None}
+    out["_baseline_gap_mean"] = float(np.mean([b for b in base if b is not None])) if any(b is not None for b in base) else None
+    return out
+
+
+def cross_validated_model_eval(X_raw: np.ndarray, Y_raw: np.ndarray,
+                               model_builder, n_augment: int, k: int = 10) -> Optional[dict]:
+    """Validacion cruzada por pares REALES. La augmentacion (jitter) se aplica
+    solo a los pliegues de entrenamiento. Compara el modelo con predecir la
+    media de los parametros de entrenamiento. Devuelve tambien las predicciones
+    fuera de muestra (Y_hat) para evaluar la transformacion resultante."""
+    from sklearn.model_selection import KFold
+    n = len(X_raw)
+    if n < 6:
+        return None
+    k = max(2, min(k, n))
+    Y_hat = np.zeros_like(Y_raw)
+    Y_mean = np.zeros_like(Y_raw)
+    for tr, te in KFold(k, shuffle=True, random_state=0).split(X_raw):
+        Xa, Ya = augment_training_data(X_raw[tr], Y_raw[tr], n_augment=n_augment)
+        m = model_builder()
+        m.fit(Xa, Ya)
+        Y_hat[te] = np.clip(m.predict(X_raw[te]), 0, 1)
+        Y_mean[te] = Y_raw[tr].mean(axis=0)
+    mse_model = float(np.mean((Y_raw - Y_hat) ** 2))
+    mse_mean = float(np.mean((Y_raw - Y_mean) ** 2))
+    return {"folds": k, "mse_model": mse_model, "mse_mean_baseline": mse_mean,
+            "ratio": mse_model / max(mse_mean, 1e-12),
+            "model_beats_mean": mse_model < 0.9 * mse_mean,
+            "_Y_hat": Y_hat}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  UTILIDADES
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -2219,6 +2295,74 @@ def vectorize_folder(paths: list[str], label: str) -> dict[str, np.ndarray]:
 # ══════════════════════════════════════════════════════════════════════════════
 #  MODO TRAIN
 # ══════════════════════════════════════════════════════════════════════════════
+
+def _warn_if_unvalidated(model) -> None:
+    ev = (getattr(model, "training_meta", {}) or {}).get("evaluation") or {}
+    if ev.get("verdict") in ("debil", "no_validable", "sin_gap"):
+        print(f"  {c('yellow')}⚠ Este modelo no superó la validación no circular "
+              f"({ev.get('verdict')}): sus resultados son una heurística, no estilo "
+              f"demostrado.{c('reset')}")
+
+
+def run_honest_evaluation(model, X_raw, Y_raw, results_log, dst_midis, n_augment) -> dict:
+    import tempfile, shutil
+    print(f"\n{c('bold')}  [Evaluación no circular]{c('reset')}")
+    evaluation: dict = {}
+    builder = model._build_mlp if model.model_type == "MLP" else model._build_gbr
+    cv = cross_validated_model_eval(X_raw, Y_raw, builder, n_augment)
+    if cv is None:
+        print(f"  {c('yellow')}Menos de 6 pares reales: no hay datos para validar el modelo. "
+              f"Trátalo como una heurística no validada.{c('reset')}")
+        evaluation["verdict"] = "no_validable"
+        return evaluation
+    Y_hat = cv.pop("_Y_hat")
+    evaluation["cv"] = cv
+    print(f"  CV por pares reales ({cv['folds']} pliegues): MSE modelo={cv['mse_model']:.5f}  "
+          f"MSE «parámetros medios»={cv['mse_mean_baseline']:.5f}  (ratio {cv['ratio']:.2f})")
+    if not cv["model_beats_mean"]:
+        print(f"  {c('yellow')}⚠ El modelo NO supera a predecir los parámetros medios del "
+              f"entrenamiento: no ha aprendido una transformación dependiente del origen.{c('reset')}")
+
+    gap = StyleGap(dst_midis)
+    if not gap.ok:
+        print(f"  {c('yellow')}Menos de 3 destinos válidos: sin rasgos independientes.{c('reset')}")
+        evaluation["verdict"] = "sin_gap"
+        return evaluation
+    srcs = [r["src"] for r in results_log]
+    rng = random.Random(7)
+    params = {
+        "neutro":          [neutral_params() for _ in srcs],
+        "parametros_medios": [denormalize_params(Y_raw.mean(axis=0)) for _ in srcs],
+        "aleatorio":       [random_params(rng) for _ in srcs],
+        "GA_oraculo":      [r["best_params"] for r in results_log],
+        "modelo_CV":       [denormalize_params(Y_hat[i]) for i in range(len(srcs))],
+    }
+    tmp = tempfile.mkdtemp(prefix="gst_eval_")
+    try:
+        ev = evaluate_transfer(srcs, params, gap, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    evaluation["transfer"] = ev
+    print(f"  Distancia de estilo al destino (rasgos independientes; origen medio = "
+          f"{ev['_baseline_gap_mean']:.3f}). Reducción relativa media (+ = más cerca):")
+    for m in ("neutro", "parametros_medios", "aleatorio", "GA_oraculo", "modelo_CV"):
+        r = ev[m]
+        if r["n"]:
+            print(f"    {m:<18} {r['mean_rel_gap_reduction']:+.1%}   "
+                  f"acerca en {r['win_rate']:.0%} de {r['n']} pares")
+    mcv, mmean = ev["modelo_CV"], ev["parametros_medios"]
+    if mcv["n"] and mmean["n"]:
+        better = (mcv["mean_rel_gap_reduction"] or -9) > (mmean["mean_rel_gap_reduction"] or -9) + 0.02
+        evaluation["verdict"] = "ok" if (better and (mcv["mean_rel_gap_reduction"] or 0) > 0.02) else "debil"
+        if evaluation["verdict"] == "debil":
+            print(f"  {c('yellow')}⚠ Veredicto: el modelo no acerca de forma demostrable al estilo "
+                  f"destino más que aplicar los parámetros medios. Cualquier mejora de "
+                  f"«fitness» del GA es similitud en estadísticas optimizadas, no estilo.{c('reset')}")
+        else:
+            print(f"  {c('green')}Veredicto: el modelo acerca al destino más que los parámetros "
+                  f"medios, medido en rasgos que el GA no optimiza.{c('reset')}")
+    return evaluation
+
 
 def mode_train(args):
     print(f"\n{c('bold')}{c('cyan')}  STYLE TRANSFER v{VERSION} — modo TRAIN{c('reset')}")
@@ -2339,6 +2483,7 @@ def mode_train(args):
     # ── [4/5] Augmentación de datos sintéticos ────────────────────────────
     print(f"\n{c('bold')}  [4/5] Augmentación de datos (×{args.augment})...{c('reset')}")
     X, Y = augment_training_data(X_raw, Y_raw, n_augment=args.augment)
+    groups = np.tile(np.arange(len(X_raw)), args.augment + 1)
     print(f"  Muestras tras augmentación: {len(X)} "
           f"({len(X_raw)} reales + {len(X) - len(X_raw)} sintéticas)")
 
@@ -2346,7 +2491,7 @@ def mode_train(args):
     print(f"\n{c('bold')}  [5/5] Entrenando modelo (MLP vs GBR auto-selección)...{c('reset')}")
 
     model = StyleTransferModel(n_segments=n_segs)
-    model.fit(X, Y, meta={
+    model.fit(X, Y, groups=groups, meta={
         "version": VERSION,
         "n_pairs": len(X_raw),
         "n_augmented": len(X),
@@ -2364,7 +2509,14 @@ def mode_train(args):
 
     Y_pred = model.model.predict(X_raw)
     train_mse = float(np.mean((Y_raw - Y_pred) ** 2))
-    print(f"  MSE en datos reales (normalizado): {train_mse:.5f}")
+    print(f"  MSE en datos de entrenamiento (optimista, NO es una medida de calidad): {train_mse:.5f}")
+
+    # ── Evaluación no circular ────────────────────────────────────────────
+    evaluation = None
+    if not getattr(args, "no_eval", False):
+        evaluation = run_honest_evaluation(
+            model, X_raw, Y_raw, results_log, dst_midis, args.augment)
+        model.training_meta["evaluation"] = evaluation
 
     model_path = args.model if args.model.endswith(".pkl") else args.model + ".pkl"
     model.save(_ensure_parent(model_path))
@@ -2408,6 +2560,7 @@ def mode_transform(args):
         sys.exit(1)
 
     model = StyleTransferModel.load(args.model)
+    _warn_if_unvalidated(model)
     meta  = model.training_meta
     n_segs = getattr(model, "n_segments", 1)
     per_track = meta.get("per_track", False)
@@ -2564,6 +2717,7 @@ def mode_verbose(args):
             sys.exit(1)
         print(f"  Fuente de parámetros: {c('yellow')}modelo {args.model}{c('reset')}")
         model = StyleTransferModel.load(args.model)
+        _warn_if_unvalidated(model)
         vec = vectorize_midi(input_path)
         if vec is None:
             print(f"  {c('red')}ERROR: No se pudo vectorizar el MIDI.{c('reset')}")
@@ -2715,7 +2869,7 @@ def mode_apply(args):
     No necesita un modelo entrenado.
 
     Ejemplo:
-      python genetic_style_transfer.py apply entrada.mid \\
+      python style_transfer_v2.py apply entrada.mid \\
           --params "tempo_factor=1.8, pitch_shift=3, velocity_scale=1.2" \\
           --output salida.mid
     """
@@ -2794,7 +2948,7 @@ def mode_block(args):
     de los operadores indicados en --block.
 
     Ejemplo:
-      python genetic_style_transfer.py block entrada.mid --model modelo.pkl \\
+      python style_transfer_v2.py block entrada.mid --model modelo.pkl \\
           --block "tempo_factor, register_remap_low, register_remap_high" \\
           --output salida.mid
     """
@@ -2806,6 +2960,7 @@ def mode_block(args):
         sys.exit(1)
 
     model = StyleTransferModel.load(args.model)
+    _warn_if_unvalidated(model)
     meta = model.training_meta
     print(f"  Modelo: {meta.get('n_pairs','?')} pares, tipo={model.model_type}")
 
@@ -2932,7 +3087,7 @@ def mode_block(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        prog="genetic_style_transfer.py",
+        prog="style_transfer_v3.py",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=textwrap.dedent("""\
             STYLE TRANSFER v3.0 — Transferencia de estilo musical
@@ -2953,6 +3108,8 @@ def main():
     p_train.add_argument("--ga-pop",     type=int,   default=40)
     p_train.add_argument("--ga-tol",     type=float, default=0.01)
     p_train.add_argument("--augment",    type=int,   default=4)
+    p_train.add_argument("--no-eval",    action="store_true",
+        help="Omitir la evaluación no circular (CV + rasgos independientes)")
     p_train.add_argument("--segments",   type=int,   default=1,
         help="Nº de segmentos temporales para vectorización [default: 1]")
     p_train.add_argument("--warm-start", action="store_true",

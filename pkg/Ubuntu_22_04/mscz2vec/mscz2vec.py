@@ -23,7 +23,10 @@ VECTORES DISPONIBLES:
   stability     — Perfil de estabilidad tonal
   novelty       — Vector de novedad estructural
   entropy       — Entropía y sorpresa
-  lerdahl       — Energía según teoría de Lerdahl
+  lerdahl       — Energía de tensión por distancia de acorde TPS (Lerdahl 2001,
+                  versión simplificada: sin regiones ni árbol prolongacional)
+  stability_proxy — Perfil de estabilidad/tensión por reglas simples (antiguo
+                  «lerdahl»: nada que ver con el TPS; se conserva como proxy)
   tonnetz       — Distancias en el Tonnetz
   psychoacoustic — Características psicoamácusticas
   modal         — Intercambio modal
@@ -33,6 +36,12 @@ VECTORES DISPONIBLES:
 ────────────────────────────────────────────────────────────────────────────
 Entradas y salidas
 ────────────────────────────────────────────────────────────────────────────
+  NOTA SOBRE VALIDEZ: «unified» y «emotion» usan proxies heurísticos de
+  valencia/activación (modo + consonancia + densidad + registro), NO medidas
+  validadas con oyentes. Reducen la pieza a medias globales (pierden la
+  estructura temporal). Úsense para comparar piezas entre sí, no como
+  etiquetas emocionales absolutas.
+
   Imprime los vectores solicitados por stdout.
   Con --output: guarda un JSON con todos los vectores solicitados.
 
@@ -4620,10 +4629,13 @@ def entropy_surprise_vector(score, n_gram=3):
 # =========================
 
 
-def calculate_lerdahl_tension(score):
+def calculate_stability_tension(score):
     """
-    Calcula la curva de tensión basada en la jerarquía tonal de Lerdahl y Jackendoff.
-    Corregido para usar .isConsonant() y .pitchFromDegree()
+    PROXY de tensión por nota (NO es el TPS de Lerdahl): estabilidad por
+    pertenencia a la tríada de tónica {tónica 0, dominante 1, mediante 2,
+    resto 4, cromática +3}, disonancia de acorde, masa sonora y duración corta.
+    Se conserva como vector «stability_proxy». Antes se llamaba
+    calculate_lerdahl_tension, nombre que prometía más teoría de la que hay.
     """
     try:
         main_key = score.analyze('key')
@@ -4687,12 +4699,138 @@ def calculate_lerdahl_tension(score):
 
     return tension_profile, main_key
 
-def lerdahl_energy_vector(score):
+# ----------------------------------------------------------------------------
+#  TPS simplificado (Lerdahl 2001, "Tonal Pitch Space"): distancia de acorde
+# ----------------------------------------------------------------------------
+# δ(x→y) = j + k  (i = distancia de región = 0: se asume una sola tonalidad)
+#   j: pasos entre las raíces en la cadena de quintas (con signo, relativa a la
+#      tónica; funciona también para raíces no diatónicas)
+#   k: nº de clases de altura del espacio básico de y (niveles a–c) que NO
+#      están en el mismo nivel del espacio básico de x
+# Comprobado: I→I=0, I→V=5, I→IV=5 (coinciden con Lerdahl). Otros valores
+# (p.ej. I→ii=8) pueden diferir en ±1 de las tablas publicadas.
+# NO implementa: cambios de región (i), árbol prolongacional (tensión
+# jerárquica real), atracción melódica ni disonancia sensorial.
+
+_TPS_TEMPLATES = {
+    'maj': (0, 4, 7), 'min': (0, 3, 7), 'dim': (0, 3, 6), 'aug': (0, 4, 8),
+    'dom7': (0, 4, 7, 10), 'maj7': (0, 4, 7, 11), 'min7': (0, 3, 7, 10),
+    'hdim7': (0, 3, 6, 10),
+}
+
+
+def _tps_basic_space(root, quality):
+    """Niveles a–c del espacio básico de un acorde (conjuntos de clases de altura)."""
+    iv = _TPS_TEMPLATES[quality]
+    third = (root + iv[1]) % 12
+    fifth = (root + iv[2]) % 12
+    return [{root}, {root, fifth}, {root, third, fifth}]
+
+
+def _fifths_index(pc, tonic_pc):
+    """Posición con signo (-6..5) del pc en la cadena de quintas respecto a la tónica."""
+    f = ((pc - tonic_pc) * 7) % 12
+    return f - 12 if f > 5 else f
+
+
+def tps_chord_distance(x, y, tonic_pc):
+    """δ(x→y) con x, y = (raíz_pc, calidad). Sin distancia de región."""
+    (rx, qx), (ry, qy) = x, y
+    j = min(abs(_fifths_index(rx, tonic_pc) - _fifths_index(ry, tonic_pc)), 7)
+    sx, sy = _tps_basic_space(rx, qx), _tps_basic_space(ry, qy)
+    k = sum(len(ly - lx) for lx, ly in zip(sx, sy))
+    return j + k
+
+
+def _best_chord_from_chroma(chroma):
+    best, best_sc = (0, 'maj'), -1.0
+    for root in range(12):
+        for q, iv in _TPS_TEMPLATES.items():
+            tpl = np.zeros(12)
+            for i in iv:
+                tpl[(root + i) % 12] = 1.0
+            nrm = np.linalg.norm(chroma) * np.linalg.norm(tpl)
+            sc = float(chroma @ tpl / nrm) if nrm > 0 else 0.0
+            # ligera preferencia por tríadas a igualdad (evita séptimas espurias)
+            sc -= 0.02 * (len(iv) - 3)
+            if sc > best_sc:
+                best, best_sc = (root, q), sc
+    return best
+
+
+def calculate_tps_tension(score, window_ql=2.0):
+    """
+    Perfil de tensión por acorde con el TPS simplificado.
+    Segmenta la obra en ventanas de `window_ql` negras, estima el acorde de
+    cada una (croma ponderado por duración + plantillas) y calcula:
+      delta_tonic — δ(acorde→tónica):  distancia a la estabilidad máxima
+      delta_prev  — δ(acorde anterior→acorde): tensión horizontal
+      tension     = delta_tonic + 0.5·delta_prev
+    Devuelve (perfil, tonalidad) con entradas {'tension','m','b','obj',...}.
+    """
+    try:
+        main_key = score.analyze('key')
+    except Exception:
+        main_key = key.Key('C')
+    tonic_pc = main_key.tonic.pitchClass
+    tonic_chord = (tonic_pc, 'min' if main_key.mode == 'minor' else 'maj')
+
+    buckets = defaultdict(lambda: np.zeros(12))
+    first_note = {}
+    for n in score.flatten().notes:
+        off, dur = float(n.offset), float(n.duration.quarterLength)
+        if dur <= 0:
+            continue
+        pcs = [p.pitchClass for p in (n.pitches if n.isChord else [n.pitch])]
+        end = off + dur
+        b0, b1 = int(off // window_ql), int(max(end - 1e-9, off) // window_ql)
+        for b in range(b0, b1 + 1):
+            lo, hi = max(off, b * window_ql), min(end, (b + 1) * window_ql)
+            if hi > lo:
+                for pc in pcs:
+                    buckets[b][pc] += (hi - lo)
+                first_note.setdefault(b, n)
+    profile, prev = [], None
+    for b in sorted(buckets):
+        chroma = buckets[b]
+        if chroma.sum() <= 0:
+            continue
+        chord = _best_chord_from_chroma(chroma)
+        d_tonic = tps_chord_distance(chord, tonic_chord, tonic_pc)
+        d_prev = tps_chord_distance(prev, chord, tonic_pc) if prev else 0
+        n0 = first_note[b]
+        profile.append({
+            'tension': d_tonic + 0.5 * d_prev,
+            'delta_tonic': d_tonic, 'delta_prev': d_prev,
+            'chord': chord,
+            'm': n0.measureNumber, 'b': n0.beat, 'obj': n0,
+        })
+        prev = chord
+    return profile, main_key
+
+
+def calculate_lerdahl_tension(score):
+    """Compatibilidad: ahora devuelve el perfil TPS. Si no hay acordes
+    detectables, cae al proxy (calculate_stability_tension)."""
+    profile, k = calculate_tps_tension(score)
+    if not profile:
+        return calculate_stability_tension(score)
+    return profile, k
+
+
+def stability_proxy_vector(score):
+    """Mismo vector de 8 dimensiones que «lerdahl», pero sobre el proxy
+    por nota (calculate_stability_tension)."""
+    return lerdahl_energy_vector(score, _profile_fn=calculate_stability_tension)
+
+
+def lerdahl_energy_vector(score, _profile_fn=None):
     """
     Genera un vector semántico de 8 dimensiones y vuelca por consola
-    la energía media calculada para cada compás.
+    la energía media calculada para cada compás. Por defecto usa el perfil
+    TPS por acorde; con _profile_fn se puede inyectar otro generador de perfil.
     """
-    profile, m_key = calculate_lerdahl_tension(score)
+    profile, m_key = (_profile_fn or calculate_lerdahl_tension)(score)
     if not profile:
         return np.zeros(8)
 
@@ -7345,6 +7483,7 @@ VECTOR_EXTRACTORS = {
     "novelty":       lambda s, _: novelty_structure_vector(s),
     "entropy":       lambda s, _: entropy_surprise_vector(s),
     "lerdahl":       lambda s, _: lerdahl_energy_vector(s),
+    "stability_proxy": lambda s, _: stability_proxy_vector(s),
     "tonnetz":       lambda s, _: tonnetz_distance_vector(s),
     "psychoacoustic": lambda s, _: psychoacoustic_vector(s),
     "modal":         lambda s, _: modal_interchange_features(s),

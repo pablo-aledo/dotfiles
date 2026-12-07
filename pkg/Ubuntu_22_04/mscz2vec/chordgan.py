@@ -2,27 +2,29 @@
 r"""
 chordgan.py — Chordgan: transferencia de estilo MIDI condicionada por chroma
 (sin TF)
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
 CONCEPTO:
-  Reimplementación del paper «ChordGAN» (Lu & Dubnov, UCSD 2021) sin
-  TensorFlow. Sustituye la GAN original por un generador condicional
-  basado en Ridge/KNN que aprende a mapear vectores chroma → piano rolls.
-
-  El condicionamiento es idéntico al original:
-    • El generador recibe el chroma del MIDI a transformar (12D por paso)
-    • Produce un piano roll con el «estilo» aprendido del corpus A
-  Además se añade pérdida de ciclo (F(G(x)) ≈ x) mediante un segundo
-  mapper inverso, igual que cycle_gan_style_transfer.py.
+  Inspirado en «ChordGAN» (Lu & Dubnov, UCSD 2021) pero NO es una GAN: no hay
+  discriminador y la v1.0 (Ridge/KNN + «ciclo») daba una media emborronada de
+  texturas, no un estilo. Desde la v1.1 el solver por defecto es «retrieve»:
+  para cada ventana del MIDI de entrada se buscan en el corpus ventanas reales
+  con el mismo chroma (en cualquier transposición) y se muestrea una. Así la
+  salida conserva la armonía y toma ritmo, textura y registro de música real.
+  Limitaciones: no hay continuidad melódica entre ventanas (cada una se elige
+  por separado; ventanas de 4 pasos ≈ 0,5 s) y la melodía original se pierde
+  (solo se conserva el chroma). Solvers ridge/knn quedan como línea base; train
+  valida por obra (armonía conservada vs azar, nitidez, densidad).
+  --lambda-cycle e --iters están obsoletos (sin efecto).
 
 REPRESENTACIÓN:
   Piano roll: notas MIDI 24-101 (78 notas, C1–D#7), binarizado
   Canal de ritmo: onset detection (78D extra) → vector de 156D
   Segmentación: ventanas de num_steps pasos a fs=8 step/s
-  Chroma: 12 clases por ventana, extraído del propio piano roll
+  Chroma: 12 clases por paso, extraído del propio piano roll
 
 ────────────────────────────────────────────────────────────────────────────
 Modos de uso
@@ -46,11 +48,11 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --corpus       dir   io=in required  # Carpeta con los MIDIs del corpus
 --model        file  default=chordgan.pkl io=out ext=pkl  # Ruta del modelo a guardar [default…
 --steps        int   default=4 min=0  # Pasos por ventana de entrenamiento [default: 4]
---solver       enum  default=ridge values=ridge|knn  # Regresor base [default: ridge]
+--solver       enum  default=retrieve values=retrieve|ridge|knn  # retrieve=ventanas reales (recomendado); ridge/knn=regresión base [default: retrieve]
 --alpha        float default=1.0 typical=0..1  # Regularización Ridge [default: 1.0]
---k            int   default=5  # Vecinos para KNN [default: 5]
---lambda-cycle float default=10.0  # Peso pérdida de ciclo [default: 10.0]
---iters        int   default=50 min=0  # Iteraciones de refinamiento [default: 50]
+--k            int   default=5  # Candidatos (retrieve) / vecinos (knn) [default: 5]
+--lambda-cycle float default=10.0  # OBSOLETO: sin efecto desde v1.1 [default: 10.0]
+--iters        int   default=50 min=0  # OBSOLETO: sin efecto desde v1.1 [default: 50]
 --seed         int   default=42
 --verbose      bool  default=false
 [transfer]
@@ -90,11 +92,11 @@ Ejemplos de uso
     --corpus DIR       Carpeta con MIDIs del corpus a aprender
     --model  FILE      Ruta del modelo a guardar [default: chordgan.pkl]
     --steps  N         Pasos por ventana de entrenamiento [default: 4]
-    --solver STR       ridge | knn [default: ridge]
+    --solver STR       retrieve | ridge | knn [default: retrieve]
     --alpha  F         Regularización Ridge [default: 1.0]
     --k      N         Vecinos para KNN [default: 5]
     --lambda-cycle F   Peso de la pérdida de ciclo [default: 10.0]
-    --iters  N         Iteraciones de refinamiento [default: 50]
+    --iters  N         OBSOLETO (sin efecto) [default: 50]
     --seed   N         Semilla aleatoria [default: 42]
     --verbose          Mostrar pérdidas por iteración
 
@@ -364,7 +366,7 @@ def segment_roll(roll: np.ndarray, num_steps: int) -> tuple[np.ndarray, np.ndarr
 # ══════════════════════════════════════════════════════════════════════════════
 
 def load_corpus(directory: str, num_steps: int,
-                verbose: bool = False) -> tuple[np.ndarray, np.ndarray]:
+                verbose: bool = False, return_groups: bool = False):
     """
     Carga todos los MIDIs de *directory* y los segmenta.
     Retorna (X_roll, X_chroma) con todas las ventanas concatenadas.
@@ -382,9 +384,10 @@ def load_corpus(directory: str, num_steps: int,
 
     if not files:
         print(f"  AVISO: no se encontraron MIDIs en {directory}")
-        return np.zeros((0, num_steps * ROLL_DIM)), np.zeros((0, num_steps * CHROMA_DIM))
+        z = (np.zeros((0, num_steps * ROLL_DIM)), np.zeros((0, num_steps * CHROMA_DIM)))
+        return (*z, np.zeros(0, dtype=int)) if return_groups else z
 
-    all_rolls, all_chromas = [], []
+    all_rolls, all_chromas, all_groups = [], [], []
     ok = 0
     for f in files:
         try:
@@ -393,6 +396,7 @@ def load_corpus(directory: str, num_steps: int,
             if rw.shape[0] > 0:
                 all_rolls.append(rw)
                 all_chromas.append(cw)
+                all_groups.append(np.full(rw.shape[0], ok, dtype=int))
                 ok += 1
                 if verbose:
                     print(f"    ✓ {os.path.basename(f):40s}  {rw.shape[0]} ventanas")
@@ -402,11 +406,14 @@ def load_corpus(directory: str, num_steps: int,
 
     print(f"  {ok}/{len(files)} MIDIs cargados")
     if not all_rolls:
-        return np.zeros((0, num_steps * ROLL_DIM)), np.zeros((0, num_steps * CHROMA_DIM))
+        z = (np.zeros((0, num_steps * ROLL_DIM)), np.zeros((0, num_steps * CHROMA_DIM)))
+        return (*z, np.zeros(0, dtype=int)) if return_groups else z
 
     X_roll   = np.concatenate(all_rolls,   axis=0)
     X_chroma = np.concatenate(all_chromas, axis=0)
     print(f"  Total ventanas: {X_roll.shape[0]}  |  dim roll: {X_roll.shape[1]}  |  dim chroma: {X_chroma.shape[1]}")
+    if return_groups:
+        return X_roll, X_chroma, np.concatenate(all_groups)
     return X_roll, X_chroma
 
 
@@ -421,83 +428,114 @@ def _build_mapper(solver: str, alpha: float, k: int):
     return Ridge(alpha=alpha, fit_intercept=True)
 
 
+def _shift_notes(win: np.ndarray, num_steps: int, shift: int) -> np.ndarray:
+    """Transpone `shift` semitonos una ventana aplanada (steps*ROLL_DIM) sin
+    wrap-around: las notas que salen del rango se descartan."""
+    w = win.reshape(num_steps, 2, N_NOTES)
+    if shift == 0:
+        return win.copy()
+    out = np.zeros_like(w)
+    if shift > 0:
+        out[:, :, shift:] = w[:, :, :N_NOTES - shift]
+    else:
+        out[:, :, :N_NOTES + shift] = w[:, :, -shift:]
+    return out.reshape(-1)
+
+
 class ChordGANModel:
     """
-    Modelo chroma-condicionado con pérdida de ciclo.
+    Transferencia de estilo condicionada por chroma (v1.1).
 
-    G: chroma → roll  (generador directo)
-    F: roll  → chroma (inverso aproximado para pérdida de ciclo)
+    DISEÑO (honesto): no es una GAN. Solvers:
+      · retrieve (por defecto): para cada ventana del MIDI de entrada se
+        recuperan del corpus las ventanas REALES cuyo chroma encaja mejor
+        (con transposición a cualquier tonalidad) y se muestrea una. La salida
+        conserva armonía (chroma) y toma ritmo/textura/registro de música real
+        del estilo; no hay promedios borrosos.
+      · ridge / knn: regresión chroma→roll con MSE. Predicen la MEDIA de las
+        texturas compatibles (salida emborronada que el umbral binariza); se
+        mantienen solo como línea base comparable.
+    El «ciclo» de la v1.0 (reajustar con residuos) no era una pérdida de ciclo
+    real y se ha eliminado; F(G(x)) se mide una vez como diagnóstico.
     """
 
-    def __init__(self, solver='ridge', alpha=1.0, k=5,
+    def __init__(self, solver='retrieve', alpha=1.0, k=5,
                  lambda_cycle=10.0, num_steps=4, iters=50):
         self.solver       = solver
         self.alpha        = alpha
         self.k            = k
-        self.lambda_cycle = lambda_cycle
+        self.lambda_cycle = lambda_cycle   # obsoleto (sin efecto)
         self.num_steps    = num_steps
-        self.iters        = iters
+        self.iters        = iters          # obsoleto (sin efecto)
 
-        self.G  = None   # chroma → roll
-        self.F  = None   # roll   → chroma
+        self.G  = None   # chroma → roll (solo ridge/knn)
+        self.F  = None   # roll   → chroma (diagnóstico de ciclo)
         self.scaler_c = StandardScaler()
         self.scaler_r = StandardScaler()
+        self.bank_roll = None      # uint8 (N, steps*ROLL_DIM)  (retrieve)
+        self.bank_chroma = None    # float32 (N, steps, 12)
 
         self.corpus_name    = ''
         self.n_train_files  = 0
         self.n_train_wins   = 0
         self.losses_history = []
+        self.eval_report    = {}
+        self._rng = np.random.RandomState(42)
 
     # ── Entrenamiento ─────────────────────────────────────────────────────────
 
     def fit(self, X_roll: np.ndarray, X_chroma: np.ndarray,
             verbose: bool = False) -> None:
-        """
-        Entrena G y F con refinamiento iterativo y pérdida de ciclo.
-        X_roll   (N, num_steps * ROLL_DIM)
-        X_chroma (N, num_steps * CHROMA_DIM)
-        """
+        """X_roll (N, steps*ROLL_DIM); X_chroma (N, steps*CHROMA_DIM)."""
+        if self.solver == 'retrieve':
+            keep = X_chroma.reshape(len(X_chroma), -1).sum(axis=1) > 0  # sin silencios
+            self.bank_roll = (X_roll[keep] > 0.5).astype(np.uint8)
+            self.bank_chroma = X_chroma[keep].reshape(-1, self.num_steps, CHROMA_DIM).astype(np.float32)
+            return
         Xc = self.scaler_c.fit_transform(X_chroma)
         Xr = self.scaler_r.fit_transform(X_roll)
-
-        # Entrenamiento inicial
         self.G = _build_mapper(self.solver, self.alpha, self.k)
         self.F = _build_mapper(self.solver, self.alpha, self.k)
         self.G.fit(Xc, Xr)
         self.F.fit(Xr, Xc)
-
+        cyc_G = float(np.mean((self.F.predict(self.G.predict(Xc)) - Xc) ** 2))
+        cyc_F = float(np.mean((self.G.predict(self.F.predict(Xr)) - Xr) ** 2))
+        self.losses_history = [{'iter': 0, 'cyc_G': cyc_G, 'cyc_F': cyc_F}]
         if verbose:
-            print(f"  {'Iter':>5}  {'cyc_G':>10}  {'cyc_F':>10}")
+            print(f"  Diagnóstico de ciclo: cyc_G={cyc_G:.4f}  cyc_F={cyc_F:.4f}")
 
-        # Refinamiento iterativo con pérdida de ciclo
-        for it in range(self.iters):
-            G_pred = self.G.predict(Xc)   # roll sintético
-            F_pred = self.F.predict(Xr)   # chroma sintético
+    # ── Generación por ventanas ──────────────────────────────────────────────
 
-            # Pérdida de ciclo: cuánto se aleja la reconstrucción
-            cyc_G = np.mean((self.F.predict(G_pred) - Xc) ** 2)
-            cyc_F = np.mean((self.G.predict(F_pred) - Xr) ** 2)
+    def _retrieve_windows(self, cw: np.ndarray) -> np.ndarray:
+        """cw (M, steps*12) → (M, steps*ROLL_DIM) con ventanas reales transpuestas."""
+        M = cw.shape[0]
+        q = cw.reshape(M, self.num_steps, CHROMA_DIM)
+        N = self.bank_chroma.shape[0]
+        out = np.zeros((M, self.num_steps * ROLL_DIM), dtype=np.float32)
+        kk = max(1, min(self.k, N))
+        for i in range(M):
+            if q[i].sum() == 0:
+                continue                      # silencio → silencio
+            best = np.empty((12, N), dtype=np.float32)
+            for sft in range(12):
+                shifted = np.roll(self.bank_chroma, sft, axis=2)
+                d = ((shifted - q[i]) ** 2).sum(axis=(1, 2))
+                best[sft] = d + 0.01 * min(sft, 12 - sft)  # preferir poca transposición
+            flat = best.reshape(-1)
+            top = np.argpartition(flat, kk - 1)[:kk]
+            w = 1.0 / (flat[top] + 1e-3)
+            pick = top[self._rng.choice(kk, p=w / w.sum())]
+            sft, j = divmod(int(pick), N)
+            # chroma roll +sft equivale a transponer +sft semitonos
+            out[i] = _shift_notes(self.bank_roll[j].astype(np.float32), self.num_steps, sft)
+        return out
 
-            self.losses_history.append({'iter': it, 'cyc_G': float(cyc_G), 'cyc_F': float(cyc_F)})
-
-            if verbose and (it % max(1, self.iters // 10) == 0 or it == self.iters - 1):
-                print(f"  {it:>5}  {cyc_G:>10.4f}  {cyc_F:>10.4f}")
-
-            # Reentrenar con residuos ponderados por la pérdida de ciclo
-            lc = self.lambda_cycle
-            # Augmentar X_chroma con los residuos de ciclo como regularización implícita
-            F_of_G = self.F.predict(G_pred)
-            residual_c = Xc - F_of_G
-            Xc_aug = Xc + (lc / (lc + 1.0)) * residual_c
-
-            G_of_F = self.G.predict(F_pred)
-            residual_r = Xr - G_of_F
-            Xr_aug = Xr + (lc / (lc + 1.0)) * residual_r
-
-            self.G = _build_mapper(self.solver, self.alpha, self.k)
-            self.F = _build_mapper(self.solver, self.alpha, self.k)
-            self.G.fit(Xc_aug, Xr)
-            self.F.fit(Xr_aug, Xc)
+    def _gen_windows(self, cw: np.ndarray) -> np.ndarray:
+        if self.solver == 'retrieve':
+            return self._retrieve_windows(cw)
+        Xc = self.scaler_c.transform(cw)
+        G = self.scaler_r.inverse_transform(self.G.predict(Xc))
+        return np.clip(G, 0.0, 1.0)
 
     # ── Transformación ────────────────────────────────────────────────────────
 
@@ -505,31 +543,70 @@ class ChordGANModel:
         """
         Aplica el estilo aprendido a un piano roll (T, ROLL_DIM).
         intensity: 0=original, 1=completamente transformado.
-        Retorna piano roll transformado (T, ROLL_DIM).
+        (retrieve: probabilidad por ventana de sustituir la original;
+         ridge/knn: mezcla lineal de la predicción con la original.)
         """
         T = roll.shape[0]
         rw, cw = segment_roll(roll, self.num_steps)
         if rw.shape[0] == 0:
             return roll
+        self._rng = np.random.RandomState(int(np.random.randint(0, 2**31 - 1)))
+        G_pred = self._gen_windows(cw)
 
-        Xc = self.scaler_c.transform(cw)
-        G_pred_scaled = self.G.predict(Xc)          # (N, roll_dim_scaled)
-        G_pred = self.scaler_r.inverse_transform(G_pred_scaled)
-        G_pred = np.clip(G_pred, 0.0, 1.0)
-
-        # Mezcla por intensidad
-        if intensity < 1.0:
+        if self.solver == 'retrieve':
+            use = self._rng.rand(rw.shape[0]) < intensity
+            G_pred = np.where(use[:, None], G_pred, rw)
+        elif intensity < 1.0:
             G_pred = intensity * G_pred + (1.0 - intensity) * rw
 
-        # Reensamblar a (T, ROLL_DIM)
         n_windows = rw.shape[0]
         out_roll = G_pred.reshape(n_windows * self.num_steps, ROLL_DIM)
-
-        # Rellenar si el roll original era más largo
         if T > out_roll.shape[0]:
             pad = np.zeros((T - out_roll.shape[0], ROLL_DIM), dtype=np.float32)
             out_roll = np.concatenate([out_roll, pad], axis=0)
         return out_roll[:T]
+
+    # ── Evaluación ───────────────────────────────────────────────────────────
+
+    def evaluate(self, X_roll_val: np.ndarray, X_chroma_val: np.ndarray,
+                 threshold: float = 0.35) -> dict:
+        """
+        Métricas sobre ventanas de obras NO vistas:
+          chroma_cos : coseno entre el chroma medio de entrada y de salida
+                       (¿conserva la armonía?). Línea base: ventana al azar.
+          sharp      : fracción de valores de salida ya binarios (≈0/1).
+          density_ratio : notas activas de salida / notas del corpus de estilo.
+        """
+        sel = X_chroma_val.reshape(len(X_chroma_val), -1).sum(axis=1) > 0
+        cv, rv = X_chroma_val[sel], X_roll_val[sel]
+        if len(cv) == 0:
+            return {}
+        cv = cv[:300]; rv = rv[:300]
+        out = self._gen_windows(cv)
+
+        def mean_chroma(rollwin):
+            r = rollwin.reshape(-1, 2, N_NOTES)[:, 0, :]      # (steps, 78)
+            c = np.zeros(12)
+            for i in range(N_NOTES):
+                c[(i + MIDI_LO) % 12] += r[:, i].sum()
+            return c
+
+        def cos(a, b):
+            na, nb = np.linalg.norm(a), np.linalg.norm(b)
+            return float(a @ b / (na * nb)) if na > 0 and nb > 0 else 0.0
+
+        c_out = [cos(mean_chroma(rv[i]), mean_chroma(out[i] >= threshold)) for i in range(len(rv))]
+        rnd = np.random.RandomState(0).permutation(len(rv))
+        c_rand = [cos(mean_chroma(rv[i]), mean_chroma(rv[rnd[i]])) for i in range(len(rv))]
+        sharp = float(((out < 0.05) | (out > 0.95)).mean())
+        dens_out = float((out.reshape(len(out), self.num_steps, 2, N_NOTES)[:, :, 0] >= threshold).sum(axis=(1, 2)).mean())
+        dens_in = float((rv.reshape(len(rv), self.num_steps, 2, N_NOTES)[:, :, 0] > 0.5).sum(axis=(1, 2)).mean())
+        rep = {'chroma_cos': float(np.mean(c_out)),
+               'chroma_cos_random_baseline': float(np.mean(c_rand)),
+               'sharp': sharp, 'density_out': dens_out, 'density_in': dens_in,
+               'n_windows': int(len(rv))}
+        self.eval_report = rep
+        return rep
 
     # ── Serialización ─────────────────────────────────────────────────────────
 
@@ -553,7 +630,7 @@ class ChordGANModel:
 
 def cmd_train(args):
     print("═" * 65)
-    print("  CHORDGAN v1.0 — TRAIN")
+    print("  CHORDGAN v1.1 — TRAIN")
     print("═" * 65)
     print(f"  Corpus       : {args.corpus}")
     print(f"  Modelo       : {args.model}")
@@ -561,8 +638,8 @@ def cmd_train(args):
     print(f"  Solver       : {args.solver}")
     print(f"  Alpha (Ridge): {args.alpha}")
     print(f"  K (KNN)      : {args.k}")
-    print(f"  λ ciclo      : {args.lambda_cycle}")
-    print(f"  Iteraciones  : {args.iters}")
+
+
     print(f"  Semilla      : {args.seed}")
     print()
 
@@ -574,12 +651,12 @@ def cmd_train(args):
 
     print("[1/3] Cargando corpus…")
     t0 = time.time()
-    X_roll, X_chroma = load_corpus(args.corpus, args.steps, verbose=args.verbose)
+    X_roll, X_chroma, groups = load_corpus(args.corpus, args.steps, verbose=args.verbose, return_groups=True)
     if X_roll.shape[0] == 0:
         print("ERROR: corpus vacío, no se puede entrenar.")
         sys.exit(1)
 
-    print(f"\n[2/3] Entrenando modelo (solver={args.solver}, iters={args.iters})…")
+    print(f"\n[2/3] Entrenando modelo (solver={args.solver})…")
     model = ChordGANModel(
         solver       = args.solver,
         alpha        = args.alpha,
@@ -589,17 +666,37 @@ def cmd_train(args):
         iters        = args.iters,
     )
     model.corpus_name   = os.path.basename(args.corpus.rstrip('/'))
-    model.n_train_files = X_roll.shape[0]
-    model.n_train_wins  = X_roll.shape[0]
-    model.fit(X_roll, X_chroma, verbose=args.verbose)
+    n_files = int(groups.max()) + 1 if len(groups) else 0
+    model.n_train_files = n_files
+    # Validación por obra: ~20 % de los MIDIs queda fuera del entrenamiento
+    rng_ = np.random.RandomState(args.seed)
+    val_files = set(rng_.permutation(n_files)[:max(1, n_files // 5)].tolist()) if n_files >= 5 else set()
+    is_val = np.isin(groups, list(val_files)) if val_files else np.zeros(len(groups), bool)
+    model.n_train_wins = int((~is_val).sum())
+    model.fit(X_roll[~is_val], X_chroma[~is_val], verbose=args.verbose)
+    if is_val.any():
+        rep = model.evaluate(X_roll[is_val], X_chroma[is_val])
+        if rep:
+            print("\n  Evaluación en obras no vistas:")
+            print(f"    Conserva armonía (cos chroma): {rep['chroma_cos']:.3f}  "
+                  f"(azar: {rep['chroma_cos_random_baseline']:.3f})")
+            print(f"    Nitidez de la salida         : {rep['sharp']:.3f}  (1.0 = binaria)")
+            print(f"    Densidad notas/ventana       : salida {rep['density_out']:.1f}  vs  "
+                  f"entrada {rep['density_in']:.1f}")
+            if rep['chroma_cos'] < rep['chroma_cos_random_baseline'] + 0.1:
+                print("    ⚠ La salida apenas respeta el chroma de entrada mejor que el azar.")
+            if rep['sharp'] < 0.9:
+                print("    ⚠ Salida emborronada (regresión a la media): el umbral decide "
+                      "las notas; usa --solver retrieve para texturas reales.")
+    else:
+        print("  ⚠ Menos de 5 MIDIs: sin validación independiente.")
 
     print(f"\n[3/3] Guardando modelo…")
     model.save(_ensure_parent(args.model))
 
     if model.losses_history:
         last = model.losses_history[-1]
-        print(f"\n  Pérdida ciclo G (final) : {last['cyc_G']:.4f}")
-        print(f"  Pérdida ciclo F (final) : {last['cyc_F']:.4f}")
+        print(f"\n  Diagnóstico ciclo G: {last['cyc_G']:.4f}   F: {last['cyc_F']:.4f}")
 
     elapsed = time.time() - t0
     print(f"\n  Tiempo total: {elapsed:.1f}s")
@@ -614,7 +711,7 @@ def cmd_train(args):
 
 def cmd_transfer(args):
     print("═" * 65)
-    print("  CHORDGAN v1.0 — TRANSFER")
+    print("  CHORDGAN v1.1 — TRANSFER")
     print("═" * 65)
     print(f"  Entrada    : {args.input}")
     print(f"  Modelo     : {args.model}")
@@ -716,7 +813,7 @@ def _analyze_roll(roll: np.ndarray, label: str, plot: bool) -> dict:
 
 def cmd_analyze(args):
     print("═" * 65)
-    print("  CHORDGAN v1.0 — ANALYZE")
+    print("  CHORDGAN v1.1 — ANALYZE")
     print("═" * 65)
     print(f"  Entrada: {args.input}")
     print()
@@ -777,7 +874,7 @@ def cmd_analyze(args):
 
 def cmd_info(args):
     print("═" * 65)
-    print("  CHORDGAN v1.0 — INFO")
+    print("  CHORDGAN v1.1 — INFO")
     print("═" * 65)
 
     if not os.path.isfile(args.model):
@@ -798,8 +895,10 @@ def cmd_info(args):
     print(f"  Solver           : {model.solver}")
     print(f"  Alpha (Ridge)    : {model.alpha}")
     print(f"  K (KNN)          : {model.k}")
-    print(f"  λ ciclo          : {model.lambda_cycle}")
-    print(f"  Iteraciones      : {model.iters}")
+    if getattr(model, 'eval_report', None):
+        r = model.eval_report
+        print(f"  Armonía conservada (cos chroma, obras no vistas): {r['chroma_cos']:.3f}  (azar {r['chroma_cos_random_baseline']:.3f})")
+        print(f"  Nitidez de salida: {r['sharp']:.3f}")
     print(f"  Dim chroma input : {model.num_steps * CHROMA_DIM}")
     print(f"  Dim roll output  : {model.num_steps * ROLL_DIM}")
 
@@ -821,7 +920,7 @@ def main():
         prog='chordgan',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=textwrap.dedent("""\
-            CHORDGAN v1.0 — Transferencia de estilo MIDI condicionada por chroma
+            CHORDGAN v1.1 — Transferencia de estilo MIDI condicionada por chroma
 
             Flujo típico:
               1. analyze   — explorar el corpus antes de entrenar
@@ -841,16 +940,16 @@ def main():
                    help='Ruta del modelo a guardar [default: chordgan.pkl]')
     p.add_argument('--steps',         type=int,   default=4,   metavar='N',
                    help='Pasos por ventana de entrenamiento [default: 4]')
-    p.add_argument('--solver',        default='ridge', choices=['ridge', 'knn'],
-                   help='Regresor base [default: ridge]')
+    p.add_argument('--solver',        default='retrieve', choices=['retrieve', 'ridge', 'knn'],
+                   help='retrieve = recuperación de ventanas reales (recomendado); ridge/knn = regresión (línea base) [default: retrieve]')
     p.add_argument('--alpha',         type=float, default=1.0, metavar='F',
                    help='Regularización Ridge [default: 1.0]')
     p.add_argument('--k',             type=int,   default=5,   metavar='N',
-                   help='Vecinos para KNN [default: 5]')
+                   help='Candidatos (retrieve) / vecinos (knn) [default: 5]')
     p.add_argument('--lambda-cycle',  type=float, default=10.0, metavar='F',
-                   help='Peso pérdida de ciclo [default: 10.0]')
+                   help='OBSOLETO: sin efecto desde v1.1 [default: 10.0]')
     p.add_argument('--iters',         type=int,   default=50,  metavar='N',
-                   help='Iteraciones de refinamiento [default: 50]')
+                   help='OBSOLETO: sin efecto desde v1.1 [default: 50]')
     p.add_argument('--seed',          type=int,   default=42,  metavar='N')
     p.add_argument('--verbose',       action='store_true')
     p.set_defaults(func=cmd_train)

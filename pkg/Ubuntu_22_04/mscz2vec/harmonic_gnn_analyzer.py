@@ -2,7 +2,22 @@
 """
 harmonic_gnn_analyzer.py — Harmonic Gnn Analyzer: análisis armónico por grafo
 de notas (simultaneidad + sucesión)
-(versión 1.0).
+(versión 1.1).
+
+AVISO DE ALCANCE (v1.1): a pesar del nombre, NO es una red neuronal entrenada.
+Es un "message passing" SIN parámetros aprendidos (transformación identidad,
+pesos fijos w_self/w_simul/w_succ): en la práctica un suavizado del croma sobre
+un grafo de notas. Su utilidad real se mide con «selftest» (piezas sintéticas
+con acordes conocidos), no se presupone. Para una GNN entrenada con etiquetas
+ver chord_analyst.py. El nombre del fichero se conserva por compatibilidad.
+
+RESULTADO DEL SELFTEST (piezas sintéticas I-vi-IV-V…, 40 por condición): el
+croma PLANO ponderado por duración iguala o supera a la propagación en todas
+las texturas probadas (p.ej. arpegio con 55 % de adornos: 0.72 plano vs 0.59 con
+2 capas); por eso --layers vale 0 por defecto. Lo que sí aportaba valor real era
+ponderar por duración (la fundamental larga pesa más que una corchea de adorno).
+Limitación: el benchmark es sintético y favorable al bajo largo; no equivale a
+una evaluación con anotaciones humanas.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -27,11 +42,15 @@ contexto armónico de cada nota emerge de mezclar lo que sueña con ella
 Y lo que la rodea en el tiempo, no solo lo que cae dentro de una ventana
 temporal arbitraria.
 
-Efecto práctico: mejor desambiguación de compases con notas de adorno,
-arpegios o texturas no-en-bloque, y una nueva capacidad que
-harmonic_analyzer.py no ofrece — clasificar CADA NOTA individual como
-"estructural" (nota del acorde) u "ornamental" (nota de paso/bordadura/
-apoyatura), útil como entrada previa a schenkerian_reducer.py.
+Efecto buscado: mejor desambiguación de compases con notas de adorno,
+arpegios o texturas no-en-bloque (comprobar con «selftest»), y clasificar
+CADA NOTA como "estructural" (nota del acorde), "ornamental" (no-acorde CON
+evidencia melódica: paso, bordadura, apoyatura, anticipación) o "no-acorde"
+(fuera del acorde pero sin evidencia de adorno). La clasificación ya NO es
+circular: el tipo de adorno sale de la conducción de voces (vecinos de
+sucesión y posición métrica), no de si la nota pertenece al acorde que se
+dedujo de esas mismas notas. --refine recalcula el acorde de cada compás
+excluyendo las notas ornamentales.
 
 COMO MÓDULO:
   from harmonic_gnn_analyzer import (
@@ -42,6 +61,8 @@ COMO MÓDULO:
 ────────────────────────────────────────────────────────────────────────────
 Modos de uso
 ────────────────────────────────────────────────────────────────────────────
+    selftest         — valida contra piezas sintéticas de acordes conocidos:
+                       exactitud de baseline vs. propagación vs. refinado
     graph           — construye el grafo de notas y lo exporta (JSON)
     analyze          — análisis armónico compás a compás vía GNN
     classify-notes   — nota a nota: estructural vs. ornamental
@@ -72,11 +93,13 @@ Opciones
   --key KEY             Fuerza la tonalidad (p.ej. Cmaj, Am, F#min)
   --beats-per-bar N     Pulsos por compás (default: 4)
   --window N            Compases por ventana de análisis (default: 1)
-  --layers K            Rondas de propagación en el grafo (default: 2)
+  --layers K            Rondas de propagación en el grafo (default: 0; compare usa 2)
   --w-self F            Peso del propio nodo en cada ronda (default: 0.34)
   --w-simul F           Peso de vecinos por simultaneidad (default: 0.44)
   --w-succ F            Peso de vecinos por sucesión (default: 0.22)
   --track N             Analiza solo la pista N (default: todas)
+  --refine              Recalcula acordes excluyendo notas ornamentales
+  --pieces N / --seed N (selftest) nº de piezas sintéticas por condición / semilla
   --explain             Añade una explicación por compás/nota
   --json FILE           Escribe un sidecar JSON con el análisis completo
   --export-graph FILE   (modo graph) Escribe el grafo en JSON
@@ -100,7 +123,7 @@ midi            file  io=in ext=mid required  # Fichero MIDI de entrada
 --key           str    # Fuerza la tonalidad (p.ej. Cmaj, Am, F#min)
 --beats-per-bar float default=4.0 unit=tiempos
 --window        int   default=1  # Compases por ventana de análisis
---layers        int   default=2  # Rondas de propagación en el grafo
+--layers        int   default=0  # Rondas de propagación (0 = croma plano ponderado por duración)
 --w-self        float default=0.34
 --w-simul       float default=0.44
 --w-succ        float default=0.22
@@ -480,10 +503,16 @@ def make_windows(notes: list, beats_per_bar: float, window: int) -> list:
     return wins
 
 
-def aggregate_chroma(H: np.ndarray, idxs: list) -> np.ndarray:
+def aggregate_chroma(H: np.ndarray, idxs: list, w: Optional[np.ndarray] = None) -> np.ndarray:
+    """Croma agregado de un conjunto de notas. Si se pasa `w` (peso por nota,
+    p.ej. duración en pulsos) cada nota contribuye proporcionalmente: una
+    fundamental de 3 pulsos debe pesar más que una corchea de adorno."""
     if not idxs:
         return np.ones(12) / 12
-    v = H[idxs].sum(axis=0)
+    if w is not None:
+        v = (H[idxs] * np.asarray(w)[idxs, None]).sum(axis=0)
+    else:
+        v = H[idxs].sum(axis=0)
     s = v.sum()
     return v / s if s > 0 else np.ones(12) / 12
 
@@ -497,7 +526,8 @@ def analyze_harmony_gnn(notes: list, g: Graph, H: np.ndarray, beats_per_bar: flo
     if not notes:
         return {"key": None, "bars": []}
 
-    global_chroma = aggregate_chroma(H, list(range(len(notes))))
+    dur_w = np.array([n.dur for n in notes], dtype=float)
+    global_chroma = aggregate_chroma(H, list(range(len(notes))), dur_w)
     if key_arg:
         key_root, key_mode, key_label = parse_key_arg(key_arg)
     else:
@@ -507,7 +537,7 @@ def analyze_harmony_gnn(notes: list, g: Graph, H: np.ndarray, beats_per_bar: flo
     wins = make_windows(notes, beats_per_bar, window)
     bars = []
     for wb, we, idxs in wins:
-        chroma = aggregate_chroma(H, idxs)
+        chroma = aggregate_chroma(H, idxs, dur_w)
         root, quality, score, tones = match_chord_template(chroma)
         numeral, func, diatonic = roman_numeral(root, quality, key_root, key_mode)
         bars.append({
@@ -576,6 +606,237 @@ def classify_notes(notes: list, analysis: dict, H: np.ndarray, beats_per_bar: fl
 
 
 # ─────────────────────────────────────────────────────────────────────────
+#  Clasificación por conducción de voces (no circular) y refinado
+# ─────────────────────────────────────────────────────────────────────────
+
+def _succ_neighbors(g: Graph) -> dict:
+    """idx -> (prev_idx|None, next_idx|None) según las aristas de sucesión
+    (una cadena cronológica por pista)."""
+    prev, nxt = {}, {}
+    for a, b, _w in g.edges_succ:
+        if g.notes[a].track == g.notes[b].track:
+            if g.notes[a].start < g.notes[b].start or (
+                    g.notes[a].start == g.notes[b].start and a < b):
+                nxt.setdefault(a, b)
+                prev.setdefault(b, a)
+    return {i: (prev.get(i), nxt.get(i)) for i in range(len(g.notes))}
+
+
+def ornament_type(notes: list, g: Graph, idx: int, chord_tones: set,
+                  chord_of_note, nbrs: dict, beats_per_bar: float):
+    """Tipo de adorno de una nota NO perteneciente al acorde, a partir de la
+    conducción de voces. Devuelve (tipo, evidencia) o (None, motivo).
+      paso        — entre dos notas por grado conjunto en la misma dirección
+      bordadura   — sale y vuelve a la misma altura por grado conjunto
+      apoyatura   — en tiempo fuerte, resuelve por grado a un tono del acorde
+      anticipación— la siguiente nota repite su altura (y ésta no es del acorde)
+    """
+    note = notes[idx]
+    p_i, n_i = nbrs.get(idx, (None, None))
+    prev = notes[p_i] if p_i is not None else None
+    nxt = notes[n_i] if n_i is not None else None
+    step = lambda a, b: 1 <= abs(a.pitch - b.pitch) <= 2
+    if prev is not None and nxt is not None:
+        d1, d2 = note.pitch - prev.pitch, nxt.pitch - note.pitch
+        if step(prev, note) and step(note, nxt):
+            if d1 * d2 > 0:
+                return "paso", "grado conjunto en la misma dirección"
+            if prev.pitch == nxt.pitch:
+                return "bordadura", "sale y vuelve por grado conjunto"
+    if nxt is not None:
+        beat_in_bar = note.start % beats_per_bar
+        strong = abs(beat_in_bar) < 1e-6 or abs(beat_in_bar - beats_per_bar / 2) < 1e-6
+        if strong and step(note, nxt):
+            nxt_tones = chord_of_note(nxt)
+            if nxt.pc in nxt_tones:
+                return "apoyatura", "tiempo fuerte, resuelve por grado a tono del acorde"
+        if nxt.pitch == note.pitch:
+            return "anticipación", "se repite en la nota siguiente"
+    return None, "sin evidencia melódica de adorno"
+
+
+def classify_notes_voiceleading(notes: list, g: Graph, analysis: dict,
+                                 beats_per_bar: float) -> list:
+    """Clasifica cada nota: estructural / ornamental / no-acorde.
+    Estructural = pertenece al acorde del compás (hecho, no inferencia);
+    ornamental = fuera del acorde Y con patrón melódico de adorno;
+    no-acorde  = fuera del acorde sin evidencia (puede ser nota real de otra
+    armonía, cromatismo, error del detector de acordes)."""
+    bars = analysis["bars"]
+    nbrs = _succ_neighbors(g)
+
+    def bar_for(note):
+        b_i = bar_index(note, beats_per_bar)
+        for b in bars:
+            if b["bar_start"] <= b_i < b["bar_end"]:
+                return b
+        return None
+
+    def tones_of(note):
+        b = bar_for(note)
+        if b is None:
+            return set()
+        return {(b["root_pc"] + iv) % 12 for iv in CHORD_TEMPLATES[b["quality"]]}
+
+    out = []
+    for note in notes:
+        b = bar_for(note)
+        if b is None:
+            continue
+        tones = tones_of(note)
+        if note.pc in tones:
+            role, tipo, ev = "estructural", "tono de acorde", "pertenece al acorde"
+        else:
+            tipo, ev = ornament_type(notes, g, note.idx, tones, tones_of, nbrs,
+                                     beats_per_bar)
+            role = "ornamental" if tipo else "no-acorde"
+            tipo = tipo or "—"
+        out.append({
+            "idx": note.idx, "pitch": note.pitch, "pitch_class": PITCH_NAMES[note.pc],
+            "start": round(note.start, 3), "track": note.track,
+            "bar": bar_index(note, beats_per_bar),
+            "chord": b["chord"], "role": role, "type": tipo, "evidence": ev,
+        })
+    return out
+
+
+def refine_analysis(notes: list, g: Graph, H: np.ndarray, analysis: dict,
+                    beats_per_bar: float, window: int,
+                    key_arg: Optional[str] = None, rounds: int = 2,
+                    w_nonchord: float = 0.35) -> dict:
+    """Reestimación robusta del acorde de cada ventana (estilo EM):
+    las notas ornamentales (con evidencia de conducción de voces) pesan 0 y
+    las no-acorde sin evidencia pesan w_nonchord (<1) en el croma agregado;
+    las estructurales pesan 1. Se repite `rounds` veces."""
+    cur = analysis
+    for _ in range(rounds):
+        rows = classify_notes_voiceleading(notes, g, cur, beats_per_bar)
+        Hm = H.copy()
+        for r in rows:
+            if r["role"] == "ornamental":
+                Hm[r["idx"]] = 0.0
+            elif r["role"] == "no-acorde":
+                Hm[r["idx"]] *= w_nonchord
+        cur = analyze_harmony_gnn(notes, g, Hm, beats_per_bar, window, key_arg)
+    return cur
+
+
+# ─────────────────────────────────────────────────────────────────────────
+#  Autoevaluación con piezas sintéticas de verdad conocida
+# ─────────────────────────────────────────────────────────────────────────
+
+_PROG_C = [(0, "maj"), (9, "min"), (5, "maj"), (7, "maj"), (0, "maj"),
+           (2, "min"), (7, "maj"), (0, "maj")]   # I vi IV V I ii V I
+
+
+def _synth_piece(rng, n_orn: float, texture: str, n_bars: int = 8):
+    """Genera (notas, verdad_acordes, verdad_ornamentos).
+    texture: 'block' | 'arpeggio'.
+    Voz grave: fundamental (negra con puntillo). Voz superior: melodía sobre
+    tonos del acorde con notas de paso/bordadura intercaladas con prob n_orn."""
+    notes, truth_chords, truth_orn = [], [], set()
+    idx = 0
+    major = [0, 2, 4, 5, 7, 9, 11]
+
+    def add(pitch, start, end, track):
+        nonlocal idx
+        notes.append(Note(idx=idx, pitch=int(pitch), start=float(start),
+                          end=float(end), track=track, velocity=80))
+        idx += 1
+        return idx - 1
+
+    for b in range(n_bars):
+        root, qual = _PROG_C[b % len(_PROG_C)]
+        tones = [(root + iv) % 12 for iv in CHORD_TEMPLATES[qual]]
+        truth_chords.append((root, qual))
+        t0 = b * 4.0
+        add(36 + root, t0, t0 + 3.0, 0)                      # bajo
+        if texture == "block":
+            for k, pc in enumerate(tones[1:]):
+                add(52 + ((pc - 52) % 12), t0, t0 + 4.0, 1)
+        # melodía en corcheas con adornos
+        prev_pitch = None
+        for k in range(8):
+            ts = t0 + k * 0.5
+            if rng.random() < n_orn and prev_pitch is not None:
+                # nota de paso/bordadura: grado conjunto desde la anterior,
+                # elegida FUERA del acorde
+                cands = [prev_pitch + d for d in (-2, -1, 1, 2)
+                         if (prev_pitch + d) % 12 not in tones]
+                if cands:
+                    pit = rng.choice(cands)
+                    i = add(pit, ts, ts + 0.5, 2)
+                    truth_orn.add(i)
+                    prev_pitch = pit
+                    continue
+            pc = rng.choice(tones)
+            pit = 60 + ((pc - 60) % 12) + (12 if rng.random() < 0.3 else 0)
+            add(pit, ts, ts + 0.5, 2)
+            prev_pitch = pit
+    notes.sort(key=lambda n: (n.start, n.pitch))
+    remap = {}
+    for i, n in enumerate(notes):
+        remap[n.idx] = i
+        n.idx = i
+    truth_orn = {remap[i] for i in truth_orn}
+    return notes, truth_chords, truth_orn
+
+
+def run_selftest(n_pieces: int = 40, seed: int = 0, quiet: bool = False) -> dict:
+    import random
+    rng = random.Random(seed)
+    conds = {}
+    for texture in ("block", "arpeggio"):
+        for n_orn in (0.0, 0.3, 0.55):
+            key = (texture, n_orn)
+            acc = {"baseline": [0, 0], "propagado": [0, 0], "refinado": [0, 0]}
+            tp = fp = fn = 0
+            for _ in range(n_pieces):
+                notes, truth, orn_truth = _synth_piece(rng, n_orn, texture)
+                g = build_graph(notes)
+                variants = {
+                    "baseline": propagate(g, 0, 1.0, 0.0, 0.0),
+                    "propagado": propagate(g, 2, 0.34, 0.44, 0.22),
+                }
+                base_an = analyze_harmony_gnn(notes, g, variants["baseline"], 4.0, 1, "Cmaj")
+                variants_an = {
+                    "baseline": base_an,
+                    "propagado": analyze_harmony_gnn(notes, g, variants["propagado"], 4.0, 1, "Cmaj"),
+                }
+                variants_an["refinado"] = refine_analysis(
+                    notes, g, variants["baseline"], base_an, 4.0, 1, "Cmaj")
+                for name, an in variants_an.items():
+                    for b, (r, q) in zip(an["bars"], truth):
+                        acc[name][1] += 1
+                        if b["root_pc"] == r:
+                            acc[name][0] += 1
+                rows = classify_notes_voiceleading(notes, g, base_an, 4.0)
+                pred = {r["idx"] for r in rows if r["role"] == "ornamental"}
+                tp += len(pred & orn_truth)
+                fp += len(pred - orn_truth)
+                fn += len(orn_truth - pred)
+            conds[key] = {
+                "root_acc": {k: v[0] / max(v[1], 1) for k, v in acc.items()},
+                "orn_precision": tp / max(tp + fp, 1) if (tp + fp) else None,
+                "orn_recall": tp / max(tp + fn, 1) if (tp + fn) else None,
+            }
+    if not quiet:
+        _hr("SELFTEST: exactitud de la fundamental por compás (piezas sintéticas)")
+        print(f"{'textura':<9}{'adornos':>8}  {'baseline':>9} {'propagado':>10} "
+              f"{'refinado':>9}   {'orn.prec':>8} {'orn.rec':>8}")
+        for (texture, n_orn), r in conds.items():
+            pr = r["orn_precision"]; rc = r["orn_recall"]
+            print(f"{texture:<9}{n_orn:>8.2f}  {r['root_acc']['baseline']:>9.2f} "
+                  f"{r['root_acc']['propagado']:>10.2f} {r['root_acc']['refinado']:>9.2f}"
+                  f"   {('—' if pr is None else f'{pr:.2f}'):>8} "
+                  f"{('—' if rc is None else f'{rc:.2f}'):>8}")
+        print(_C.wrap("Lectura: si «propagado» no supera a «baseline», el paso de "
+                       "mensajes no aporta en esa textura; «refinado» usa la "
+                       "conducción de voces y es el que se espera que ayude.", _C.DIM))
+    return conds
+
+
+# ─────────────────────────────────────────────────────────────────────────
 #  Presentación en terminal
 # ─────────────────────────────────────────────────────────────────────────
 
@@ -603,9 +864,9 @@ def print_analyze(analysis: dict, explain: bool, max_bars: int):
 
 
 def print_classify(rows: list, explain: bool, max_bars: int):
-    _hr("CLASIFICACIÓN DE NOTAS (estructural vs. ornamental)")
+    _hr("CLASIFICACIÓN DE NOTAS (estructural / ornamental / no-acorde)")
     print(f"{'compás':>6} {'inicio':>7} {'pista':>5} {'nota':<5} {'acorde':<7} "
-          f"{'rol':<12} {'sorpresa':>8}")
+          f"{'rol':<12} {'tipo':<13}")
     shown_bars = set()
     for r in rows:
         if len(shown_bars) >= max_bars and r["bar"] not in shown_bars:
@@ -613,10 +874,10 @@ def print_classify(rows: list, explain: bool, max_bars: int):
         shown_bars.add(r["bar"])
         role_col = _C.OK if r["role"] == "estructural" else _C.WARN
         print(f"{r['bar']:>6} {r['start']:>7.2f} {r['track']:>5} {r['pitch_class']:<5} "
-              f"{r['chord']:<7} {_C.wrap(r['role'], role_col):<12} {r['surprise']:>8.3f}")
-        if explain and r["role"] == "ornamental":
-            print(_C.wrap(f"        → {r['pitch_class']} no pertenece a {r['chord']}: "
-                           f"probable nota de paso/bordadura/apoyatura", _C.DIM))
+              f"{r['chord']:<7} {_C.wrap(r['role'], role_col):<12} {r['type']:<13}")
+        if explain and r["role"] != "estructural":
+            print(_C.wrap(f"        → {r['pitch_class']} fuera de {r['chord']}: "
+                           f"{r['evidence']}", _C.DIM))
 
 
 def print_compare(base_rows: list, gnn_rows: list, only_changed: bool):
@@ -637,9 +898,9 @@ def print_compare(base_rows: list, gnn_rows: list, only_changed: bool):
     print(f"Compases en desacuerdo: {n_diff}/{total} "
           f"({(100*n_diff/total) if total else 0:.1f}%)")
     if n_diff:
-        print(_C.wrap("En esos compases, el contexto de vecindario (grafo) cambió la "
-                       "decisión respecto a mirar solo las notas de ese compás — suele "
-                       "ocurrir con arpegios, notas de paso rápidas o texturas dispersas.",
+        print(_C.wrap("En esos compases la propagación cambió la decisión respecto al croma "
+                       "plano. Cambiar no es mejorar: en «selftest» la propagación no "
+                       "superó al croma plano ponderado por duración.",
                        _C.DIM))
 
 
@@ -652,11 +913,16 @@ def _common_args(p):
     p.add_argument("--key", help="Fuerza la tonalidad (p.ej. Cmaj, Am, F#min)")
     p.add_argument("--beats-per-bar", type=float, default=4.0)
     p.add_argument("--window", type=int, default=1, help="Compases por ventana de análisis")
-    p.add_argument("--layers", type=int, default=2, help="Rondas de propagación en el grafo")
+    p.add_argument("--layers", type=int, default=0,
+                   help="Rondas de propagación en el grafo (default 0: en el selftest "
+                        "la propagación no mejoró el croma plano ponderado por duración)")
     p.add_argument("--w-self", type=float, default=0.34)
     p.add_argument("--w-simul", type=float, default=0.44)
     p.add_argument("--w-succ", type=float, default=0.22)
     p.add_argument("--track", type=int, default=None)
+    p.add_argument("--refine", action="store_true",
+                   help="Recalcula el acorde excluyendo notas ornamentales "
+                        "(conducción de voces)")
     p.add_argument("--explain", action="store_true")
     p.add_argument("--json", default=None)
     p.add_argument("--max-bars", type=int, default=64)
@@ -696,6 +962,9 @@ def cmd_analyze(args):
     g = build_graph(notes)
     H = propagate(g, args.layers, args.w_self, args.w_simul, args.w_succ)
     analysis = analyze_harmony_gnn(notes, g, H, args.beats_per_bar, args.window, args.key)
+    if getattr(args, "refine", False):
+        analysis = refine_analysis(notes, g, H, analysis, args.beats_per_bar,
+                                   args.window, args.key)
     if not args.quiet:
         print_analyze(analysis, args.explain, args.max_bars)
     if args.json:
@@ -713,12 +982,18 @@ def cmd_classify_notes(args):
     g = build_graph(notes)
     H = propagate(g, args.layers, args.w_self, args.w_simul, args.w_succ)
     analysis = analyze_harmony_gnn(notes, g, H, args.beats_per_bar, args.window, args.key)
-    rows = classify_notes(notes, analysis, H, args.beats_per_bar)
+    if getattr(args, "refine", False):
+        analysis = refine_analysis(notes, g, H, analysis, args.beats_per_bar,
+                                   args.window, args.key)
+    rows = classify_notes_voiceleading(notes, g, analysis, args.beats_per_bar)
     if not args.quiet:
         print_classify(rows, args.explain, args.max_bars)
         n_struct = sum(1 for r in rows if r["role"] == "estructural")
+        n_orn = sum(1 for r in rows if r["role"] == "ornamental")
+        n_na = len(rows) - n_struct - n_orn
         print(f"\nEstructurales: {n_struct}/{len(rows)}  ·  "
-              f"Ornamentales: {len(rows)-n_struct}/{len(rows)}")
+              f"Ornamentales (con evidencia): {n_orn}/{len(rows)}  ·  "
+              f"No-acorde sin evidencia: {n_na}/{len(rows)}")
     if args.json:
         with open(_ensure_parent(args.json), "w", encoding="utf-8") as f:
             json.dump(rows, f, indent=2, ensure_ascii=False)
@@ -749,6 +1024,10 @@ def cmd_compare(args):
             print(f"\nJSON escrito en {args.json}")
 
 
+def cmd_selftest(args):
+    run_selftest(args.pieces, args.seed, args.quiet)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="harmonic_gnn_analyzer.py",
@@ -772,7 +1051,15 @@ def main(argv=None):
     p_compare = sub.add_parser("compare", help="GNN (con contexto) vs. baseline (solo el compás)")
     _common_args(p_compare)
     p_compare.add_argument("--only-changed", action="store_true")
+    p_compare.set_defaults(layers=2)
     p_compare.set_defaults(func=cmd_compare)
+
+    p_self = sub.add_parser("selftest", help="Valida contra piezas sintéticas de verdad conocida")
+    p_self.add_argument("--pieces", type=int, default=40)
+    p_self.add_argument("--seed", type=int, default=0)
+    p_self.add_argument("--no-color", action="store_true")
+    p_self.add_argument("--quiet", action="store_true")
+    p_self.set_defaults(func=cmd_selftest)
 
     args = parser.parse_args(argv)
     _C.ON = not args.no_color

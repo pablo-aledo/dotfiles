@@ -2,7 +2,17 @@
 r"""
 spectro_midi.py — Spectro Midi: transcripción automática de espectrogramas NPZ
 → MIDI CNN + Transformer · agnóstico de instrumento · bucle autónomo
-(versión 1.0).
+(versión 1.1).
+
+ALCANCE Y VALIDEZ (v1.1): el modelo se entrena y evalúa con audio SINTETIZADO
+por un sintetizador propio. Su F1 mide transcripción de ESE timbre, no de
+grabaciones. Para audio real usa pitch_transcriber.py o muscriptor_transcribe.py
+(preentrenados con datos reales). Cambios de v1.1: validación por PIEZAS (antes
+por segmento: fuga por solape al 50 % y copias transpuestas), transposición
+aplicada al espectrograma y no solo a las etiquetas, piezas cortas rellenadas en
+vez de descartadas, y autotrain evalúa en MIDIs retenidos (--eval-frac, otro
+timbre con --eval-instrument-map) y opcionalmente en audio real
+(--real-eval-dir, pares x.wav + x.mid), que entonces gobierna el currículo.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -900,18 +910,62 @@ def _build_model(model_size: str = "small"):
 # DATASET
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _load_corpus_pairs(corpus_dir: Path,
-                       max_frames: int = 256,
-                       augment: bool = True
-                       ) -> List[Tuple[np.ndarray, np.ndarray]]:
-    """
-    Carga pares (spec [T×N_BINS], roll [T×128]) desde el corpus.
-    Divide en segmentos de max_frames con solapamiento del 50%.
-    """
-    pairs = []
+def _transpose_spec(spec: np.ndarray, shift: int) -> np.ndarray:
+    """Transpone `shift` semitonos un espectrograma [T x n_bins] escalando el eje
+    de frecuencia (f -> f*2^(shift/12)) por interpolacion lineal. Asi la
+    augmentacion mueve AUDIO y etiqueta a la vez (antes solo se desplazaba el
+    piano roll: etiquetas incorrectas respecto al audio)."""
+    r = 2.0 ** (shift / 12.0)
+    nb = spec.shape[1]
+    src = np.arange(nb, dtype=np.float64) / r
+    valid = src <= (nb - 1)
+    lo = np.clip(np.floor(src).astype(int), 0, nb - 1)
+    hi = np.minimum(lo + 1, nb - 1)
+    w = (src - lo).astype(np.float32)
+    out = spec[:, lo] * (1.0 - w) + spec[:, hi] * w
+    out[:, ~valid] = 0.0
+    return out.astype(np.float32)
+
+
+def _corpus_files(corpus_dir: Path) -> List[Path]:
+    """Ficheros .npz de espectrograma que tienen su *_roll.npz."""
+    out = []
     for npz_path in sorted(corpus_dir.glob("*.npz")):
         if "_roll" in npz_path.stem:
             continue
+        if npz_path.with_name(npz_path.stem + "_roll.npz").exists():
+            out.append(npz_path)
+    return out
+
+
+def _split_corpus_files(corpus_dir: Path, val_frac: float = 0.15,
+                        seed: int = 0) -> Tuple[List[Path], List[Path]]:
+    """Reparte PIEZAS (no segmentos) entre entrenamiento y validacion. Los
+    segmentos solapan al 50 % y las copias transpuestas comparten audio; si se
+    separaran a nivel de segmento, validacion seria casi una copia del
+    entrenamiento (fuga)."""
+    files = _corpus_files(corpus_dir)
+    rng = random.Random(seed)
+    rng.shuffle(files)
+    if len(files) < 3:
+        return files, []
+    n_val = max(1, int(round(len(files) * val_frac)))
+    return files[n_val:], files[:n_val]
+
+
+def _load_corpus_pairs(corpus_dir: Path,
+                       max_frames: int = 256,
+                       augment: bool = True,
+                       files: Optional[List[Path]] = None,
+                       ) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """
+    Carga pares (spec [T x N_BINS], roll [T x 128]) desde el corpus.
+    Divide en segmentos de max_frames con solapamiento del 50%.
+    `files`: lista de .npz de espectrograma a usar (por defecto todos).
+    Augmentacion: transposicion de +-1/+-2 semitonos de espectrograma Y roll.
+    """
+    pairs = []
+    for npz_path in (files if files is not None else _corpus_files(corpus_dir)):
         roll_path = npz_path.with_name(npz_path.stem + "_roll.npz")
         if not roll_path.exists():
             continue
@@ -928,33 +982,37 @@ def _load_corpus_pairs(corpus_dir: Path,
         # Normalizar magnitudes log a [0,1]
         spec = np.log1p(spec)
         spec = spec / (spec.max() + 1e-8)
+        base_roll = roll[:n, MIDI_MIN:MIDI_MAX + 1]
+        spec = spec[:n]
+        if n < max_frames:
+            # piezas cortas (p.ej. notas sueltas del nivel 1): se rellenan con
+            # silencio en vez de descartarse (antes producian corpus vacio)
+            pad = max_frames - n
+            spec = np.pad(spec, ((0, pad), (0, 0)))
+            base_roll = np.pad(base_roll, ((0, pad), (0, 0)))
+            n = max_frames
 
-        # Segmentar con solapamiento
+        shifts = [0] + ([-2, -1, 1, 2] if augment else [])
         step = max_frames // 2
-        for start in range(0, n - max_frames + 1, step):
-            s = spec[start:start + max_frames]
-            r = roll[start:start + max_frames, MIDI_MIN:MIDI_MAX + 1]
-            pairs.append((s, r))
-
-        # Augmentación: transponer ±2 semitonos en el piano roll
-        # DESACTIVADA: solo se desplazaba el roll y no el espectrograma (bins STFT
-        # lineales, no se pueden transponer por semitonos), así que producía etiquetas
-        # incorrectas en 4 de cada 5 segmentos.
-        if False and augment:
-            for shift in [-2, -1, 1, 2]:
-                r_shift = np.zeros_like(roll[:n, MIDI_MIN:MIDI_MAX + 1])
-                src_lo = max(0, -shift)
-                src_hi = N_NOTES - max(0, shift)
-                dst_lo = max(0, shift)
-                dst_hi = N_NOTES - max(0, -shift)
-                r_shift[:, dst_lo:dst_hi] = roll[:n, MIDI_MIN:MIDI_MAX + 1][:, src_lo:src_hi]
-                step2 = max_frames // 2
-                for start in range(0, n - max_frames + 1, step2):
-                    s = spec[start:start + max_frames]
-                    r2 = r_shift[start:start + max_frames]
-                    pairs.append((s, r2))
-
+        for shift in shifts:
+            for start in range(0, n - max_frames + 1, step):
+                # vistas (sin copia); la transposicion se aplica al formar el lote
+                pairs.append((spec[start:start + max_frames],
+                              base_roll[start:start + max_frames], shift))
     return pairs
+
+
+def _materialize_pair(pair) -> Tuple[np.ndarray, np.ndarray]:
+    """(spec_view, roll_view, shift) -> (spec, roll) transpuestos `shift` semitonos."""
+    sp, rl, shift = pair
+    if shift == 0:
+        return sp, rl
+    sp2 = _transpose_spec(sp, shift)
+    rl2 = np.zeros_like(rl)
+    src_lo, src_hi = max(0, -shift), N_NOTES - max(0, shift)
+    dst_lo, dst_hi = max(0, shift), N_NOTES - max(0, -shift)
+    rl2[:, dst_lo:dst_hi] = rl[:, src_lo:src_hi]
+    return sp2, rl2
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1476,27 +1534,29 @@ def cmd_train(args):
 
     # Cargar datos
     print(f"  Cargando corpus desde {args.corpus}...")
-    pairs = _load_corpus_pairs(Path(args.corpus),
-                               max_frames=args.max_frames,
-                               augment=not args.no_augment)
-    if not pairs:
+    tr_files, va_files = _split_corpus_files(Path(args.corpus))
+    train_p = _load_corpus_pairs(Path(args.corpus), max_frames=args.max_frames,
+                                 augment=not args.no_augment, files=tr_files)
+    # La validacion NUNCA se augmenta y viene de piezas distintas a las de train
+    val_p = _load_corpus_pairs(Path(args.corpus), max_frames=args.max_frames,
+                               augment=False, files=va_files) if va_files else []
+    if not train_p:
         sys.exit("✗  Corpus vacío. Ejecuta primero: prepare")
-    print(f"  {len(pairs)} segmentos de entrenamiento")
-
-    # Split train/val 90/10
-    random.shuffle(pairs)
-    n_val   = max(1, len(pairs) // 10)
-    val_p   = pairs[:n_val]
-    train_p = pairs[n_val:]
-    if not train_p:      # corpus de 1 segmento: sin esto train_loss = mean([]) = NaN
-        train_p = list(pairs)
+    if not val_p:
+        print("  ⚠  Menos de 3 piezas: no hay validación independiente; "
+              "val_loss será la de train (sin valor para parar ni para elegir).")
+        val_p = train_p[:max(1, len(train_p) // 10)]
+    print(f"  {len(train_p)} segmentos de entrenamiento "
+          f"({len(tr_files)} piezas)  |  {len(val_p)} de validación "
+          f"({len(va_files)} piezas distintas)")
 
     def make_batch(subset, batch_size):
         random.shuffle(subset)
         for i in range(0, len(subset), batch_size):
             batch = subset[i:i + batch_size]
-            specs = np.stack([p[0] for p in batch])
-            rolls = np.stack([p[1] for p in batch])
+            mats = [_materialize_pair(p) for p in batch]
+            specs = np.stack([m[0] for m in mats])
+            rolls = np.stack([m[1] for m in mats])
             yield (torch.tensor(specs, dtype=torch.float32).to(device),
                    torch.tensor(rolls, dtype=torch.float32).to(device))
 
@@ -1584,6 +1644,10 @@ def cmd_transcribe(args):
     # Cargar espectrograma
     src = Path(args.input)
     if src.suffix.lower() in (".wav", ".flac", ".ogg"):
+        print("  ⚠  Este modelo se entrena con audio SINTETIZADO por un sintetizador "
+              "propio: no se ha\n     validado con audio real. Para grabaciones usa "
+              "pitch_transcriber.py o muscriptor_transcribe.py\n     (preentrenados con "
+              "datos reales). Mide antes con autotrain --real-eval-dir.")
         with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as f:
             npz_tmp = f.name
         ok = wav_to_npz(src, Path(npz_tmp), window, hop)
@@ -1747,21 +1811,40 @@ def cmd_autotrain(args):
 
         print(f"  [datos] {len(midi_paths)} MIDIs")
 
-        # Convertir a NPZ
-        ok = 0
-        for mp in midi_paths[:args.max_per_cycle]:
-            np_ = cycle_dir / (mp.stem + ".npz")
-            rp  = cycle_dir / (mp.stem + "_roll.npz")
-            if np_.exists() and rp.exists():
-                ok += 1
-                continue
-            if midi_to_npz(mp, np_, window=STFT_WINDOW, hop=STFT_HOP):
-                data     = np.load(str(np_))
-                n_frames = data["magnitudes"].shape[0]
-                roll     = midi_to_pianoroll(str(mp), n_frames)
-                np.savez_compressed(str(rp), roll=roll.astype(np.float32))
-                ok += 1
-        print(f"  [datos] {ok} pares NPZ listos")
+        # Reservar MIDIs de EVALUACION que no entran en el entrenamiento
+        # (antes se evaluaba sobre las 10 primeras piezas de entrenamiento).
+        all_midis = sorted(set(midi_paths))
+        random.Random(1234 + curr.level).shuffle(all_midis)
+        n_eval = max(1, int(len(all_midis) * args.eval_frac)) if len(all_midis) >= 5 else 0
+        eval_midis, train_midis = all_midis[:n_eval], all_midis[n_eval:]
+        if not n_eval:
+            print("  ⚠  Menos de 5 MIDIs: no hay conjunto retenido; el F1 de este ciclo "
+                  "se calcula sobre datos de entrenamiento y NO se usa para el currículo.")
+            eval_midis, train_midis = all_midis[:10], all_midis
+
+        def _to_pairs(paths, dest, instrument_map=None):
+            dest.mkdir(exist_ok=True)
+            n_ok = 0
+            for mp in paths:
+                np_ = dest / (mp.stem + ".npz")
+                rp  = dest / (mp.stem + "_roll.npz")
+                if np_.exists() and rp.exists():
+                    n_ok += 1
+                    continue
+                if midi_to_npz(mp, np_, instrument_map=instrument_map,
+                               window=STFT_WINDOW, hop=STFT_HOP):
+                    n_frames = np.load(str(np_))["magnitudes"].shape[0]
+                    roll = midi_to_pianoroll(str(mp), n_frames)
+                    np.savez_compressed(str(rp), roll=roll.astype(np.float32))
+                    n_ok += 1
+            return n_ok
+
+        ok = _to_pairs(train_midis[:args.max_per_cycle], cycle_dir)
+        eval_dir = corpus_dir / f"eval_level_{curr.level}"
+        n_eval_ok = _to_pairs(eval_midis[:max(args.max_per_cycle // 4, 10)], eval_dir,
+                              instrument_map=args.eval_instrument_map)
+        print(f"  [datos] {ok} pares de entrenamiento · {n_eval_ok} pares RETENIDOS "
+              f"({'otro timbre' if args.eval_instrument_map else 'mismo timbre'})")
 
         # Entrenar
         train_args = argparse.Namespace(
@@ -1782,38 +1865,55 @@ def cmd_autotrain(args):
         )
         cmd_train(train_args)
 
-        # Evaluar sobre un subconjunto
-        midi_eval = [mp for mp in midi_paths[:20]
-                     if (cycle_dir / (mp.stem + ".npz")).exists()]
-        f1_scores = []
-        for mp in midi_eval[:10]:
-            npz_path = cycle_dir / (mp.stem + ".npz")
-            with tempfile.NamedTemporaryFile(suffix=".mid", delete=False) as f:
-                pred_path = f.name
-            try:
-                tr_args = argparse.Namespace(
-                    input            = str(npz_path),
-                    model_dir        = args.model_dir,
-                    output           = pred_path,
-                    threshold        = 0.5,
-                    min_frames       = 2,
-                    use_phrase_prior = False,
-                    phrase_corpus_dir = str(model_dir / "phrase_corpus"),
-                    prior_weight     = 0.3,
-                    cpu              = args.cpu,
-                )
-                cmd_transcribe(tr_args)
-                metrics = evaluate_midi(pred_path, str(mp))
-                f1_scores.append(metrics["frame_f1"])
-            except Exception as e:
-                pass
-            finally:
-                if os.path.exists(pred_path):
-                    os.unlink(pred_path)
+        # Evaluar SOLO sobre piezas retenidas (y, si se da, audio real)
+        def _mean_f1(items, label):
+            scores = []
+            for inp, ref in items:
+                with tempfile.NamedTemporaryFile(suffix=".mid", delete=False) as f:
+                    pred_path = f.name
+                try:
+                    tr_args = argparse.Namespace(
+                        input=str(inp), model_dir=args.model_dir, output=pred_path,
+                        threshold=0.5, min_frames=2, use_phrase_prior=False,
+                        phrase_corpus_dir=str(model_dir / "phrase_corpus"),
+                        prior_weight=0.3, cpu=args.cpu)
+                    cmd_transcribe(tr_args)
+                    scores.append(evaluate_midi(pred_path, str(ref))["frame_f1"])
+                except SystemExit:
+                    pass
+                except Exception as e:
+                    print(f"  [eval] {label}: fallo en {Path(inp).name}: {e}")
+                finally:
+                    if os.path.exists(pred_path):
+                        os.unlink(pred_path)
+            return (float(np.mean(scores)) if scores else None), len(scores)
 
-        mean_f1 = float(np.mean(f1_scores)) if f1_scores else 0.0
-        print(f"  [eval] F1 medio (frame): {mean_f1:.4f}  "
-              f"(sobre {len(f1_scores)} piezas)")
+        held_items = [(eval_dir / (mp.stem + ".npz"), mp) for mp in eval_midis
+                      if (eval_dir / (mp.stem + ".npz")).exists()][:10]
+        f1_held, n_held = _mean_f1(held_items, "retenido")
+        f1_real, n_real = None, 0
+        if args.real_eval_dir:
+            real_items = []
+            for aud in sorted(Path(args.real_eval_dir).iterdir()):
+                if aud.suffix.lower() in (".wav", ".flac", ".ogg"):
+                    for ext in (".mid", ".midi"):
+                        ref = aud.with_suffix(ext)
+                        if ref.exists():
+                            real_items.append((aud, ref))
+                            break
+            f1_real, n_real = _mean_f1(real_items[:20], "real")
+        print(f"  [eval] F1 sintético RETENIDO: "
+              f"{('%.4f' % f1_held) if f1_held is not None else 'n/d'} (sobre {n_held} piezas; "
+              f"vale solo para este sintetizador)")
+        if args.real_eval_dir:
+            print(f"  [eval] F1 AUDIO REAL: "
+                  f"{('%.4f' % f1_real) if f1_real is not None else 'n/d'} (sobre {n_real} pares)")
+        # Métrica que gobierna el currículo: real si existe; si no, retenido sintético
+        mean_f1 = f1_real if f1_real is not None else (f1_held or 0.0)
+        gate_label = "audio real" if f1_real is not None else "sintético retenido"
+        if f1_real is None:
+            print("  ⚠  Sin --real-eval-dir el currículo sube de nivel con F1 SINTÉTICO: "
+                  "no garantiza nada sobre grabaciones.")
 
         # Actualizar corpus de frases
         if args.use_phrase_prior:
@@ -1835,7 +1935,7 @@ def cmd_autotrain(args):
                     print(f"  ✓  Nivel máximo alcanzado  (F1={mean_f1:.3f})")
             else:
                 curr.patience += 1
-                print(f"  [curriculum] F1={mean_f1:.3f} < {args.curriculum_threshold}  "
+                print(f"  [curriculum] F1({gate_label})={mean_f1:.3f} < {args.curriculum_threshold}  "
                       f"patience={curr.patience}/{args.curriculum_patience}")
                 if curr.patience >= args.curriculum_patience and curr.level > 1:
                     curr.level    = max(1, curr.level - 1)
@@ -1845,7 +1945,9 @@ def cmd_autotrain(args):
 
         # Log del ciclo
         log_entry = {"cycle": cycle + 1, "level": curr.level,
-                     "f1": mean_f1, "n_pairs": ok}
+                     "f1": mean_f1, "f1_gate": gate_label,
+                     "f1_heldout_synth": f1_held, "f1_real": f1_real,
+                     "n_pairs": ok}
         with open(model_dir / "autotrain_log.jsonl", "a") as f:
             f.write(json.dumps(log_entry) + "\n")
 
@@ -2073,6 +2175,14 @@ def main():
                    help="F1 mínimo para subir de nivel (default: 0.80)")
     p.add_argument("--curriculum-patience", type=int, default=3,
                    help="Ciclos sin mejora antes de bajar nivel (default: 3)")
+    p.add_argument("--eval-frac",   type=float, default=0.2,
+                   help="Fracción de MIDIs reservada para evaluar (no se entrena con ella)")
+    p.add_argument("--eval-instrument-map", default=None,
+                   help="Instrument-map distinto para sintetizar los MIDIs RETENIDOS "
+                        "(mide generalización a otro timbre)")
+    p.add_argument("--real-eval-dir", default=None,
+                   help="Carpeta con pares audio real + MIDI (x.wav + x.mid): su F1 "
+                        "gobierna el currículo en lugar del F1 sintético")
     p.add_argument("--use-phrase-prior", action="store_true")
     p.add_argument("--phrase-corpus-dir", default="phrase_corpus")
     p.add_argument("--cpu", action="store_true")

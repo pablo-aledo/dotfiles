@@ -23,7 +23,8 @@ Modos de uso
   prepare     — MIDI corpus → piano-rolls .npz
   train       — Entrenar el modelo GAN
   generate    — Generar MIDIs desde ruido latente
-  accompany   — Generar acompañamiento dado un track de referencia
+  accompany   — Acompañamiento condicionado: invierte el generador (optimiza z
+                para que su pista de condición reproduzca la referencia)
   interpolate — Interpolar entre dos puntos del espacio latente
   inspect     — Diagnóstico del modelo y los datos
 
@@ -92,6 +93,9 @@ Opciones
     --output FILE               MIDI de salida (default: accompaniment.mid)
     --latent-dim LATENT_DIM     (defecto 128)
     --tempo TEMPO               (defecto TEMPO)
+    --invert-steps N            Pasos de optimización de z (default: 300; 0 = sin
+                                condicionar, solo para comparar)
+    --restarts N / --invert-lr F / --prior-weight F / --seed N
     --cpu
 
   interpolate
@@ -164,6 +168,11 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --output          file  io=out ext=mid  # MIDI de salida
 --latent-dim      int   default=128
 --tempo           int   default=100
+--invert-steps    int   default=300 min=0  # Pasos de optimización del latente (0 = sin condicionar)
+--restarts        int   default=8 min=1
+--invert-lr       float default=0.05
+--prior-weight    float default=0.05
+--seed            int
 --cpu             bool  default=false
 [interpolate]
 --model-dir   dir   io=in required
@@ -700,11 +709,11 @@ def gan_losses(dis_real, dis_fake, kind="wasserstein"):
             F.binary_cross_entropy_with_logits(dis_fake, torch.zeros_like(dis_fake))
         )
     elif kind == "classic":
+        gen_loss = -dis_loss
         dis_loss = (
             F.binary_cross_entropy_with_logits(dis_real, torch.ones_like(dis_real)) +
             F.binary_cross_entropy_with_logits(dis_fake, torch.zeros_like(dis_fake))
         )
-        gen_loss = -dis_loss
     else:
         raise ValueError(f"GAN loss desconocida: {kind!r}")
     return gen_loss, dis_loss
@@ -725,7 +734,7 @@ def gradient_penalty(dis, real, fake, device):
         create_graph=True,
         retain_graph=True,
     )[0]
-    grads = grads.reshape(N, -1)
+    grads = grads.view(N, -1)
     gp = ((grads.norm(2, dim=1) - 1) ** 2).mean()
     return gp
 
@@ -935,10 +944,7 @@ def load_checkpoint(model_dir, gen, dis, g_opt=None, d_opt=None, device="cpu"):
 
 def load_npz(path):
     """Carga el formato sparse de MuseGAN (nonzero + shape)."""
-    f = np.load(path)
-    if isinstance(f, np.ndarray):        # .npy (prepare sin extensión .npz)
-        return f.astype(np.bool_)
-    with f:
+    with np.load(path) as f:
         if "nonzero" in f and "shape" in f:
             data = np.zeros(f["shape"], dtype=np.bool_)
             data[tuple(f["nonzero"])] = True
@@ -968,7 +974,7 @@ def save_pianoroll_image(path, pianoroll, colormap=None):
 
     if colormap is not None:
         cm = np.array(colormap, dtype=np.float32)    # (n_tracks, 3)
-        rgb = np.einsum("ntpc,ck->ntpck", flat, cm[:n_tracks])   # color por pista
+        rgb = np.einsum("ntpc,tc->nthc", flat, cm)   # heurística: max por canal
         img_data = rgb.max(axis=3)                    # (N, bars*ts, pitches, 3)
     else:
         img_data = flat.mean(axis=3, keepdims=True)   # (N, bars*ts, pitches, 1)
@@ -982,7 +988,7 @@ def save_pianoroll_image(path, pianoroll, colormap=None):
     for idx in range(N):
         row, col = divmod(idx, side)
         r0, c0 = row * (H + 1), col * (W + 1)
-        canvas[r0:r0 + H, c0:c0 + W] = img_data[idx].transpose(1, 0, 2)   # (pitch, tiempo, c)
+        canvas[r0:r0 + H, c0:c0 + W] = img_data[idx]
 
     canvas = (canvas * 255).clip(0, 255).astype(np.uint8)
     if canvas.shape[-1] == 1:
@@ -1098,11 +1104,9 @@ def cmd_prepare(args):
                     break
 
         ticks_per_step = tpb / resolution
-        # Duración = pista más larga (sumar todas las pistas inflaba el rollo
-        # con compases vacíos y producía segmentos en silencio).
-        step_total = int(max(
-            (sum(msg.time for msg in track) for track in mid.tracks),
-            default=0
+        step_total = int(sum(
+            msg.time for track in mid.tracks for msg in track
+            if not msg.is_meta
         ) / tpb * resolution) + 1
 
         # Inicializar rolls por familia
@@ -1196,12 +1200,8 @@ def cmd_train(args):
         print(f"  ⚠  Shape inesperado: esperado (*,{N_BARS},{N_TIMESTEPS},"
               f"{N_PITCHES},*), recibido {raw.shape}")
 
-    # Se mantiene bool (1 byte/celda); la conversión a float32 en [-1, 1]
-    # se hace por batch para no multiplicar ×4 la RAM en corpus grandes.
-    data_f = raw
-    if len(data_f) == 0:
-        print("  ERROR: el fichero de datos no contiene muestras.")
-        sys.exit(1)
+    # Convertir bool → float32 en [-1, 1]
+    data_f = raw.astype(np.float32) * 2. - 1.
 
     # ── Modelo ─────────────────────────────────────────────────────────────────
     gen = Generator(n_tracks=n_tracks, latent_dim=args.latent_dim)
@@ -1264,9 +1264,8 @@ def cmd_train(args):
         gen.eval()
         dis.train()
         for _ in range(args.n_dis):
-            idx  = np.random.choice(N, args.batch_size, replace=(N < args.batch_size))
-            real = torch.tensor(data_f[idx].astype(np.float32) * 2. - 1.,
-                                dtype=torch.float32, device=device)
+            idx  = np.random.choice(N, args.batch_size, replace=False)
+            real = torch.tensor(data_f[idx], dtype=torch.float32, device=device)
             z    = torch.randn(args.batch_size, args.latent_dim, device=device)
 
             with torch.no_grad():
@@ -1410,10 +1409,66 @@ def cmd_generate(args):
         print_metrics(metrics)
 
 
+def invert_condition(gen, target, cond_idx, device, steps=300, lr=0.05,
+                     restarts=8, prior_weight=0.05, pos_weight=None, seed=None):
+    """
+    Condicionamiento por INVERSIÓN DEL GENERADOR (GAN inversion).
+
+    Busca el latente z tal que la pista `cond_idx` de G(z) se parezca a la
+    pista de condición `target`; el resto de pistas de G(z) es entonces el
+    acompañamiento coherente con ella (todas las pistas salen del mismo z).
+    No requiere reentrenar. Limitación: solo puede producir lo que el
+    generador es capaz de representar; el ajuste se mide y se informa.
+
+    target: ndarray (n_bars, ts, pitches) en {-1, +1}
+    devuelve (z_best[1, L], info) con info = {loss, f1, n_pred, n_target}
+    """
+    import torch
+
+    if seed is not None:
+        torch.manual_seed(seed)
+    L = gen.latent_dim
+    tgt = torch.as_tensor(target, dtype=torch.float32, device=device)  # (B,T,P)
+    pos = (tgt > 0).float()
+    if pos_weight is None:
+        n_pos = float(pos.sum().item())
+        n_neg = float(pos.numel()) - n_pos
+        pos_weight = float(np.clip(n_neg / max(n_pos, 1.0), 1.0, 50.0))
+    w = 1.0 + (pos_weight - 1.0) * pos
+
+    for prm in gen.parameters():
+        prm.requires_grad_(False)
+    z = torch.randn(restarts, L, device=device, requires_grad=True)
+    opt = torch.optim.Adam([z], lr=lr)
+    for _ in range(max(steps, 0)):
+        opt.zero_grad()
+        x = gen(z)[..., cond_idx]                       # (R, B, T, P)
+        per = (w * (x - tgt) ** 2).mean(dim=(1, 2, 3)) + prior_weight * (z ** 2).mean(dim=1)
+        per.sum().backward()
+        opt.step()
+    with torch.no_grad():
+        x = gen(z)[..., cond_idx]
+        per = (w * (x - tgt) ** 2).mean(dim=(1, 2, 3)) + prior_weight * (z ** 2).mean(dim=1)
+        best = int(torch.argmin(per).item())
+        pred = x[best] > 0
+        t_b = tgt > 0
+        tp = float((pred & t_b).sum().item())
+        fp = float((pred & ~t_b).sum().item())
+        fn = float((~pred & t_b).sum().item())
+        f1 = 2 * tp / max(2 * tp + fp + fn, 1.0)
+        info = {"loss": float(per[best].item()), "f1": f1,
+                "n_pred": int(pred.sum().item()), "n_target": int(t_b.sum().item())}
+        return z[best:best + 1].detach().clone(), info
+
+
 def cmd_accompany(args):
     """
     Generar acompañamiento dado un track de referencia.
-    El track de condición se fija; el generador produce los restantes n_tracks-1.
+
+    El track de condición NO se pega sobre una muestra independiente (versión
+    anterior: el acompañamiento no dependía de la entrada). Ahora se busca por
+    optimización el latente z cuya pista de condición reproduce la referencia
+    (invert_condition) y el acompañamiento son las demás pistas de ese mismo z.
     """
     import torch
 
@@ -1435,19 +1490,39 @@ def cmd_accompany(args):
     cond_roll = midi_to_pianoroll(args.input, n_bars=N_BARS)
     # (n_bars, ts, pitches, 1) → float32 en [-1, 1]
     cond_f    = (cond_roll * 2. - 1.).astype(np.float32)
+    if cond_roll.sum() == 0:
+        print("  ⚠  La pista de condición está vacía (¿fuera del rango C1-B7?).")
+        sys.exit(1)
 
-    # Generador sin acompañamiento especial: usamos el mismo gen
-    # y forzamos el track de condición en la salida.
     gen = Generator(n_tracks=n_tracks, latent_dim=latent)
     gen.load_state_dict(ckpt["gen"])
     gen.to(device)
     gen.eval()
 
+    steps = getattr(args, "invert_steps", 300)
+    if steps > 0:
+        print(f"  Buscando el latente que reproduce la pista de condición "
+              f"({args.restarts} reinicios × {steps} pasos)…")
+        z, info = invert_condition(
+            gen, cond_f[..., 0], cond_idx, device, steps=steps,
+            lr=args.invert_lr, restarts=args.restarts,
+            prior_weight=args.prior_weight, seed=args.seed)
+        print(f"  Ajuste a la referencia: F1={info['f1']:.2f}  "
+              f"(notas pedidas {info['n_target']}, reproducidas {info['n_pred']})")
+        if info["f1"] < 0.25:
+            print("  ⚠  El generador apenas puede representar esta pista: el "
+                  "acompañamiento está solo débilmente condicionado a ella.")
+    else:
+        print("  ⚠  --invert-steps 0: SIN condicionamiento (acompañamiento "
+              "independiente de la entrada).")
+        if args.seed is not None:
+            torch.manual_seed(args.seed)
+        z = torch.randn(1, latent, device=device)
+
     with torch.no_grad():
-        z    = torch.randn(1, latent, device=device)
         fake = gen(z).cpu().numpy()[0]   # (bars, ts, pitches, n_tracks)
 
-    # Sustituir el track de condición con el real
+    # La pista de condición de salida es la referencia exacta
     fake[:, :, :, cond_idx] = cond_f[:, :, :, 0]
 
     # Binarizar
@@ -1459,6 +1534,11 @@ def cmd_accompany(args):
     print(f"  Track de condición: {cond_idx} ({TRACK_NAMES[cond_idx]})")
     print(f"  Tracks generados:   "
           + ", ".join(TRACK_NAMES[i] for i in range(n_tracks) if i != cond_idx))
+    empty = [TRACK_NAMES[i] for i in range(n_tracks)
+             if i != cond_idx and not binary[..., i].any()]
+    if empty:
+        print("  ⚠  Pistas generadas vacías: " + ", ".join(empty)
+              + " (¿corpus de entrenamiento sin esas familias?)")
 
 
 def cmd_interpolate(args):
@@ -1701,6 +1781,14 @@ def main():
                    help="MIDI de salida (default: accompaniment.mid)")
     p.add_argument("--latent-dim",      type=int, default=128)
     p.add_argument("--tempo",           type=int, default=TEMPO)
+    p.add_argument("--invert-steps",    type=int, default=300, metavar="N",
+                   help="Pasos de optimización del latente (0 = sin condicionar)")
+    p.add_argument("--restarts",        type=int, default=8, metavar="N",
+                   help="Reinicios aleatorios de la optimización (default: 8)")
+    p.add_argument("--invert-lr",       type=float, default=0.05)
+    p.add_argument("--prior-weight",    type=float, default=0.05,
+                   help="Regularización hacia el prior N(0,1) del latente")
+    p.add_argument("--seed",            type=int, default=None)
     p.add_argument("--cpu",             action="store_true")
     p.set_defaults(func=cmd_accompany)
 
