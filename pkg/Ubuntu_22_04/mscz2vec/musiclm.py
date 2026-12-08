@@ -2,60 +2,84 @@
 r"""
 musiclm.py — Musiclm: generación de música a partir de texto — pipeline
 completo
-(versión 1.0).
+(versión 2.0).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
 Implementación de MusicLM (Agostinelli et al., 2023) en PyTorch.
 Combina MuLaN (aprendizaje contrastivo audio-texto, estilo CLIP) con
-AudioLM para generar música a partir de descripciones en lenguaje natural.
+AudioLM (audiolm-pytorch: wav2vec/HuBERT + códec neuronal + 3 transformers)
+para generar música a partir de descripciones en lenguaje natural.
+
+IDEA CLAVE: AudioLM no entiende texto. Se entrena condicionado por el
+embedding de MuLaN del AUDIO del propio clip (cuantizado con un RVQ); en
+inferencia se sustituye por el embedding del TEXTO, que vive en el mismo
+espacio latente. Por eso hay que entrenar las tres etapas de AudioLM con
+el cuantizador: un AudioLM entrenado "a secas" no sirve aquí.
 
 FLUJO COMPLETO:
-[1] TRAIN-MULAN  — entrena el modelo de embedding audio↔texto
-[2] QUANTIZE     — crea el cuantizador residual sobre MuLaN entrenado
-[3] EMBED        — extrae embeddings de audio o texto a .json
-[4] GENERATE     — genera música a partir de una descripción de texto
-[5] INSPECT      — diagnóstico de un checkpoint guardado
-[6] ROUND-TRIP   — audio → embed → similitud (diagnóstico, sin generar)
+[0] PREPARE        — manifest CSV (wav, texto) desde una carpeta
+[1] TRAIN-MULAN    — entrena el embedding audio↔texto
+[2] QUANTIZE       — RVQ sobre MuLaN (k-means) + cond_embeddings
+[3] TRAIN-CODEC    — (opcional) SoundStream; alternativa: --codec encodec
+[4] TRAIN-SEMANTIC — transformer semántico condicionado por MuLaN
+[5] TRAIN-COARSE   — transformer coarse condicionado por MuLaN
+[6] TRAIN-FINE     — transformer fine condicionado por MuLaN
+[7] GENERATE       — texto → MuLaN → RVQ → AudioLM → wav
+[+] EMBED / INSPECT / ROUND-TRIP — utilidades y diagnóstico
 
 REFERENCIAS:
   Agostinelli et al. (2023) — MusicLM: Generating Music From Text
+  Borsos et al. (2022)      — AudioLM: a Language Modeling Approach to Audio
   Huang et al. (2022)       — MuLan: A Joint Embedding of Music and NL
   Zhai et al. (2023)        — Sigmoid Loss for Language Image Pre-Training
 
 ────────────────────────────────────────────────────────────────────────────
 Modos de uso
 ────────────────────────────────────────────────────────────────────────────
-  prepare        — construye un dataset de pares (wav, texto) desde carpeta
-  train-mulan    — entrena MuLaN con aprendizaje contrastivo
-  quantize       — ajusta el cuantizador vectorial residual sobre MuLaN
-  embed          — extrae embeddings de un fichero de audio o texto
-  generate       — genera música a partir de texto (requiere AudioLM)
-  inspect        — muestra arquitectura y estado de un checkpoint
-  round-trip     — diagnóstico: audio → embedding → similitud con texto
+  prepare         — construye un dataset de pares (wav, texto) desde carpeta
+  train-mulan     — entrena MuLaN con aprendizaje contrastivo
+  quantize        — ajusta el cuantizador vectorial residual sobre MuLaN
+  train-codec     — entrena un SoundStream (opcional; o usa Encodec)
+  train-semantic  — entrena el transformer semántico de AudioLM
+  train-coarse    — entrena el transformer coarse de AudioLM
+  train-fine      — entrena el transformer fine de AudioLM
+  generate        — genera música a partir de texto
+  embed           — extrae embeddings de un fichero de audio o texto
+  inspect         — muestra arquitectura y estado de un checkpoint
+  round-trip      — diagnóstico: audio → embedding → similitud con texto
 
 ────────────────────────────────────────────────────────────────────────────
 Opciones
 ────────────────────────────────────────────────────────────────────────────
-OPCIONES COMUNES:
+OPCIONES COMUNES (todos salvo prepare, train-codec e inspect):
     --mulan FILE        Checkpoint de MuLaN (.pt)
-    --quantizer FILE    Checkpoint del cuantizador residual (.pt)
-    --audio-lm FILE     Checkpoint de AudioLM (.pt) — solo para generate
-    --output FILE       Fichero de salida (wav, json, o pt según comando)
     --device DEVICE     cpu | cuda | mps (default: auto)
-    --dim N             Dimensión del transformer (default: 512)
-    --depth N           Capas del transformer (default: 6)
-    --heads N           Cabezas de atención (default: 8)
+    --dim N             Dimensión del transformer de MuLaN (default: 512)
+    --depth N           Capas del transformer de MuLaN (default: 6)
+    --heads N           Cabezas de atención de MuLaN (default: 8)
     --dim-latent N      Dimensión del espacio latente MuLaN (default: 128)
-    --batch-size N      Tamaño de lote (default: 16)
-    --lr F              Learning rate (default: 3e-4)
-    --steps N           Pasos de entrenamiento (default: 100000)
     --seed N            Semilla aleatoria (default: 42)
     --verbose           Informe detallado de operaciones
 
+OPCIONES DE AudioLM (quantize no; train-semantic/coarse/fine y generate):
+    --quantizer FILE    Checkpoint del cuantizador (default: quantizer.pt)
+    --codec KIND        encodec | soundstream (default: encodec)
+    --codec-ckpt FILE   Checkpoint de SoundStream (si --codec soundstream)
+    --hubert-ckpt FILE  HuBERT hubert_base_ls960.pt (no hace falta en fine)
+    --hubert-kmeans FILE  k-means hubert_base_ls960_L9_km500.bin
+    --lm-dim N          Dimensión de los transformers de AudioLM (default: 512)
+    --lm-depth N        Capas de los transformers de AudioLM (default: 6)
+    --lm-heads N        Cabezas de atención de AudioLM (default: 8)
+    --num-coarse-quantizers N  Cuantizadores del códec en coarse (default: 3)
+    --flash-attn        Usar flash attention
+
   OPCIONES DE train-mulan:
     --manifest FILE     CSV con columnas: path,text (requerido)
+    --batch-size N      Tamaño de lote (default: 16)
+    --lr F              Learning rate (default: 3e-4)
+    --steps N           Pasos de entrenamiento (default: 100000)
     --valid-frac F      Fracción de validación (default: 0.05)
     --save-every N      Guardar checkpoint cada N pasos (default: 1000)
     --results-dir DIR   Carpeta de checkpoints (default: ./results_mulan)
@@ -71,11 +95,26 @@ OPCIONES COMUNES:
                         semantic,coarse,fine)
     --conditioning-dims D  Dimensiones de condicionamiento por namespace
                            (default: 1024,1024,1024)
+    --quantize-batches N  Batches de audio para el k-means (default: 200).
+                        Necesitas ≥ codebook-size embeddings en total.
+
+  OPCIONES DE train-codec / train-semantic / train-coarse / train-fine:
+    --audio-dir DIR     Carpeta con audios de entrenamiento (requerido)
+    --steps N           Pasos de entrenamiento (default: 100000)
+    --batch-size N      Tamaño de lote (default: 4)
+    --lr F              Learning rate (default: 3e-4; 2e-4 en train-codec)
+    --data-max-length-seconds F  Segundos por clip (default: 5; 2 en codec)
+    --save-every N      Guardar checkpoint cada N pasos (default: 1000)
+    --results-dir DIR   Carpeta de checkpoints (default: ./results_<etapa>)
+    --output FILE       Checkpoint final (default: <etapa>.pt)
 
   OPCIONES DE generate:
-    --num-samples N     Candidatos a generar (elige el más similar, default:4)
+    --semantic/--coarse/--fine FILE  Checkpoints de las tres etapas
+    --num-samples N     Candidatos a generar (elige el más similar, default: 4)
+    --max-length N      Tokens semánticos máximos (default: 1024)
+    --cond-scale F      Classifier-free guidance (default: 3.0)
+    --temperature F     Temperatura de muestreo (default: 1.0)
     --output FILE       Fichero wav de salida (default: generated.wav)
-    --stub              Usar AudioLM stub (no requiere audiolm-pytorch)
 
   OPCIONES DE embed:
     --mode audio|text   Qué modalidad embeber (default: auto desde extensión)
@@ -86,10 +125,6 @@ OPCIONES COMUNES:
     --data-max-length DATA_MAX_LENGTH
                                 Longitud máxima del audio en muestras
                                 (default: sin límite)
-
-  quantize
-    --quantize-batches QUANTIZE_BATCHES
-                                Batches para inicializar k-means (default: 50)
 
   round-trip
     --extra-texts EXTRA_TEXTS   Textos adicionales separados por | para
@@ -139,19 +174,98 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --namespaces        str   default=semantic,coarse,fine  # Namespaces separados por coma
 --conditioning-dims str   default=1024,1024,1024  # Dimensiones de condicionamiento por namespace
 --batch-size        int   default=16 min=0  # Tamaño de lote
---quantize-batches  int   default=50  # Batches para inicializar k-means
+--quantize-batches  int   default=200  # Batches de audio para el k-means
 --output            file  default=quantizer.pt io=out ext=pt  # Checkpoint del cuantizador
+[train-codec]
+--audio-dir                 dir   io=in required  # Carpeta con audios
+--steps                     int   default=100000 min=0  # Pasos de entrenamiento
+--batch-size                int   default=4 min=0  # Tamaño de lote
+--lr                        float default=0.0002  # Learning rate
+--data-max-length-seconds   float default=2 min=0  # Segundos por clip
+--save-every                int   default=1000  # Guardar checkpoint cada N pasos
+--results-dir               dir   default=./results_codec io=out  # Carpeta de checkpoints
+--output                    file  default=codec.pt io=out ext=pt  # Checkpoint final
+[train-semantic]
+--audio-dir                 dir   io=in required  # Carpeta con audios
+--quantizer                 file  default=quantizer.pt io=in ext=pt  # Checkpoint del cuantizador
+--codec                     enum  default=encodec values=encodec|soundstream  # Códec neuronal
+--codec-ckpt                file  io=in ext=pt  # Checkpoint de SoundStream
+--hubert-ckpt               file  io=in ext=pt  # HuBERT
+--hubert-kmeans             file  io=in ext=bin  # k-means de HuBERT
+--lm-dim                    int   default=512  # Dimensión de AudioLM
+--lm-depth                  int   default=6  # Capas de AudioLM
+--lm-heads                  int   default=8  # Cabezas de AudioLM
+--num-coarse-quantizers     int   default=3  # Cuantizadores del códec en coarse
+--flash-attn                bool  default=false  # Usar flash attention
+--steps                     int   default=100000 min=0  # Pasos de entrenamiento
+--batch-size                int   default=4 min=0  # Tamaño de lote
+--lr                        float default=0.0003  # Learning rate
+--data-max-length-seconds   float default=5 min=0  # Segundos por clip
+--save-every                int   default=1000  # Guardar checkpoint cada N pasos
+--results-dir               dir   default=./results_semantic io=out  # Carpeta de checkpoints
+--output                    file  default=semantic.pt io=out ext=pt  # Checkpoint final
+[train-coarse]
+--audio-dir                 dir   io=in required  # Carpeta con audios
+--quantizer                 file  default=quantizer.pt io=in ext=pt  # Checkpoint del cuantizador
+--codec                     enum  default=encodec values=encodec|soundstream  # Códec neuronal
+--codec-ckpt                file  io=in ext=pt  # Checkpoint de SoundStream
+--hubert-ckpt               file  io=in ext=pt  # HuBERT
+--hubert-kmeans             file  io=in ext=bin  # k-means de HuBERT
+--lm-dim                    int   default=512  # Dimensión de AudioLM
+--lm-depth                  int   default=6  # Capas de AudioLM
+--lm-heads                  int   default=8  # Cabezas de AudioLM
+--num-coarse-quantizers     int   default=3  # Cuantizadores del códec en coarse
+--flash-attn                bool  default=false  # Usar flash attention
+--steps                     int   default=100000 min=0  # Pasos de entrenamiento
+--batch-size                int   default=4 min=0  # Tamaño de lote
+--lr                        float default=0.0003  # Learning rate
+--data-max-length-seconds   float default=5 min=0  # Segundos por clip
+--save-every                int   default=1000  # Guardar checkpoint cada N pasos
+--results-dir               dir   default=./results_coarse io=out  # Carpeta de checkpoints
+--output                    file  default=coarse.pt io=out ext=pt  # Checkpoint final
+[train-fine]
+--audio-dir                 dir   io=in required  # Carpeta con audios
+--quantizer                 file  default=quantizer.pt io=in ext=pt  # Checkpoint del cuantizador
+--codec                     enum  default=encodec values=encodec|soundstream  # Códec neuronal
+--codec-ckpt                file  io=in ext=pt  # Checkpoint de SoundStream
+--hubert-ckpt               file  io=in ext=pt  # HuBERT (no usado en fine)
+--hubert-kmeans             file  io=in ext=bin  # k-means de HuBERT (no usado en fine)
+--lm-dim                    int   default=512  # Dimensión de AudioLM
+--lm-depth                  int   default=6  # Capas de AudioLM
+--lm-heads                  int   default=8  # Cabezas de AudioLM
+--num-coarse-quantizers     int   default=3  # Cuantizadores del códec en coarse
+--flash-attn                bool  default=false  # Usar flash attention
+--steps                     int   default=100000 min=0  # Pasos de entrenamiento
+--batch-size                int   default=4 min=0  # Tamaño de lote
+--lr                        float default=0.0003  # Learning rate
+--data-max-length-seconds   float default=5 min=0  # Segundos por clip
+--save-every                int   default=1000  # Guardar checkpoint cada N pasos
+--results-dir               dir   default=./results_fine io=out  # Carpeta de checkpoints
+--output                    file  default=fine.pt io=out ext=pt  # Checkpoint final
 [embed]
 input    file  io=in ext=wav required  # Fichero de audio (.wav/.mp3/…) o descripción de texto
 --mode   enum  default=auto values=audio|text|auto  # Modalidad
 --output file  default=embed.json io=out ext=json  # JSON de salida
 [generate]
-text          str   required  # Descripción de texto de la música a generar
---quantizer   str   default=quantizer.pt  # Checkpoint del cuantizador
---audio-lm    file  io=in ext=wav  # Checkpoint de AudioLM
---num-samples int   default=4 min=0  # Candidatos generados (elige el más similar, default: 4)
---output      file  default=generated.wav io=out ext=wav  # Fichero wav de salida
---stub        bool  default=false  # Forzar AudioLM stub (no requiere audiolm-pytorch)
+text                        str   required  # Descripción de texto de la música a generar
+--quantizer                 file  default=quantizer.pt io=in ext=pt  # Checkpoint del cuantizador
+--codec                     enum  default=encodec values=encodec|soundstream  # Códec neuronal
+--codec-ckpt                file  io=in ext=pt  # Checkpoint de SoundStream
+--hubert-ckpt               file  io=in ext=pt  # HuBERT
+--hubert-kmeans             file  io=in ext=bin  # k-means de HuBERT
+--lm-dim                    int   default=512  # Dimensión de AudioLM (si falta el .json del checkpoint)
+--lm-depth                  int   default=6  # Capas de AudioLM
+--lm-heads                  int   default=8  # Cabezas de AudioLM
+--num-coarse-quantizers     int   default=3  # Cuantizadores del códec en coarse
+--flash-attn                bool  default=false  # Usar flash attention
+--semantic                  file  default=semantic.pt io=in ext=pt  # Transformer semántico
+--coarse                    file  default=coarse.pt io=in ext=pt  # Transformer coarse
+--fine                      file  default=fine.pt io=in ext=pt  # Transformer fine
+--num-samples               int   default=4 min=1  # Candidatos generados (elige el más similar)
+--max-length                int   default=1024 min=1  # Tokens semánticos máximos
+--cond-scale                float default=3.0 min=0  # Classifier-free guidance
+--temperature               float default=1.0 min=0  # Temperatura de muestreo
+--output                    file  default=generated.wav io=out ext=wav  # Fichero wav de salida
 [inspect]
 checkpoint file  io=in ext=pt,pth required  # Fichero .pt a inspeccionar
 --verbose  bool  default=false alias=-v  # Listar todos los tensores del state_dict
@@ -164,37 +278,35 @@ text          str   required  # Texto de consulta principal
 ────────────────────────────────────────────────────────────────────────────
 Ejemplos de uso
 ────────────────────────────────────────────────────────────────────────────
-── USO RÁPIDO ──
+── PIPELINE COMPLETO ──
   # 1. Preparar dataset
   python musiclm.py prepare --audio-dir ./wavs --manifest manifest.csv
 
   # 2. Entrenar MuLaN
   python musiclm.py train-mulan --manifest manifest.csv --steps 50000
 
-  # 3. Ajustar cuantizador
+  # 3. Ajustar cuantizador (necesita ≥ 1024 clips en total para el k-means)
   python musiclm.py quantize --mulan mulan.pt --manifest manifest.csv
 
-  # 4. Generar música
-  python musiclm.py generate "una pieza de piano melancólica" \
-      --mulan mulan.pt --quantizer quantizer.pt
+  # 4. Entrenar las tres etapas de AudioLM condicionadas por MuLaN
+  #    (HuBERT: hubert_base_ls960.pt + hubert_base_ls960_L9_km500.bin)
+  H="--hubert-ckpt hubert/hubert_base_ls960.pt \
+     --hubert-kmeans hubert/hubert_base_ls960_L9_km500.bin"
+  python musiclm.py train-semantic --audio-dir ./wavs --mulan mulan.pt $H
+  python musiclm.py train-coarse   --audio-dir ./wavs --mulan mulan.pt $H
+  python musiclm.py train-fine     --audio-dir ./wavs --mulan mulan.pt
 
-  # 5. Diagnóstico
-  python musiclm.py round-trip audio.wav "lluvia suave" \
-      --mulan mulan.pt
+  # 5. Generar música
+  python musiclm.py generate "una pieza de piano melancólica" \
+      --mulan mulan.pt $H
+
+  # 6. Diagnóstico
+  python musiclm.py round-trip audio.wav "lluvia suave" --mulan mulan.pt
 
 ── Más modos ──
 
   # Extrae el embedding de un audio o texto
   python musiclm.py embed entrada.wav
-
-  # --mode audio — Modalidad (default: auto, detectada por extensión)
-  python musiclm.py embed entrada.wav --mode audio
-
-  # --mode text — Modalidad (default: auto, detectada por extensión)
-  python musiclm.py embed entrada.wav --mode text
-
-  # --mode auto — Modalidad (default: auto, detectada por extensión)
-  python musiclm.py embed entrada.wav --mode auto
 
   # Diagnóstico de un checkpoint guardado
   python musiclm.py inspect modelo.pt
@@ -204,11 +316,14 @@ Dependencias
 ────────────────────────────────────────────────────────────────────────────
   pip install torch torchaudio einops beartype vector-quantize-pytorch
 
+── PARA LAS ETAPAS DE AUDIOLM (train-* y generate) ──
+  pip install audiolm-pytorch accelerate encodec
+  (audiolm-pytorch importa fairseq, que suele requerir Python 3.9–3.10)
+
 ── DEPENDENCIAS OPCIONALES ──
-  pip install x-clip          → tokenizador de texto (alternativa: basic)
+  pip install x-clip          → tokenizador de texto (alternativa: basic).
+                                Debe ser el MISMO al entrenar y al generar.
   pip install lion-pytorch    → optimizador Lion para train-mulan
-  pip install accelerate      → entrenamiento multi-GPU para train-mulan
-  pip install audiolm-pytorch → comando generate en modo completo
 """
 
 import sys
@@ -250,7 +365,10 @@ def _require(package: str, pip_name: str | None = None, fatal: bool = True):
             sys.exit(1)
         return None
 
-VERSION = "1.0"
+VERSION = "2.0"
+
+# Frecuencia de muestreo con la que MuLaN ve el audio (train y embed).
+MULAN_SR = 22050
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  UTILIDADES GENERALES
@@ -330,10 +448,12 @@ def _get_tokenizer():
 #  BLOQUES COMUNES DE ARQUITECTURA
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _build_modules():
+def _build_modules(audiolm: bool = False):
     """
     Construye y devuelve todos los bloques de arquitectura.
     Se llama en diferido para no importar torch en el nivel de módulo
+    (audiolm=True importa también audiolm-pytorch para la clase base
+    del conditioner)
     (permite que `--help` funcione sin torch instalado).
     """
     torch    = _require("torch")
@@ -342,6 +462,7 @@ def _build_modules():
     einops   = _require("einops")
     from einops import rearrange, repeat, reduce, pack, unpack
     from einops.layers.torch import Rearrange
+    import torchaudio
     from torchaudio.transforms import Spectrogram, TimeStretch, FrequencyMasking, TimeMasking
     import torch.distributed as dist
 
@@ -901,25 +1022,41 @@ def _build_modules():
 
     # ── Cuantizador residual ──────────────────────────────────────────────────
 
-    class MuLaNEmbedQuantizer(nn.Module):
+    if audiolm:
+        # beartype (en los trainers de audiolm-pytorch) exige esta clase base
+        from audiolm_pytorch.utils import AudioConditionerBase as _CondBase
+    else:
+        _CondBase = nn.Module
+
+    class MuLaNEmbedQuantizer(_CondBase):
         """
-        Cuantiza los embeddings de MuLaN con Residual VQ y los proyecta
-        a las dimensiones de condicionamiento de cada transformer de AudioLM.
+        Cuantiza los embeddings de MuLaN con Residual VQ y los traduce a
+        embeddings de condicionamiento (uno por namespace: semantic/coarse/fine).
+
+        · ENTRENAMIENTO de AudioLM: se condiciona con el AUDIO del propio clip.
+        · INFERENCIA: se condiciona con el TEXTO (espacio conjunto de MuLaN).
+
+        Los codebooks del RVQ quedan CONGELADOS mientras se entrena AudioLM
+        (rq.eval() en cada forward, para que el EMA no cambie el significado de
+        los índices a mitad de entrenamiento). Lo único que se aprende son los
+        `cond_embeddings` del namespace que se esté entrenando.
         """
         def __init__(self, mulan, conditioning_dims, rq_num_quantizers=8,
                      rq_ema_decay=0.9, codebook_size=1024,
                      namespaces=('semantic', 'coarse', 'fine')):
             super().__init__()
-            vqmod = _require("vector_quantize_pytorch",
-                             pip_name="vector-quantize-pytorch")
+            _require("vector_quantize_pytorch",
+                     pip_name="vector-quantize-pytorch")
             from vector_quantize_pytorch import ResidualVQ
-
-            self.mulan      = mulan
-            self.namespaces = namespaces
-            self.conditioning_dims = conditioning_dims
 
             assert len(conditioning_dims) == len(namespaces), \
                 'conditioning_dims y namespaces deben tener la misma longitud'
+
+            self.mulan      = mulan
+            self.namespaces = tuple(namespaces)
+            self.conditioning_dims = tuple(conditioning_dims)
+            for p in self.mulan.parameters():
+                p.requires_grad_(False)
 
             dim = mulan.dim_latent
             self.rq = ResidualVQ(
@@ -928,103 +1065,115 @@ def _build_modules():
                 commitment_weight=0, kmeans_init=True,
                 threshold_ema_dead_code=2, quantize_dropout=False,
             )
-            self.dim          = dim
+            self.dim           = dim
             self.num_codebooks = rq_num_quantizers
 
             self.cond_embeddings = nn.ParameterDict({})
             for namespace, cond_dim in zip(namespaces, conditioning_dims):
                 cond_emb = nn.Parameter(
-                    torch.randn(rq_num_quantizers, codebook_size, cond_dim))
+                    torch.empty(rq_num_quantizers, codebook_size, cond_dim))
                 nn.init.normal_(cond_emb, std=0.02)
                 self.cond_embeddings[namespace] = cond_emb
 
             self._default_namespace = namespaces[0]
 
-        def parameters(self):
-            return self.cond_embeddings.parameters()
-
         def set_default_namespace(self, namespace):
             self._default_namespace = namespace
 
-        def forward(self, wavs=None, texts=None, namespace=None):
-            assert exists(wavs) ^ exists(texts), \
-                'pasa wavs o texts, no ambos'
+        def forward(self, wavs=None, texts=None, raw_texts=None, namespace=None):
+            given = [exists(x) for x in (wavs, texts, raw_texts)]
+            assert sum(given) == 1, 'pasa exactamente uno: wavs, texts o raw_texts'
             namespace = default(namespace, self._default_namespace)
             assert namespace in self.namespaces, \
                 f'namespace {namespace!r} no encontrado'
-            cond_emb = self.cond_embeddings[namespace]
+            cond_emb = self.cond_embeddings[namespace]          # (q, c, d)
 
             with torch.no_grad():
                 self.mulan.eval()
-                latents = (self.mulan.get_audio_latents(wavs)
-                           if exists(wavs) else
-                           self.mulan.get_text_latents(texts=texts))
+                self.rq.eval()          # codebooks congelados
+                if exists(wavs):
+                    latents = self.mulan.get_audio_latents(wavs)
+                else:
+                    latents = self.mulan.get_text_latents(
+                        texts=texts, raw_texts=raw_texts)
+                # (b, d) -> (b, 1, d): forma que acepta ResidualVQ en cualquier versión
+                _, indices, _ = self.rq(latents[:, None, :])
+            if indices.ndim == 3:
+                indices = indices[:, 0]                          # (b, q)
 
-            _, indices, _ = self.rq(latents)
-            batch        = indices.shape[0]
-            n_cb, dim    = self.num_codebooks, cond_emb.shape[-1]
+            # Indexado directo: (b, q, d). Evita materializar (b, q, c, d).
+            q_idx = torch.arange(self.num_codebooks, device=indices.device)
+            return cond_emb[q_idx[None, :], indices]
 
-            cond_emb = repeat(cond_emb, 'q c d -> b q c d', b=batch)
-            indices  = repeat(indices,  'b q -> b q 1 d', q=n_cb, d=dim)
-            cond_emb = cond_emb.gather(2, indices)
-            return rearrange(cond_emb, 'b q 1 d -> b q d')
-
-    # ── AudioLM stub / wrapper ────────────────────────────────────────────────
-
-    class AudioLMStub(nn.Module):
+    class ConditionerAdapter(_CondBase):
         """
-        Stub de AudioLM para el comando generate sin audiolm-pytorch instalado.
-        Genera ruido gaussiano con la forma esperada y muestra el flujo completo.
-        En producción, reemplazar por audiolm_pytorch.AudioLM.
+        Los trainers de audiolm-pytorch entregan `raw_wave` a la frecuencia del
+        wav2vec (semantic/coarse) o del códec (fine), no a la de MuLaN.
+        Este adaptador remuestrea a MULAN_SR antes de delegar en el cuantizador.
         """
-        def __init__(self, sample_rate=24000, seconds=10):
+        def __init__(self, quantizer, input_hz):
             super().__init__()
-            self.sample_rate = sample_rate
-            self.seconds     = seconds
-            _warn("Usando AudioLM STUB — el audio de salida es ruido de referencia.")
-            _warn("Instala audiolm-pytorch para generación real.")
+            self.quantizer = quantizer
+            self.input_hz  = input_hz
 
-        def forward(self, text_embeds=None, **kwargs):
-            n_samples = self.sample_rate * self.seconds
-            return torch.randn(1, n_samples)
+        def forward(self, wavs=None, namespace=None, **kwargs):
+            if exists(wavs) and self.input_hz != MULAN_SR:
+                wavs = torchaudio.functional.resample(
+                    wavs, self.input_hz, MULAN_SR)
+            return self.quantizer(wavs=wavs, namespace=namespace, **kwargs)
+
+    # ── MusicLM: texto → (MuLaN+RVQ) → AudioLM por etapas ─────────────────────
 
     class MusicLM(nn.Module):
         """
-        Orquestador final: texto → embeddings MuLaN → AudioLM → audio.
-        Genera `num_samples` candidatos y elige el más similar al texto
-        según la puntuación de MuLaN.
+        Orquestador de inferencia. Cada etapa de AudioLM recibe los embeddings
+        de SU namespace (los mismos con los que se entrenó), calculados a partir
+        del texto. Genera `num_samples` candidatos y devuelve el que MuLaN
+        puntúa como más similar al texto.
         """
-        def __init__(self, audio_lm, mulan_embed_quantizer):
+        def __init__(self, audiolm, quantizer, out_hz):
             super().__init__()
-            self.mulan_embed_quantizer = mulan_embed_quantizer
-            self.audio_lm = audio_lm
+            self.audiolm   = audiolm
+            self.quantizer = quantizer
+            self.out_hz    = out_hz
 
-        @property
-        def device(self):
-            return next(self.parameters()).device
-
-        @torch.no_grad()
-        def forward(self, text: str, num_samples=1, **audio_lm_kwargs):
+        @torch.inference_mode()
+        def forward(self, text, num_samples=1, max_length=1024,
+                    cond_scale=3., temperature=1.):
             self.eval()
-            tok = _get_tokenizer()
-            texts = tok.tokenize([text]).to(self.device)
-            text_embeds = self.mulan_embed_quantizer(texts=texts)
+            embeds = {ns: self.quantizer(raw_texts=[text], namespace=ns)
+                      for ns in ('semantic', 'coarse', 'fine')}
+            lm = self.audiolm
 
-            samples = [
-                self.audio_lm(text_embeds=text_embeds, **audio_lm_kwargs)
-                for _ in range(num_samples)
-            ]
+            samples = []
+            for _ in range(num_samples):
+                semantic_ids = lm.semantic.generate(
+                    text_embeds=embeds['semantic'], batch_size=1,
+                    max_length=max_length, cond_scale=cond_scale,
+                    temperature=temperature)
+                coarse_ids = lm.coarse.generate(
+                    text_embeds=embeds['coarse'],
+                    semantic_token_ids=semantic_ids,
+                    cond_scale=cond_scale, temperature=temperature,
+                    reconstruct_wave=False)
+                wav = lm.fine.generate(
+                    text_embeds=embeds['fine'], coarse_token_ids=coarse_ids,
+                    cond_scale=cond_scale, temperature=temperature,
+                    reconstruct_wave=True)
+                samples.append(wav)
 
             if num_samples == 1:
-                return first(samples)
+                return samples[0], None
 
-            mulan = self.mulan_embed_quantizer.mulan
-            from einops import einsum as eins
-            sims = torch.cat([
-                mulan(texts=texts, wavs=music, return_similarities=True)
-                for music in samples
-            ], dim=0)
-            return samples[sims.topk(1, dim=0).indices.item()]
+            mulan = self.quantizer.mulan
+            sims = []
+            for wav in samples:
+                w = torchaudio.functional.resample(
+                    wav.reshape(1, -1).float(), self.out_hz, MULAN_SR)
+                sims.append(mulan(wavs=w, raw_texts=[text],
+                                  return_similarities=True).item())
+            best = max(range(len(samples)), key=lambda i: sims[i])
+            return samples[best], sims
 
     # Devolver todas las clases en un namespace
     class _NS:
@@ -1035,7 +1184,7 @@ def _build_modules():
     ns.TextTransformer             = TextTransformer
     ns.MuLaNEmbedQuantizer         = MuLaNEmbedQuantizer
     ns.MusicLM                     = MusicLM
-    ns.AudioLMStub                 = AudioLMStub
+    ns.ConditionerAdapter          = ConditionerAdapter
     ns.SoftmaxContrastiveLearning  = SoftmaxContrastiveLearning
     ns.SigmoidContrastiveLearning  = SigmoidContrastiveLearning
     return ns
@@ -1046,7 +1195,7 @@ def _build_modules():
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _build_dataset(manifest_path: str, max_length: int | None = None,
-                   sample_rate: int = 22050, verbose: bool = False):
+                   sample_rate: int = MULAN_SR, verbose: bool = False):
     """
     Dataset de pares (wav, texto) desde un CSV con columnas: path,text
     El CSV puede tener cabecera o no.
@@ -1088,6 +1237,9 @@ def _build_dataset(manifest_path: str, max_length: int | None = None,
                 if self.max_len:
                     wav = wav[:self.max_len]
             except Exception as e:
+                if not getattr(self, '_warned', False):
+                    _warn(f"No se pudo cargar {path}: {e} (se usa silencio)")
+                    self._warned = True
                 wav = torch.zeros(self.sr)  # silencio si falla la carga
             return wav, text
 
@@ -1319,6 +1471,9 @@ def cmd_train_mulan(args):
                 'heads': args.heads, 'dim_latent': args.dim_latent,
                 'decoupled_cl': args.decoupled_cl,
                 'sigmoid_cl': args.sigmoid_cl,
+                'hierarchical_cl': args.hierarchical_cl,
+                'tokenizer': _tokenizer_kind(),
+                'sample_rate': MULAN_SR,
             })
             if args.verbose:
                 _ok(f"Checkpoint guardado: {ckpt}")
@@ -1329,9 +1484,175 @@ def cmd_train_mulan(args):
         'step': args.steps, 'dim': args.dim, 'depth': args.depth,
         'heads': args.heads, 'dim_latent': args.dim_latent,
         'decoupled_cl': args.decoupled_cl, 'sigmoid_cl': args.sigmoid_cl,
+        'hierarchical_cl': args.hierarchical_cl,
+        'tokenizer': _tokenizer_kind(), 'sample_rate': MULAN_SR,
     })
     _ok(f"Modelo guardado: {final_path}")
     print()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  HELPERS COMUNES: MuLaN, cuantizador, codec, wav2vec, transformers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _fail(msg: str):
+    print(f"  [error] {msg}")
+    sys.exit(1)
+
+
+def _tokenizer_kind() -> str:
+    """'xclip' si el tokenizador de x-clip está disponible; si no, 'basic'.
+    Debe coincidir entre entrenamiento e inferencia (vocabularios distintos)."""
+    xcl = _require("x_clip", pip_name="x-clip", fatal=False)
+    if xcl is not None:
+        try:
+            from x_clip.tokenizer import tokenizer  # noqa: F401
+            return 'xclip'
+        except Exception:
+            pass
+    return 'basic'
+
+
+def _load_mulan(args, M, device):
+    """Reconstruye MuLaN con EXACTAMENTE la configuración con la que se entrenó
+    (sigmoid / decoupled / jerárquica / tokenizador) y carga los pesos."""
+    if not Path(args.mulan).exists():
+        _fail(f"Checkpoint de MuLaN no encontrado: {args.mulan}")
+    pkg  = _load_checkpoint(args.mulan, verbose=args.verbose)
+    meta = pkg.get('meta', {})
+
+    saved_tok = meta.get('tokenizer')
+    if saved_tok and saved_tok != _tokenizer_kind():
+        _fail(f"MuLaN se entrenó con el tokenizador '{saved_tok}' pero aquí "
+              f"está disponible '{_tokenizer_kind()}'. Los vocabularios no son "
+              "compatibles: instala/desinstala x-clip para igualarlos.")
+
+    dim        = meta.get('dim',        args.dim)
+    depth      = meta.get('depth',      args.depth)
+    heads      = meta.get('heads',      args.heads)
+    dim_latent = meta.get('dim_latent', args.dim_latent)
+
+    audio_enc = M.AudioSpectrogramTransformer(
+        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
+        spec_n_fft=128, spec_win_length=24, spec_aug_stretch_factor=0.8,
+    )
+    text_enc = M.TextTransformer(
+        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
+    )
+    mulan = M.MuLaN(
+        audio_enc, text_enc, dim_latent=dim_latent,
+        decoupled_contrastive_learning=meta.get('decoupled_cl', False),
+        hierarchical_contrastive_loss=meta.get('hierarchical_cl', False),
+        sigmoid_contrastive_loss=meta.get('sigmoid_cl', False),
+    )
+    try:
+        mulan.load_state_dict(pkg['state_dict'])
+    except RuntimeError as e:
+        _fail("No se pudieron cargar los pesos de MuLaN (¿flags de pérdida "
+              "distintos a los del entrenamiento? los checkpoints antiguos no "
+              f"guardaban --hierarchical-cl):\n{e}")
+    mulan.eval().to(device)
+    for p in mulan.parameters():
+        p.requires_grad_(False)
+    return mulan, meta
+
+
+def _quantizer_state(quantizer) -> dict:
+    """state_dict sin los pesos de MuLaN (ya viven en mulan.pt)."""
+    return {k: v for k, v in quantizer.state_dict().items()
+            if not k.startswith('mulan.')}
+
+
+def _save_quantizer(path, quantizer, meta):
+    _save_checkpoint(path, _quantizer_state(quantizer), meta)
+
+
+def _load_quantizer(path, M, mulan, device, verbose=False):
+    if not Path(path).exists():
+        _fail(f"Cuantizador no encontrado: {path}  (ejecuta `quantize` antes)")
+    pkg  = _load_checkpoint(path, verbose=verbose)
+    meta = pkg.get('meta', {})
+    quantizer = M.MuLaNEmbedQuantizer(
+        mulan=mulan,
+        conditioning_dims=tuple(meta.get('conditioning_dims', [1024, 1024, 1024])),
+        rq_num_quantizers=meta.get('rq_num_quantizers', 8),
+        codebook_size=meta.get('codebook_size', 1024),
+        namespaces=tuple(meta.get('namespaces', ['semantic', 'coarse', 'fine'])),
+    )
+    res = quantizer.load_state_dict(pkg['state_dict'], strict=False)
+    bad = [k for k in res.missing_keys if not k.startswith('mulan.')] + \
+          [k for k in res.unexpected_keys if not k.startswith('mulan.')]
+    if bad:
+        _fail(f"El cuantizador no coincide con el checkpoint: {bad[:6]}")
+    quantizer.to(device)
+    return quantizer, meta
+
+
+def _import_audiolm():
+    try:
+        import importlib
+        return importlib.import_module("audiolm_pytorch")
+    except Exception as e:
+        _fail("No se pudo importar audiolm-pytorch (o alguna dependencia suya, "
+              f"p. ej. fairseq): {type(e).__name__}: {e}\n"
+              "  pip install audiolm-pytorch   (fairseq suele exigir una "
+              "versión de Python antigua; prueba con 3.9–3.10)")
+
+
+def _build_codec(A, args):
+    if args.codec == 'encodec':
+        _require("encodec")
+        return A.EncodecWrapper()
+    if not args.codec_ckpt or not Path(args.codec_ckpt).exists():
+        _fail("--codec soundstream requiere --codec-ckpt (usa `train-codec`).")
+    return A.SoundStream.init_and_load_from(args.codec_ckpt)
+
+
+def _build_wav2vec(A, args):
+    for val, flag in ((args.hubert_ckpt, '--hubert-ckpt'),
+                      (args.hubert_kmeans, '--hubert-kmeans')):
+        if not val or not Path(val).exists():
+            _fail(f"{flag} requerido. Descarga de la página de HuBERT de "
+                  "fairseq: hubert_base_ls960.pt y "
+                  "hubert_base_ls960_L9_km500.bin")
+    return A.HubertWithKmeans(checkpoint_path=args.hubert_ckpt,
+                              kmeans_path=args.hubert_kmeans)
+
+
+def _make_transformer(A, stage, wav2vec, codec, lm, cond_dim):
+    """lm = dict(dim, depth, heads, num_coarse, flash)."""
+    common = dict(dim=lm['dim'], depth=lm['depth'], heads=lm['heads'],
+                  audio_text_condition=True, cond_dim=cond_dim,
+                  flash_attn=lm['flash'])
+    cb = getattr(codec, 'codebook_size', 1024)
+    if stage == 'semantic':
+        return A.SemanticTransformer(
+            num_semantic_tokens=wav2vec.codebook_size, **common)
+    if stage == 'coarse':
+        return A.CoarseTransformer(
+            num_semantic_tokens=wav2vec.codebook_size, codebook_size=cb,
+            num_coarse_quantizers=lm['num_coarse'], **common)
+    return A.FineTransformer(
+        codebook_size=cb, num_coarse_quantizers=lm['num_coarse'],
+        num_fine_quantizers=codec.num_quantizers - lm['num_coarse'], **common)
+
+
+def _meta_path(ckpt) -> Path:
+    p = Path(ckpt)
+    return p.with_name(p.name + '.json')
+
+
+def _write_meta(ckpt, meta: dict):
+    with open(_ensure_parent(str(_meta_path(ckpt))), 'w', encoding='utf-8') as f:
+        json.dump(meta, f, indent=2)
+
+
+def _read_meta(ckpt) -> dict:
+    p = _meta_path(ckpt)
+    if p.exists():
+        with open(p, encoding='utf-8') as f:
+            return json.load(f)
+    return {}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1340,8 +1661,8 @@ def cmd_train_mulan(args):
 
 def cmd_quantize(args):
     """
-    Carga MuLaN y ajusta el cuantizador residual (ResidualVQ) pasando
-    embeddings de audio del manifest. Guarda el cuantizador listo para generate.
+    Ajusta el ResidualVQ sobre los embeddings de AUDIO de MuLaN y crea los
+    cond_embeddings (aleatorios; se aprenden en train-semantic/coarse/fine).
     """
     torch = _require("torch")
     _require("vector_quantize_pytorch", pip_name="vector-quantize-pytorch")
@@ -1352,33 +1673,16 @@ def cmd_quantize(args):
     M = _build_modules()
 
     _step(1, 5, "Cargando checkpoint de MuLaN...")
-    if not Path(args.mulan).exists():
-        print(f"  [error] Checkpoint no encontrado: {args.mulan}")
-        sys.exit(1)
-    pkg = _load_checkpoint(args.mulan, verbose=args.verbose)
-    meta = pkg.get('meta', {})
-
-    dim       = meta.get('dim',       args.dim)
-    depth     = meta.get('depth',     args.depth)
-    heads     = meta.get('heads',     args.heads)
-    dim_latent = meta.get('dim_latent', args.dim_latent)
-
-    audio_enc = M.AudioSpectrogramTransformer(
-        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
-        spec_n_fft=128, spec_win_length=24, spec_aug_stretch_factor=0.8,
-    )
-    text_enc = M.TextTransformer(
-        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
-    )
-    mulan = M.MuLaN(audio_enc, text_enc, dim_latent=dim_latent)
-    mulan.load_state_dict(pkg['state_dict'])
-    mulan.eval().to(device)
+    mulan, meta = _load_mulan(args, M, device)
     _ok("MuLaN cargado")
 
     namespaces = [n.strip() for n in args.namespaces.split(',')]
     cond_dims  = [int(d) for d in args.conditioning_dims.split(',')]
     if len(cond_dims) == 1:
         cond_dims = cond_dims * len(namespaces)
+    if set(namespaces) != {'semantic', 'coarse', 'fine'}:
+        _warn("Los trainers de AudioLM usan exactamente los namespaces "
+              "semantic, coarse y fine; con otros nombres no podrás entrenarlos.")
 
     _step(2, 5, "Construyendo cuantizador residual...")
     quantizer = M.MuLaNEmbedQuantizer(
@@ -1393,8 +1697,7 @@ def cmd_quantize(args):
 
     _step(3, 5, f"Extrayendo embeddings del manifest: {args.manifest}...")
     if not Path(args.manifest).exists():
-        print(f"  [error] Manifest no encontrado: {args.manifest}")
-        sys.exit(1)
+        _fail(f"Manifest no encontrado: {args.manifest}")
     dataset = _build_dataset(args.manifest, verbose=args.verbose)
 
     from torch.utils.data import DataLoader
@@ -1411,30 +1714,46 @@ def cmd_quantize(args):
     dl = DataLoader(dataset, batch_size=args.batch_size,
                     shuffle=True, collate_fn=_collate)
 
-    _step(4, 5, "Inicializando codebooks (k-means sobre embeddings)...")
-    mulan.eval()
+    _step(4, 5, "Inicializando codebooks (k-means sobre TODOS los embeddings)...")
     n_batches = min(args.quantize_batches, len(dl))
+    chunks = []
     with torch.no_grad():
         for i, (wavs, _) in enumerate(dl):
             if i >= n_batches:
                 break
-            wavs = wavs.to(device)
-            latents = mulan.get_audio_latents(wavs)
-            quantizer.rq(latents)  # dispara la inicialización k-means
+            chunks.append(mulan.get_audio_latents(wavs.to(device)))
             if args.verbose:
                 print(f"    batch {i+1}/{n_batches}")
+    latents = torch.cat(chunks)                      # (N, dim_latent)
+    _info(f"{latents.shape[0]} embeddings recogidos para {args.codebook_size} códigos")
+    if latents.shape[0] < args.codebook_size:
+        _warn("Hay menos embeddings que códigos: el k-means quedará degenerado "
+              "(códigos duplicados). Aumenta --quantize-batches o el dataset.")
+
+    # ResidualVQ inicializa con k-means SOLO en la primera llamada: se la
+    # damos con todos los vectores a la vez (no con un batch de 16) y luego
+    # se refina el EMA con el resto de pasadas.
+    quantizer.rq.train()
+    with torch.no_grad():
+        quantizer.rq(latents[None])
+        for chunk in latents.split(max(1, args.batch_size)):
+            quantizer.rq(chunk[None])
+    quantizer.rq.eval()
 
     _step(5, 5, "Guardando cuantizador...")
     out = args.output or 'quantizer.pt'
-    _save_checkpoint(out, quantizer.state_dict(), {
+    _save_quantizer(out, quantizer, {
         'namespaces': namespaces,
         'conditioning_dims': cond_dims,
         'rq_num_quantizers': args.rq_quantizers,
         'codebook_size': args.codebook_size,
-        'dim_latent': dim_latent,
+        'dim_latent': meta.get('dim_latent', args.dim_latent),
         'mulan_meta': meta,
+        'cond_embeddings_trained': [],      # se rellena en train-<stage>
     })
     _ok(f"Cuantizador guardado: {out}")
+    _warn("Los cond_embeddings son aleatorios hasta ejecutar train-semantic, "
+          "train-coarse y train-fine.")
     print()
 
 
@@ -1452,27 +1771,10 @@ def cmd_embed(args):
     M = _build_modules()
 
     _step(1, 4, "Cargando checkpoint de MuLaN...")
-    pkg  = _load_checkpoint(args.mulan, verbose=args.verbose)
-    meta = pkg.get('meta', {})
-    dim        = meta.get('dim',       args.dim)
-    depth      = meta.get('depth',     args.depth)
-    heads      = meta.get('heads',     args.heads)
-    dim_latent = meta.get('dim_latent', args.dim_latent)
-
-    audio_enc = M.AudioSpectrogramTransformer(
-        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
-        spec_n_fft=128, spec_win_length=24, spec_aug_stretch_factor=0.8,
-    )
-    text_enc = M.TextTransformer(
-        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
-    )
-    mulan = M.MuLaN(audio_enc, text_enc, dim_latent=dim_latent)
-    mulan.load_state_dict(pkg['state_dict'])
-    mulan.eval().to(device)
+    mulan, _ = _load_mulan(args, M, device)
     _ok("MuLaN cargado")
 
     _step(2, 4, "Determinando modalidad...")
-    # auto-detect: si el input parece un fichero de audio, modo audio; si no, texto
     input_val = args.input
     mode = args.mode
     if mode == 'auto':
@@ -1486,8 +1788,8 @@ def cmd_embed(args):
         if mode == 'audio':
             torchaudio = _require("torchaudio")
             wav, sr = torchaudio.load(input_val)
-            if sr != 22050:
-                wav = torchaudio.transforms.Resample(sr, 22050)(wav)
+            if sr != MULAN_SR:
+                wav = torchaudio.transforms.Resample(sr, MULAN_SR)(wav)
             wav = wav.mean(0, keepdim=True).to(device)
             latent = mulan.get_audio_latents(wav)
         else:
@@ -1514,110 +1816,207 @@ def cmd_embed(args):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  COMANDOS: train-codec / train-semantic / train-coarse / train-fine
+# ══════════════════════════════════════════════════════════════════════════════
+
+def cmd_train_codec(args):
+    """Entrena un SoundStream (preset MusicLM, 24 kHz) desde cero."""
+    _print_header("train-codec — SoundStream (códec neuronal)")
+    if not Path(args.audio_dir).is_dir():
+        _fail(f"Carpeta no encontrada: {args.audio_dir}")
+    A = _import_audiolm()
+
+    _step(1, 3, "Construyendo SoundStream (preset MusicLM, 24 kHz)...")
+    codec = A.MusicLMSoundStream()
+    _info("Entrenar un códec desde cero requiere muchos datos y pasos; para "
+          "empezar rápido usa --codec encodec (preentrenado) en el resto.")
+
+    _step(2, 3, f"Entrenando {args.steps} pasos...")
+    trainer = A.SoundStreamTrainer(
+        codec, folder=args.audio_dir, batch_size=args.batch_size,
+        grad_accum_every=1, lr=args.lr,
+        data_max_length_seconds=args.data_max_length_seconds,
+        num_train_steps=args.steps, results_folder=args.results_dir,
+        save_model_every=args.save_every, force_clear_prev_results=False,
+    )
+    trainer.train()
+
+    _step(3, 3, "Guardando códec...")
+    out = args.output or 'codec.pt'
+    trainer.save(str(_ensure_parent(out)))
+    _ok(f"Códec guardado: {out}  (usa --codec soundstream --codec-ckpt {out})")
+    print()
+
+
+def _cmd_train_stage(args, stage: str):
+    """
+    Entrena una etapa de AudioLM CONDICIONADA por MuLaN.
+    Durante el entrenamiento el condicionamiento sale del AUDIO del clip
+    (cuantizado por el RVQ); en inferencia saldrá del texto.
+    """
+    torch = _require("torch")
+    _print_header(f"train-{stage} — transformer {stage} de AudioLM")
+
+    if not Path(args.audio_dir).is_dir():
+        _fail(f"Carpeta no encontrada: {args.audio_dir}")
+    device = args.device or _auto_device()
+    torch.manual_seed(args.seed)
+
+    A = _import_audiolm()
+    M = _build_modules(audiolm=True)
+
+    _step(1, 6, "Cargando MuLaN y cuantizador...")
+    mulan, _ = _load_mulan(args, M, device)
+    quantizer, q_meta = _load_quantizer(args.quantizer, M, mulan, device,
+                                        args.verbose)
+    if stage not in quantizer.namespaces:
+        _fail(f"El cuantizador no tiene el namespace '{stage}'.")
+    cond_dim = dict(zip(quantizer.namespaces,
+                        quantizer.conditioning_dims))[stage]
+
+    _step(2, 6, "Cargando códec y wav2vec...")
+    codec   = _build_codec(A, args)
+    wav2vec = None if stage == 'fine' else _build_wav2vec(A, args)
+
+    _step(3, 6, "Construyendo transformer...")
+    lm = dict(dim=args.lm_dim, depth=args.lm_depth, heads=args.lm_heads,
+              num_coarse=args.num_coarse_quantizers, flash=args.flash_attn)
+    transformer = _make_transformer(A, stage, wav2vec, codec, lm, cond_dim)
+    transformer.to(device)
+    n_params = sum(p.numel() for p in transformer.parameters()) / 1e6
+    _info(f"{stage}: {n_params:.1f} M parámetros | cond_dim={cond_dim}")
+
+    _step(4, 6, "Configurando trainer (condicionado por audio vía MuLaN)...")
+    input_hz = codec.target_sample_hz if stage == 'fine' \
+        else wav2vec.target_sample_hz
+    conditioner = M.ConditionerAdapter(quantizer, input_hz=input_hz)
+
+    kw = dict(
+        num_train_steps=args.steps, batch_size=args.batch_size, lr=args.lr,
+        folder=args.audio_dir,
+        data_max_length_seconds=args.data_max_length_seconds,
+        results_folder=args.results_dir, save_model_every=args.save_every,
+        force_clear_prev_results=False, audio_conditioner=conditioner,
+    )
+    if stage == 'semantic':
+        trainer = A.SemanticTransformerTrainer(
+            wav2vec=wav2vec, transformer=transformer, **kw)
+    elif stage == 'coarse':
+        trainer = A.CoarseTransformerTrainer(
+            transformer=transformer, codec=codec, wav2vec=wav2vec, **kw)
+    else:
+        trainer = A.FineTransformerTrainer(
+            transformer=transformer, codec=codec, **kw)
+
+    # El trainer solo optimiza transformer.parameters(): sin esto los
+    # cond_embeddings se quedarían en su inicialización aleatoria.
+    trainer.optim.add_param_group({'params': [quantizer.cond_embeddings[stage]]})
+
+    _step(5, 6, f"Entrenando {args.steps} pasos...")
+    trainer.train()
+
+    _step(6, 6, "Guardando transformer y cond_embeddings...")
+    out = args.output or f'{stage}.pt'
+    trainer.save(str(_ensure_parent(out)))
+    _write_meta(out, {
+        'stage': stage, 'dim': lm['dim'], 'depth': lm['depth'],
+        'heads': lm['heads'], 'num_coarse_quantizers': lm['num_coarse'],
+        'flash_attn': lm['flash'], 'cond_dim': cond_dim,
+        'codec': args.codec,
+    })
+    trained = sorted(set(q_meta.get('cond_embeddings_trained', [])) | {stage})
+    q_meta['cond_embeddings_trained'] = trained
+    _save_quantizer(args.quantizer, quantizer, q_meta)
+    _ok(f"Transformer guardado: {out}")
+    _ok(f"cond_embeddings de '{stage}' actualizados en {args.quantizer}")
+    print()
+
+
+def cmd_train_semantic(args): _cmd_train_stage(args, 'semantic')
+def cmd_train_coarse(args):   _cmd_train_stage(args, 'coarse')
+def cmd_train_fine(args):     _cmd_train_stage(args, 'fine')
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  COMANDO: generate
 # ══════════════════════════════════════════════════════════════════════════════
 
 def cmd_generate(args):
-    """Genera música a partir de una descripción de texto."""
+    """Genera música a partir de texto con MuLaN + AudioLM entrenado."""
     torch = _require("torch")
     _print_header("generate — síntesis de música desde texto")
 
     device = args.device or _auto_device()
-    M = _build_modules()
-    tok = _get_tokenizer()
+    torch.manual_seed(args.seed)
 
-    _step(1, 5, "Cargando MuLaN...")
-    pkg  = _load_checkpoint(args.mulan, verbose=args.verbose)
-    meta = pkg.get('meta', {})
-    dim        = meta.get('dim',       args.dim)
-    depth      = meta.get('depth',     args.depth)
-    heads      = meta.get('heads',     args.heads)
-    dim_latent = meta.get('dim_latent', args.dim_latent)
+    for flag, path in (('--semantic', args.semantic), ('--coarse', args.coarse),
+                       ('--fine', args.fine)):
+        if not Path(path).exists():
+            _fail(f"{flag}: checkpoint no encontrado ({path}). Entrena las "
+                  "tres etapas con train-semantic / train-coarse / train-fine.")
 
-    audio_enc = M.AudioSpectrogramTransformer(
-        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
-        spec_n_fft=128, spec_win_length=24, spec_aug_stretch_factor=0.8,
-    )
-    text_enc = M.TextTransformer(
-        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
-    )
-    mulan = M.MuLaN(audio_enc, text_enc, dim_latent=dim_latent)
-    mulan.load_state_dict(pkg['state_dict'])
-    mulan.eval().to(device)
-    _ok("MuLaN cargado")
+    A = _import_audiolm()
+    M = _build_modules(audiolm=True)
 
-    _step(2, 5, "Cargando cuantizador...")
-    q_pkg  = _load_checkpoint(args.quantizer, verbose=args.verbose)
-    q_meta = q_pkg.get('meta', {})
-    namespaces = q_meta.get('namespaces', ['semantic', 'coarse', 'fine'])
-    cond_dims  = q_meta.get('conditioning_dims', [1024, 1024, 1024])
-    rq_n       = q_meta.get('rq_num_quantizers', 8)
-    cb_size    = q_meta.get('codebook_size', 1024)
+    _step(1, 5, "Cargando MuLaN y cuantizador...")
+    mulan, _ = _load_mulan(args, M, device)
+    quantizer, q_meta = _load_quantizer(args.quantizer, M, mulan, device,
+                                        args.verbose)
+    missing = [s for s in ('semantic', 'coarse', 'fine')
+               if s not in q_meta.get('cond_embeddings_trained', [])]
+    if missing:
+        _warn(f"cond_embeddings sin entrenar para: {missing}. El condicionamiento "
+              "de esas etapas será ruido: el texto no influirá en el resultado.")
 
-    quantizer = M.MuLaNEmbedQuantizer(
-        mulan=mulan,
-        conditioning_dims=tuple(cond_dims),
-        rq_num_quantizers=rq_n,
-        codebook_size=cb_size,
-        namespaces=tuple(namespaces),
-    )
-    quantizer.load_state_dict(q_pkg['state_dict'])
-    quantizer.to(device)
-    _ok("Cuantizador cargado")
+    _step(2, 5, "Cargando códec y wav2vec...")
+    codec   = _build_codec(A, args)
+    wav2vec = _build_wav2vec(A, args)
 
-    _step(3, 5, "Inicializando AudioLM...")
-    use_stub = args.stub
+    _step(3, 5, "Cargando transformers de AudioLM...")
+    cond_dims = dict(zip(quantizer.namespaces, quantizer.conditioning_dims))
+    models = {}
+    for stage, path in (('semantic', args.semantic), ('coarse', args.coarse),
+                        ('fine', args.fine)):
+        meta = _read_meta(path)
+        lm = dict(dim=meta.get('dim', args.lm_dim),
+                  depth=meta.get('depth', args.lm_depth),
+                  heads=meta.get('heads', args.lm_heads),
+                  num_coarse=meta.get('num_coarse_quantizers',
+                                      args.num_coarse_quantizers),
+                  flash=meta.get('flash_attn', args.flash_attn))
+        tr = _make_transformer(A, stage, wav2vec, codec, lm, cond_dims[stage])
+        tr.to(device)
+        tr.load(path)
+        models[stage] = tr
+        _ok(f"{stage}: {path}")
 
-    if not use_stub and exists(args.audio_lm):
-        # Intentar cargar AudioLM real
-        audiolm_mod = _require("audiolm_pytorch",
-                               pip_name="audiolm-pytorch", fatal=False)
-        if audiolm_mod is not None:
-            _warn("Carga de AudioLM real no implementada en este script de demo.")
-            _warn("Integra aquí tu instancia de audiolm_pytorch.AudioLM.")
-            use_stub = True
-        else:
-            _warn("audiolm-pytorch no instalado. Usando stub.")
-            use_stub = True
-    else:
-        use_stub = True
+    audiolm = A.AudioLM(
+        wav2vec=wav2vec, codec=codec,
+        semantic_transformer=models['semantic'],
+        coarse_transformer=models['coarse'],
+        fine_transformer=models['fine'],
+    ).to(device)
+    musiclm = M.MusicLM(audiolm, quantizer, out_hz=codec.target_sample_hz)
 
-    audio_lm = M.AudioLMStub(sample_rate=24000, seconds=10).to(device)
-
-    musiclm = M.MusicLM(audio_lm=audio_lm,
-                        mulan_embed_quantizer=quantizer).to(device)
-
-    _step(4, 5, f"Generando {args.num_samples} candidatos para: \"{args.text}\"")
-    _info("Flujo: texto → tokenizar → MuLaN embed → quantize → AudioLM → "
+    _step(4, 5, f"Generando {args.num_samples} candidato(s) para: \"{args.text}\"")
+    _info("Flujo: texto → MuLaN → RVQ → (semantic → coarse → fine) → "
           "selección por similitud MuLaN")
-
-    with torch.no_grad():
-        music = musiclm(args.text, num_samples=args.num_samples)
+    wav, sims = musiclm(args.text, num_samples=args.num_samples,
+                        max_length=args.max_length,
+                        cond_scale=args.cond_scale,
+                        temperature=args.temperature)
+    if sims:
+        for i, s in enumerate(sims):
+            _info(f"candidato {i+1}: similitud MuLaN = {s:+.4f}")
 
     _step(5, 5, "Guardando audio...")
-    try:
-        torchaudio = _require("torchaudio", fatal=False)
-        out = args.output or 'generated.wav'
-        if torchaudio:
-            music_cpu = music.cpu()
-            if music_cpu.ndim == 1:
-                music_cpu = music_cpu.unsqueeze(0)
-            torchaudio.save(out, music_cpu, 24000)
-            _ok(f"Audio guardado: {out}  "
-                f"({music_cpu.shape[-1]/24000:.1f}s @ 24kHz)")
-        else:
-            _warn("torchaudio no disponible: no se pudo guardar el wav.")
-    except Exception as e:
-        _warn(f"Error guardando audio: {e}")
-
+    torchaudio = _require("torchaudio")
+    out = args.output or 'generated.wav'
+    wav = wav.detach().cpu().float().reshape(1, -1).clamp(-1., 1.)
+    hz = codec.target_sample_hz
+    torchaudio.save(str(_ensure_parent(out)), wav, hz)
+    _ok(f"Audio guardado: {out}  ({wav.shape[-1]/hz:.1f}s @ {hz} Hz)")
     print()
-    if use_stub:
-        print(textwrap.fill(
-            "  NOTA: Este es el flujo completo de MusicLM con un AudioLM STUB. "
-            "Para generación real, instala audiolm-pytorch, entrena (o descarga) "
-            "un modelo AudioLM, y pásalo con --audio-lm.",
-            width=70, subsequent_indent='  '))
-        print()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1681,29 +2080,13 @@ def cmd_round_trip(args):
     M = _build_modules()
 
     _step(1, 4, "Cargando MuLaN...")
-    pkg  = _load_checkpoint(args.mulan, verbose=args.verbose)
-    meta = pkg.get('meta', {})
-    dim        = meta.get('dim',       args.dim)
-    depth      = meta.get('depth',     args.depth)
-    heads      = meta.get('heads',     args.heads)
-    dim_latent = meta.get('dim_latent', args.dim_latent)
-
-    audio_enc = M.AudioSpectrogramTransformer(
-        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
-        spec_n_fft=128, spec_win_length=24, spec_aug_stretch_factor=0.8,
-    )
-    text_enc = M.TextTransformer(
-        dim=dim, depth=depth, heads=heads, dim_head=dim // heads,
-    )
-    mulan = M.MuLaN(audio_enc, text_enc, dim_latent=dim_latent)
-    mulan.load_state_dict(pkg['state_dict'])
-    mulan.eval().to(device)
+    mulan, _ = _load_mulan(args, M, device)
     _ok("MuLaN cargado")
 
     _step(2, 4, f"Cargando audio: {args.audio}...")
     wav, sr = torchaudio.load(args.audio)
-    if sr != 22050:
-        wav = torchaudio.transforms.Resample(sr, 22050)(wav)
+    if sr != MULAN_SR:
+        wav = torchaudio.transforms.Resample(sr, MULAN_SR)(wav)
     wav = wav.mean(0, keepdim=True).to(device)
 
     _step(3, 4, "Extrayendo embeddings...")
@@ -1749,24 +2132,31 @@ def main():
         description=textwrap.dedent(f"""\
             MUSICLM v{VERSION} — Generación de música a partir de texto
             ─────────────────────────────────────────────────────────────
-            Pipeline completo: MuLaN (contrastivo audio↔texto) + AudioLM.
+            Pipeline completo: MuLaN (contrastivo audio↔texto) + AudioLM
+            (audiolm-pytorch) condicionado por MuLaN.
 
             Comandos disponibles:
-              prepare      Construye un manifest CSV desde una carpeta de audios
-              train-mulan  Entrena el modelo de embedding audio-texto (MuLaN)
-              quantize     Ajusta el cuantizador vectorial residual sobre MuLaN
-              embed        Extrae el embedding de un audio o texto
-              generate     Genera música a partir de una descripción de texto
-              inspect      Diagnóstico de un checkpoint guardado
-              round-trip   Diagnóstico: similitud audio ↔ texto sin generar
+              prepare         Construye un manifest CSV desde una carpeta de audios
+              train-mulan     Entrena el modelo de embedding audio-texto (MuLaN)
+              quantize        Ajusta el cuantizador vectorial residual sobre MuLaN
+              train-codec     (opcional) Entrena un SoundStream; o usa --codec encodec
+              train-semantic  Entrena el transformer semántico (condicionado)
+              train-coarse    Entrena el transformer coarse (condicionado)
+              train-fine      Entrena el transformer fine (condicionado)
+              generate        Genera música a partir de una descripción de texto
+              embed           Extrae el embedding de un audio o texto
+              inspect         Diagnóstico de un checkpoint guardado
+              round-trip      Diagnóstico: similitud audio ↔ texto sin generar
 
             Ejemplos:
               python musiclm.py prepare --audio-dir ./wavs
               python musiclm.py train-mulan --manifest manifest.csv --steps 50000
               python musiclm.py quantize --mulan mulan.pt --manifest manifest.csv
-              python musiclm.py generate "piano melancólico" --mulan mulan.pt --quantizer quantizer.pt
+              python musiclm.py train-semantic --audio-dir ./wavs --hubert-ckpt h.pt --hubert-kmeans k.bin
+              python musiclm.py train-coarse   --audio-dir ./wavs --hubert-ckpt h.pt --hubert-kmeans k.bin
+              python musiclm.py train-fine     --audio-dir ./wavs
+              python musiclm.py generate "piano melancólico" --hubert-ckpt h.pt --hubert-kmeans k.bin
               python musiclm.py embed audio.wav --mulan mulan.pt
-              python musiclm.py inspect mulan.pt
               python musiclm.py round-trip audio.wav "lluvia suave" --mulan mulan.pt
         """),
     )
@@ -1792,6 +2182,30 @@ def main():
                        help='Semilla aleatoria (default: 42)')
         p.add_argument('--verbose', '-v', action='store_true',
                        help='Informe detallado')
+
+    def _add_audiolm_common(p):
+        p.add_argument('--quantizer', default='quantizer.pt',
+                       help='Checkpoint del cuantizador (default: quantizer.pt)')
+        p.add_argument('--codec', choices=['encodec', 'soundstream'],
+                       default='encodec',
+                       help='Códec neuronal (default: encodec, preentrenado 24 kHz)')
+        p.add_argument('--codec-ckpt', default=None, dest='codec_ckpt',
+                       help='Checkpoint de SoundStream (si --codec soundstream)')
+        p.add_argument('--hubert-ckpt', default=None, dest='hubert_ckpt',
+                       help='HuBERT: hubert_base_ls960.pt (no se usa en fine)')
+        p.add_argument('--hubert-kmeans', default=None, dest='hubert_kmeans',
+                       help='k-means de HuBERT: hubert_base_ls960_L9_km500.bin')
+        p.add_argument('--lm-dim', type=int, default=512, dest='lm_dim',
+                       help='Dimensión de los transformers de AudioLM (default: 512)')
+        p.add_argument('--lm-depth', type=int, default=6, dest='lm_depth',
+                       help='Capas de los transformers de AudioLM (default: 6)')
+        p.add_argument('--lm-heads', type=int, default=8, dest='lm_heads',
+                       help='Cabezas de atención de AudioLM (default: 8)')
+        p.add_argument('--num-coarse-quantizers', type=int, default=3,
+                       dest='num_coarse_quantizers',
+                       help='Cuantizadores del códec que modela coarse (default: 3)')
+        p.add_argument('--flash-attn', action='store_true', dest='flash_attn',
+                       help='Usar flash attention')
 
     # ── prepare ───────────────────────────────────────────────────────────────
     p_prep = sub.add_parser('prepare',
@@ -1858,12 +2272,65 @@ def main():
                      help='Dimensiones de condicionamiento por namespace (default: 1024,1024,1024)')
     p_q.add_argument('--batch-size',        type=int, default=16, dest='batch_size',
                      help='Tamaño de lote (default: 16)')
-    p_q.add_argument('--quantize-batches',  type=int, default=50,
+    p_q.add_argument('--quantize-batches',  type=int, default=200,
                      dest='quantize_batches',
-                     help='Batches para inicializar k-means (default: 50)')
+                     help='Batches de audio para el k-means (default: 200); '
+                          'se necesitan ≥ codebook-size embeddings en total')
     p_q.add_argument('--output',            default='quantizer.pt',
                      help='Checkpoint del cuantizador (default: quantizer.pt)')
     p_q.set_defaults(func=cmd_quantize)
+
+    # ── train-codec ───────────────────────────────────────────────────────────
+    p_cd = sub.add_parser('train-codec',
+        help='Entrena un SoundStream (opcional; alternativa: --codec encodec)',
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p_cd.add_argument('--audio-dir', required=True, dest='audio_dir',
+                      help='Carpeta con audios de entrenamiento')
+    p_cd.add_argument('--steps', type=int, default=100_000,
+                      help='Pasos de entrenamiento (default: 100000)')
+    p_cd.add_argument('--batch-size', type=int, default=4, dest='batch_size',
+                      help='Tamaño de lote (default: 4)')
+    p_cd.add_argument('--lr', type=float, default=2e-4,
+                      help='Learning rate (default: 2e-4)')
+    p_cd.add_argument('--data-max-length-seconds', type=float, default=2,
+                      dest='data_max_length_seconds',
+                      help='Segundos por clip (default: 2)')
+    p_cd.add_argument('--save-every', type=int, default=1000, dest='save_every',
+                      help='Guardar checkpoint cada N pasos (default: 1000)')
+    p_cd.add_argument('--results-dir', default='./results_codec', dest='results_dir',
+                      help='Carpeta de checkpoints (default: ./results_codec)')
+    p_cd.add_argument('--output', default='codec.pt',
+                      help='Checkpoint final (default: codec.pt)')
+    p_cd.set_defaults(func=cmd_train_codec)
+
+    # ── train-semantic / train-coarse / train-fine ────────────────────────────
+    for stage, fn in (('semantic', cmd_train_semantic),
+                      ('coarse',   cmd_train_coarse),
+                      ('fine',     cmd_train_fine)):
+        p_st = sub.add_parser(f'train-{stage}',
+            help=f'Entrena el transformer {stage} de AudioLM condicionado por MuLaN',
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+        _add_common(p_st)
+        _add_audiolm_common(p_st)
+        p_st.add_argument('--audio-dir', required=True, dest='audio_dir',
+                          help='Carpeta con audios de entrenamiento')
+        p_st.add_argument('--steps', type=int, default=100_000,
+                          help='Pasos de entrenamiento (default: 100000)')
+        p_st.add_argument('--batch-size', type=int, default=4, dest='batch_size',
+                          help='Tamaño de lote (default: 4)')
+        p_st.add_argument('--lr', type=float, default=3e-4,
+                          help='Learning rate (default: 3e-4)')
+        p_st.add_argument('--data-max-length-seconds', type=float, default=5,
+                          dest='data_max_length_seconds',
+                          help='Segundos por clip (default: 5)')
+        p_st.add_argument('--save-every', type=int, default=1000, dest='save_every',
+                          help='Guardar checkpoint cada N pasos (default: 1000)')
+        p_st.add_argument('--results-dir', default=f'./results_{stage}',
+                          dest='results_dir',
+                          help=f'Carpeta de checkpoints (default: ./results_{stage})')
+        p_st.add_argument('--output', default=f'{stage}.pt',
+                          help=f'Checkpoint final (default: {stage}.pt)')
+        p_st.set_defaults(func=fn)
 
     # ── embed ─────────────────────────────────────────────────────────────────
     p_emb = sub.add_parser('embed',
@@ -1883,18 +2350,25 @@ def main():
         help='Genera música a partir de texto',
         formatter_class=argparse.RawDescriptionHelpFormatter)
     _add_common(p_gen)
+    _add_audiolm_common(p_gen)
     p_gen.add_argument('text',
                        help='Descripción de texto de la música a generar')
-    p_gen.add_argument('--quantizer',   default='quantizer.pt',
-                       help='Checkpoint del cuantizador (default: quantizer.pt)')
-    p_gen.add_argument('--audio-lm',    default=None, dest='audio_lm',
-                       help='Checkpoint de AudioLM (default: usar stub interno)')
+    p_gen.add_argument('--semantic', default='semantic.pt',
+                       help='Transformer semántico (default: semantic.pt)')
+    p_gen.add_argument('--coarse', default='coarse.pt',
+                       help='Transformer coarse (default: coarse.pt)')
+    p_gen.add_argument('--fine', default='fine.pt',
+                       help='Transformer fine (default: fine.pt)')
     p_gen.add_argument('--num-samples', type=int, default=4, dest='num_samples',
                        help='Candidatos generados (elige el más similar, default: 4)')
+    p_gen.add_argument('--max-length', type=int, default=1024, dest='max_length',
+                       help='Tokens semánticos máximos (default: 1024)')
+    p_gen.add_argument('--cond-scale', type=float, default=3.0, dest='cond_scale',
+                       help='Classifier-free guidance (default: 3.0)')
+    p_gen.add_argument('--temperature', type=float, default=1.0,
+                       help='Temperatura de muestreo (default: 1.0)')
     p_gen.add_argument('--output',      default='generated.wav',
                        help='Fichero wav de salida (default: generated.wav)')
-    p_gen.add_argument('--stub',        action='store_true',
-                       help='Forzar AudioLM stub (no requiere audiolm-pytorch)')
     p_gen.set_defaults(func=cmd_generate)
 
     # ── inspect ───────────────────────────────────────────────────────────────

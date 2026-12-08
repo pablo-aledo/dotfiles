@@ -2,7 +2,7 @@
 r"""
 schenker_composer.py — Schenker Composer: recomposición neuronal por niveles
 de reducción schenkeriana
-(versión 1.0).
+(versión 2.0).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -14,11 +14,17 @@ schenkeriano interno (inspirado en schenkerian_reducer.py / GTTM de
 Lerdahl & Jackendoff, pero reimplementado aquí de forma autocontenida y
 simplificada — sin depender de ningún fichero externo del ecosistema).
 
-CONVENCIÓN DE NIVELES (importante, es la INVERSA de un reductor clásico):
-  nivel 0        = Ursatz / estructura más reducida (fondo)
-  nivel D_max     = superficie original (primer plano, el MIDI tal cual)
-Es decir "nivel n → n+1" = ELABORACIÓN (añadir ornamentación), no
-reducción. El modelo aprende ese paso hacia adelante.
+CONVENCIÓN DE NIVELES (es la INVERSA de un reductor clásico). Cada nivel es
+una duración de tramo con una sola nota cabeza por voz:
+  0 = 2 compases · 1 = compás · 2 = medio compás · 3 = pulso
+  4 = medio pulso · 5 = superficie (cuantizada a semicorchea)
+"nivel n → n+1" = ELABORACIÓN. La entrada del modelo (tonalidad, acordes,
+notas vecinas) sale solo del nivel n; el bajo se elabora primero y la melodía
+lo ve ya elaborado.
+
+ALCANCE: es una reducción jerárquica por tramos al estilo GTTM. No modela
+Urlinie, arpegiación del bajo ni prolongaciones: el nivel 0 no es un Ursatz.
+Solo usa el primer compás indicado y no detecta anacrusas.
 
 HONESTIDAD EPISTEMOLÓGICA: igual que en schenkerian_reducer.py, el
 análisis schenkeriano automático NO es determinista ni "la verdad" — es
@@ -61,23 +67,16 @@ Opciones
     midi MIDI
     --key KEY
     --window WINDOW
-    --max-reduction-depth MAX_REDUCTION_DEPTH
-                                (defecto 500)
-    --n-levels N_LEVELS         (defecto DEFAULT_N_LEVELS)
     --export-levels EXPORT_LEVELS
 
   prepare
     corpus CORPUS
     --out OUT                   (defecto dataset.npz)
     --key KEY
-    --window WINDOW
-    --max-reduction-depth MAX_REDUCTION_DEPTH
-                                (defecto 500)
-    --n-levels N_LEVELS         (defecto DEFAULT_N_LEVELS)
-    --max-src-notes MAX_SRC_NOTES
-                                (defecto 4)
-    --max-src-len MAX_SRC_LEN   (defecto 24)
-    --max-tgt-len MAX_TGT_LEN   (defecto 64)
+    --window WINDOW             solo para elegir las cabezas
+    --chunk-spans N             (defecto 4)
+    --max-src-len MAX_SRC_LEN   (defecto 64)
+    --max-tgt-len MAX_TGT_LEN   (defecto 96)
     --val-frac VAL_FRAC         (defecto 0.15)
     --seed SEED                 (defecto 42)
 
@@ -99,13 +98,10 @@ Opciones
     midi MIDI
     --model-dir MODEL_DIR       (defecto modelo_schenker/)
     --output OUTPUT             (defecto salida_elaborada.mid)
-    --level LEVEL               0=nivel más reducido/Ursatz-like ...
-                                10=superficie (default: 5)
-    --iterations ITERATIONS     aplica la elaboración N veces seguidas,
-                                subiendo de nivel cada vez (defecto 1)
+    --level LEVEL               nivel de la entrada 0..4 (defecto: estimado)
+    --iterations ITERATIONS     niveles consecutivos a elaborar (defecto 1)
     --voices VOICES             mel | bass | mel,bass (defecto mel,bass)
     --key KEY
-    --window WINDOW
     --temperature TEMPERATURE   (defecto 0.9)
     --top-k TOP_K               (defecto 0)
     --seed SEED                 (defecto 42)
@@ -125,24 +121,20 @@ out_dir dir   io=out required
 --n     int   default=30
 --seed  int   default=42
 [inspect]
-midi                  file  io=in ext=mid required
---key                 str
---window              float
---max-reduction-depth int   default=500 min=0
---n-levels            int   default=5 min=0
---export-levels       str
+midi            file  io=in ext=mid required
+--key           str
+--window        float
+--export-levels str
 [prepare]
-corpus                str   required
---out                 file  default=dataset.npz io=out ext=npz
---key                 str
---window              float
---max-reduction-depth int   default=500 min=0
---n-levels            int   default=5 min=0
---max-src-notes       int   default=4 min=0
---max-src-len         int   default=24 min=0
---max-tgt-len         int   default=64 min=0
---val-frac            float default=0.15
---seed                int   default=42
+corpus        str   required
+--out         file  default=dataset.npz io=out ext=npz
+--key         str
+--window      float
+--chunk-spans int   default=4 min=1
+--max-src-len int   default=64 min=0
+--max-tgt-len int   default=96 min=0
+--val-frac    float default=0.15
+--seed        int   default=42
 [train]
 dataset      str   required
 --model-dir  dir   default=modelo_schenker/ io=in
@@ -160,11 +152,10 @@ dataset      str   required
 midi          file  io=in ext=mid required
 --model-dir   dir   default=modelo_schenker/ io=in
 --output      file  default=salida_elaborada.mid io=out ext=mid
---level       int   default=5 max=10  # 0=nivel más reducido/Ursatz-like ... 10=superficie
---iterations  int   default=1 min=1  # aplica la elaboración N veces seguidas, subiendo de nivel…
+--level       int   min=0 max=4  # nivel de la entrada; sin él se estima
+--iterations  int   default=1 min=1  # niveles consecutivos a elaborar
 --voices      str   default=mel,bass  # mel | bass | mel,bass
 --key         str
---window      float
 --temperature float default=0.9 typical=0..1
 --top-k       int   default=0 min=0
 --seed        int   default=42
@@ -177,7 +168,7 @@ Ejemplos de uso
   python schenker_composer.py prepare corpus/ --out dataset.npz
   python schenker_composer.py train dataset.npz --model-dir modelo/
   python schenker_composer.py generate entrada.mid --model-dir modelo/ \
-         --output salida.mid --level 0
+         --output salida.mid --level 0 --iterations 5
   python schenker_composer.py inspect obra.mid
 
 ────────────────────────────────────────────────────────────────────────────
@@ -202,7 +193,7 @@ from typing import Optional, List, Dict, Tuple
 
 import numpy as np
 
-VERSION = "1.0"
+VERSION = "2.0"
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  [0] E/S MIDI AUTOCONTENIDA (SMF 0/1, solo stdlib)
@@ -342,6 +333,9 @@ def write_midi(mid: MidiData, path: str):
         evs = sorted(trk.events, key=lambda e: (e.abs, 0 if e.kind == "note_off" else 1))
         body = bytearray()
         last = 0
+        if trk.name:
+            name = trk.name.encode("latin-1", errors="replace")
+            body += _write_vlq(0) + bytes([0xFF, 0x03]) + _write_vlq(len(name)) + name
         for ev in evs:
             body += _write_vlq(max(0, ev.abs - last))
             last = ev.abs
@@ -741,46 +735,125 @@ def score_voice(voice_notes: List[Note], tc: TimeContext, spans: List[ChordSpan]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  [4] ESCALERA DE REDUCCIÓN POR FUSIÓN (surface → Ursatz)
+#  [4] REDUCCIÓN JERÁRQUICA POR TRAMOS (time-span, al estilo GTTM)
 #
-#  En cada paso se elimina la nota de menor peso estructural fusionándola
-#  (extendiendo su duración) dentro de la nota vecina de mayor peso. Esto
-#  garantiza por construcción que cada nivel más reducido "tesela" el mismo
-#  intervalo temporal que el nivel anterior — propiedad que se explota luego
-#  para alinear exactamente nivel n con nivel n+1 al construir el dataset.
+#  Cada nivel es una DURACIÓN DE TRAMO fija, igual para todas las piezas:
+#    0 = 2 compases, 1 = compás, 2 = medio compás, 3 = pulso,
+#    4 = medio pulso, 5 = superficie.
+#  En cada tramo sobrevive una sola cabeza (la de mayor peso) que ocupa el
+#  tramo. Las cabezas se eligen entre las del nivel inmediatamente más fino,
+#  así que los niveles están anidados.
 # ══════════════════════════════════════════════════════════════════════════════
 
-def build_reduction_ladder(scored: List[ScoredNote], tpb: int,
-                            min_notes: int = 2, max_depth: int = 6) -> List[List[ScoredNote]]:
-    """Devuelve niveles en orden SUPERFICIE → REDUCIDO (ladder[0] = superficie).
-    El llamador debe invertir la lista si quiere el orden de profundidad
-    schenkeriana (0 = Ursatz) usado en el resto del programa."""
-    ladder = [list(scored)]
-    cur = list(scored)
-    while len(cur) > min_notes and len(ladder) - 1 < max_depth:
-        idx_min = min(range(len(cur)), key=lambda i: cur[i].weight)
-        if len(cur) == 1:
-            break
-        if idx_min == 0:
-            target = 1
-        elif idx_min == len(cur) - 1:
-            target = len(cur) - 2
+SURFACE_LEVEL = 5
+N_TRANSITIONS = SURFACE_LEVEL      # transiciones k → k+1, k = 0..4
+SUBDIV = 4                         # rejilla de semicorchea (en negras)
+
+
+@dataclass(frozen=True)
+class Meter:
+    num: int
+    den: int
+    tpb: int
+
+    @property
+    def bar_beats(self) -> float:          # en negras
+        return self.num * 4 / self.den
+
+    @property
+    def pulse_beats(self) -> float:
+        compound = self.den == 8 and self.num in (6, 9, 12)
+        return 1.5 if compound else 4 / self.den
+
+    def span_beats(self, level: int) -> float:
+        bar, pulse = self.bar_beats, self.pulse_beats
+        n_pulses = int(round(bar / pulse))
+        half = bar / 2 if n_pulses % 2 == 0 else pulse
+        return [2 * bar, bar, half, pulse, pulse / 2][level]
+
+    def span_ticks(self, level: int) -> int:
+        return max(1, int(round(self.span_beats(level) * self.tpb)))
+
+
+def meter_of(mid: MidiData) -> Meter:
+    _, num, den = mid.timesig_map[0]
+    return Meter(num, den, mid.tpb)
+
+
+def quantize(notes: List[Note], tpb: int) -> List[Note]:
+    grid = tpb / SUBDIV
+    out = []
+    for n in notes:
+        s = int(round(round(n.start / grid) * grid))
+        e = int(round(round(n.end / grid) * grid))
+        if e > s:
+            out.append(Note(pitch=n.pitch, start=s, end=e, channel=n.channel))
+    return out
+
+
+def merge_repeated(notes: List[Note]) -> List[Note]:
+    """Funde notas contiguas de igual altura, como hace build_skyline al releer
+    un MIDI: así un nivel exportado y releído es idéntico al del dataset."""
+    out: List[Note] = []
+    for n in notes:
+        if out and out[-1].pitch == n.pitch and out[-1].end >= n.start:
+            out[-1] = Note(n.pitch, out[-1].start, max(out[-1].end, n.end), channel=n.channel)
         else:
-            target = idx_min - 1 if cur[idx_min - 1].weight >= cur[idx_min + 1].weight else idx_min + 1
-        lo, hi = sorted([idx_min, target])
-        survivor = cur[target]
-        merged_note = Note(pitch=survivor.note.pitch,
-                            start=min(cur[lo].note.start, cur[hi].note.start),
-                            end=max(cur[lo].note.end, cur[hi].note.end),
-                            channel=survivor.note.channel)
-        new_dur_beats = (merged_note.end - merged_note.start) / tpb
-        new_weight = structural_weight(survivor.function, 1.0, new_dur_beats) \
-            if new_dur_beats > 0 else survivor.weight
-        new_scored = ScoredNote(note=merged_note, function=survivor.function,
-                                 weight=max(new_weight, survivor.weight), beat=survivor.beat)
-        cur = cur[:lo] + [new_scored] + cur[hi + 1:]
-        ladder.append(cur)
-    return ladder
+            out.append(n)
+    return out
+
+
+def load_voices(path: str) -> Tuple[MidiData, TimeContext, List[Note], List[Note]]:
+    """Melodía y bajo cuantizados. Si el MIDI tiene pistas 'melodia' y 'bajo'
+    (las que escribe este programa) se respetan; si no, se usa el skyline.
+    La usan igual 'prepare', 'inspect' y 'generate'."""
+    mid, tc, all_notes = load_notes(path)
+    named = {t.name.lower(): quantize(extract_notes(t), mid.tpb)
+             for t in mid.tracks if t.name.lower() in ("melodia", "bajo")}
+    if len(named) == 2:
+        mel = build_skyline(named["melodia"])[0]
+        bass = build_skyline(named["bajo"])[1]
+    else:
+        mel, bass = build_skyline(quantize(all_notes, mid.tpb))
+    return mid, tc, mel, bass
+
+
+def build_levels(scored: List[ScoredNote], meter: Meter) -> List[List[Note]]:
+    """Devuelve [nivel0, ..., nivel4, superficie]."""
+    surface = [sn.note for sn in scored]
+    levels = [surface]
+    heads = list(scored)
+    for level in range(SURFACE_LEVEL - 1, -1, -1):
+        span = meter.span_ticks(level)
+        groups: Dict[int, List[ScoredNote]] = {}
+        for sn in heads:
+            groups.setdefault(sn.note.start // span, []).append(sn)
+        # a igual peso gana la cabeza más temprana
+        heads = [max(g, key=lambda x: (x.weight, -x.note.start)) for _, g in sorted(groups.items())]
+        end_all = max((n.end for n in surface), default=0)
+        notes = []
+        for i, sn in enumerate(heads):
+            idx = sn.note.start // span
+            start = idx * span
+            nxt = heads[i + 1].note.start // span * span if i + 1 < len(heads) else None
+            # un tramo sin ataques prolonga la cabeza anterior si algo suena en él
+            limit = nxt if nxt is not None else -(-end_all // span) * span
+            sounding = max(n.end for n in surface if n.start < limit)
+            end = min(limit, -(-sounding // span) * span)
+            notes.append(Note(sn.note.pitch, start, end, channel=sn.note.channel))
+        levels.append(notes)
+    levels.reverse()
+    return [merge_repeated(lv) for lv in levels]
+
+
+def estimate_level(mel: List[Note], bass: List[Note], meter: Meter) -> int:
+    """Nivel más reducido cuyos tramos contienen como mucho un ataque por voz."""
+    for level in range(SURFACE_LEVEL):
+        span = meter.span_ticks(level)
+        if all(len({n.start // span for n in v}) == len(v) and all(n.start % span == 0 for n in v)
+               for v in (mel, bass)):
+            return level
+    return SURFACE_LEVEL
 
 
 @dataclass
@@ -788,70 +861,28 @@ class PieceReduction:
     path: str
     tpb: int
     tc: TimeContext
+    meter: Meter
     tonic_pc: int
     mode: str
-    spans: List[ChordSpan]
-    mel_depths: List[List[ScoredNote]]     # [0]=Ursatz ... [-1]=superficie
-    bass_depths: List[List[ScoredNote]]
+    mel_levels: List[List[Note]]       # [0]=más reducido ... [5]=superficie
+    bass_levels: List[List[Note]]
 
 
-def reduce_piece_depths(path: str, key: Optional[str] = None, window_beats: Optional[float] = None,
-                         max_depth: int = 500, subdiv: int = 4) -> PieceReduction:
-    mid, tc, all_notes = load_notes(path)
-    num = mid.timesig_map[0][1]
-    wb = window_beats if window_beats else float(num)
-    tonic_pc, mode, spans = analyze_harmony(all_notes, tc, key=key, window_beats=wb)
-    mel_notes, bass_notes = build_skyline(all_notes)
-    W = metric_weights(num, subdiv)
-
-    scored_mel = score_voice(mel_notes, tc, spans, num, subdiv, W)
-    scored_bass = score_voice(bass_notes, tc, spans, num, subdiv, W)
-
-    # min_notes escala con la duración de la pieza: no reducir por debajo de
-    # ~1 nota por compás en promedio, para no colapsar todo a una sola nota.
-    last_beat = max((n.note.start_beat(tc) + n.note.duration_beats(tc) for n in scored_mel),
-                    default=0.0)
-    n_bars = max(1, int(math.ceil(last_beat / num)))
-    min_notes_mel = max(2, min(len(scored_mel), n_bars))
-    min_notes_bass = max(2, min(len(scored_bass), n_bars))
-
-    ladder_mel = build_reduction_ladder(scored_mel, mid.tpb, min_notes=min_notes_mel, max_depth=max_depth)
-    ladder_bass = build_reduction_ladder(scored_bass, mid.tpb, min_notes=min_notes_bass, max_depth=max_depth)
-
-    mel_depths = list(reversed(ladder_mel))
-    bass_depths = list(reversed(ladder_bass))
-    return PieceReduction(path=path, tpb=mid.tpb, tc=tc, tonic_pc=tonic_pc, mode=mode,
-                           spans=spans, mel_depths=mel_depths, bass_depths=bass_depths)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  [5] SELECCIÓN DE "NIVELES PRESENTADOS"
-#
-#  La escalera de fusión (build_reduction_ladder) da un paso por nota (muy
-#  fino). Para el entrenamiento conviene comparar snapshots que difieran en
-#  VARIAS notas (una elaboración real: vecinas, notas de paso, arpegios...),
-#  no solo una. Elegimos N_LEVELS puntos repartidos a lo largo de la
-#  escalera (siempre incluyendo el extremo más reducido y la superficie).
-# ══════════════════════════════════════════════════════════════════════════════
-
-DEFAULT_N_LEVELS = 5
-LEVEL_BUCKETS = 10   # granularidad del token LEVEL_k (independiente de la pieza)
-
-
-def select_presented_depths(n_ladder: int, n_levels: int = DEFAULT_N_LEVELS) -> List[int]:
-    n_levels = max(2, min(n_levels, n_ladder))
-    if n_ladder <= 1:
-        return [0] * n_levels
-    idxs = sorted(set(round(i * (n_ladder - 1) / (n_levels - 1)) for i in range(n_levels)))
-    while len(idxs) < 2:
-        idxs.append(n_ladder - 1)
-    return idxs
-
-
-def level_bucket(i: int, n_presented: int) -> int:
-    if n_presented <= 1:
-        return 0
-    return int(round(LEVEL_BUCKETS * i / (n_presented - 1)))
+def reduce_piece_depths(path: str, key: Optional[str] = None,
+                        window_beats: Optional[float] = None) -> PieceReduction:
+    """`key` y `window_beats` solo afectan a la elección de cabezas, nunca al
+    condicionamiento del modelo (ver conditioning_harmony)."""
+    mid, tc, mel, bass = load_voices(path)
+    meter = meter_of(mid)
+    all_notes = mel + bass
+    tonic_pc, mode, spans = analyze_harmony(all_notes, tc, key=key,
+                                            window_beats=window_beats or meter.bar_beats)
+    num = max(1, int(round(meter.bar_beats)))
+    W = metric_weights(num, SUBDIV)
+    return PieceReduction(
+        path=path, tpb=mid.tpb, tc=tc, meter=meter, tonic_pc=tonic_pc, mode=mode,
+        mel_levels=build_levels(score_voice(mel, tc, spans, num, SUBDIV, W), meter),
+        bass_levels=build_levels(score_voice(bass, tc, spans, num, SUBDIV, W), meter))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -860,15 +891,15 @@ def level_bucket(i: int, n_presented: int) -> int:
 
 PAD, BOS, EOS = 0, 1, 2
 _N_SPECIAL = 3
-_N_LEVEL_TOK = LEVEL_BUCKETS + 1                       # LEVEL_0..LEVEL_10
+_N_LEVEL_TOK = N_TRANSITIONS                           # LEVEL_0..LEVEL_4
 _VOICES = ["mel", "bass"]
 _N_VOICE_TOK = len(_VOICES)
 _KEYS = [f"{pc_name(pc)}_{m}" for pc in range(12) for m in ("maj", "min")]
 _N_KEY_TOK = len(_KEYS)                                 # 24
 _ROMANS = sorted(set(list(_MAJ_DEGREES.values()) + list(_MIN_DEGREES.values()) + ["?"]))
 _N_CHORD_TOK = len(_ROMANS)
-_MAX_DUR_BIN = 64                                        # en unidades de semicorchea (subdiv=4)
-_N_DUR_TOK = _MAX_DUR_BIN                                # DUR_1..DUR_64
+_MAX_DUR_BIN = 256                                       # en unidades de semicorchea (subdiv=4)
+_N_DUR_TOK = _MAX_DUR_BIN                                # DUR_1..DUR_256
 _MIN_PITCH, _MAX_PITCH = 0, 127
 _N_PITCH_TOK = (_MAX_PITCH - _MIN_PITCH + 1) + 1         # + REST
 
@@ -878,7 +909,9 @@ _OFF_KEY = _OFF_VOICE + _N_VOICE_TOK
 _OFF_CHORD = _OFF_KEY + _N_KEY_TOK
 _OFF_DUR = _OFF_CHORD + _N_CHORD_TOK
 _OFF_PITCH = _OFF_DUR + _N_DUR_TOK
-VOCAB_SIZE = _OFF_PITCH + _N_PITCH_TOK
+_OFF_MARK = _OFF_PITCH + _N_PITCH_TOK
+SEP_PREV, SEP_CUR, SEP_NEXT, SEP_OTHER = range(_OFF_MARK, _OFF_MARK + 4)
+VOCAB_SIZE = _OFF_MARK + 4
 REST_ID = _OFF_PITCH + (_MAX_PITCH - _MIN_PITCH + 1)
 
 
@@ -939,169 +972,187 @@ def is_dur_id(tid: int) -> bool:
     return _OFF_DUR <= tid < _OFF_DUR + _N_DUR_TOK
 
 
-def tokenize_source_chunk(chunk: List[ScoredNote], level_bkt: int, voice: str, tonic_pc: int, mode: str,
-                           tc: TimeContext, spans: List[ChordSpan]) -> List[int]:
-    toks = [BOS, id_level(level_bkt), id_voice(voice), id_key(tonic_pc, mode)]
-    for sn in chunk:
-        ch = chord_at(spans, sn.note.start_beat(tc))
-        roman = ch.roman if ch else "?"
-        toks.append(id_chord(roman))
-        toks.append(id_pitch(sn.note.pitch))
-        toks.append(id_dur(sn.note.duration_beats(tc)))
-    toks.append(EOS)
-    return toks
-
-
-def tokenize_target_notes(notes: List[Note], tc: TimeContext) -> List[int]:
-    toks = [BOS]
+def window_events(notes: List[Note], t0: int, t1: int) -> List[Tuple[Optional[int], int, int]]:
+    """(altura | None=silencio, inicio, fin) que teselan exactamente [t0, t1)."""
+    out: List[Tuple[Optional[int], int, int]] = []
+    cursor = t0
     for n in notes:
-        toks.append(id_pitch(n.pitch))
-        toks.append(id_dur(n.duration_beats(tc)))
+        s, e = max(n.start, cursor), min(n.end, t1)
+        if e <= s:
+            continue
+        if s > cursor:
+            out.append((None, cursor, s))
+        out.append((n.pitch, s, e))
+        cursor = e
+    if cursor < t1:
+        out.append((None, cursor, t1))
+    return out
+
+
+def conditioning_harmony(mel: List[Note], bass: List[Note], tc: TimeContext, meter: Meter,
+                         level: int, key: Optional[str]) -> Tuple[int, str, List[ChordSpan]]:
+    """Tonalidad y acordes calculados SOLO a partir del nivel fuente. La usan
+    igual 'prepare' y 'generate', así que el objetivo no se filtra a la entrada."""
+    window = max(meter.bar_beats, meter.span_beats(level))
+    return analyze_harmony(mel + bass, tc, key=key, window_beats=window)
+
+
+def tokenize_source(own: List[Note], other: List[Note], t0: int, t1: int, level: int,
+                    voice: str, tonic_pc: int, mode: str, tc: TimeContext,
+                    spans: List[ChordSpan]) -> List[int]:
+    """Condicionamiento: nota anterior, ventana, nota siguiente y la otra voz."""
+    def note_toks(pitch, s, e):
+        ch = chord_at(spans, tc.beat(s))
+        return [id_chord(ch.roman if ch else "?"), id_pitch(pitch), id_dur(tc.beat(e - s))]
+
+    toks = [BOS, id_level(level), id_voice(voice), id_key(tonic_pc, mode)]
+    prev = [n for n in own if n.start < t0]
+    nxt = [n for n in own if n.start >= t1]
+    toks.append(SEP_PREV)
+    if prev:
+        toks += note_toks(prev[-1].pitch, prev[-1].start, prev[-1].end)
+    toks.append(SEP_CUR)
+    for ev in window_events(own, t0, t1):
+        toks += note_toks(*ev)
+    toks.append(SEP_NEXT)
+    if nxt:
+        toks += note_toks(nxt[0].pitch, nxt[0].start, nxt[0].end)
+    toks.append(SEP_OTHER)
+    for pitch, s, e in window_events(other, t0, t1):
+        toks += [id_pitch(pitch), id_dur(tc.beat(e - s))]
     toks.append(EOS)
     return toks
 
 
-def detokenize_notes(token_ids: List[int], start_tick: int, tpb: int, subdiv: int = 4,
-                      channel: int = 0) -> Tuple[List[Note], int]:
-    """Convierte una secuencia de tokens PITCH,DUR,PITCH,DUR... (ignora
-    especiales/condicionamiento si aparecen) en notas MIDI consecutivas sin
-    huecos, empezando en start_tick. Los REST avanzan el cursor sin nota.
-    Devuelve (notas, cursor_final) para poder reescalar la duración total."""
+def tokenize_target(notes: List[Note], t0: int, t1: int, tc: TimeContext) -> List[int]:
+    toks = [BOS]
+    for pitch, s, e in window_events(notes, t0, t1):
+        toks += [id_pitch(pitch), id_dur(tc.beat(e - s))]
+    toks.append(EOS)
+    return toks
+
+
+def detokenize_notes(token_ids: List[int], start_tick: int, tpb: int,
+                     channel: int = 0) -> List[Note]:
+    """Pares PITCH,DUR → notas consecutivas; los REST solo avanzan el cursor."""
     notes: List[Note] = []
-    cursor = start_tick
-    pending_pitch = "await"
-    cur_pitch = None
+    cursor, pitch_id = start_tick, None
     for tid in token_ids:
-        if tid in (PAD, BOS, EOS):
-            continue
-        if pending_pitch == "await":
-            if is_pitch_id(tid):
-                cur_pitch = pitch_of_id(tid)
-                pending_pitch = "await_dur"
-            # ignora tokens de condicionamiento (LEVEL/KEY/CHORD) intercalados
-            continue
-        elif pending_pitch == "await_dur":
-            if is_dur_id(tid):
-                dur_beats = dur_of_id(tid, subdiv)
-                dur_ticks = max(1, int(round(dur_beats * tpb)))
-                if cur_pitch is not None:
-                    notes.append(Note(pitch=cur_pitch, start=cursor, end=cursor + dur_ticks,
-                                       channel=channel))
-                cursor += dur_ticks
-                pending_pitch = "await"
-            elif is_pitch_id(tid):
-                # duración perdida/errónea: asume corchea por defecto y sigue
-                dur_ticks = max(1, int(round(0.5 * tpb)))
-                if cur_pitch is not None:
-                    notes.append(Note(pitch=cur_pitch, start=cursor, end=cursor + dur_ticks,
-                                       channel=channel))
-                cursor += dur_ticks
-                cur_pitch = pitch_of_id(tid)
-                pending_pitch = "await_dur"
-    return notes, cursor
+        if is_pitch_id(tid):
+            pitch_id = tid
+        elif is_dur_id(tid) and pitch_id is not None:
+            end = cursor + max(1, int(round(dur_of_id(tid) * tpb)))
+            if pitch_of_id(pitch_id) is not None:
+                notes.append(Note(pitch_of_id(pitch_id), cursor, end, channel=channel))
+            cursor, pitch_id = end, None
+    return notes
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  [7] CONSTRUCCIÓN DE PARES DE ENTRENAMIENTO (nivel n → nivel n+1)
+#
+#  Orden de elaboración en cada paso: primero el bajo (viendo la melodía del
+#  nivel n) y después la melodía (viendo el bajo ya elaborado, nivel n+1).
 # ══════════════════════════════════════════════════════════════════════════════
 
-def build_training_pairs(pr: PieceReduction, voice: str, n_levels: int = DEFAULT_N_LEVELS,
-                          max_src_notes: int = 4, max_tgt_tokens: int = 64
-                          ) -> List[Tuple[List[int], List[int]]]:
-    depths = pr.mel_depths if voice == "mel" else pr.bass_depths
-    n_ladder = len(depths)
-    presented = select_presented_depths(n_ladder, n_levels)
+DEFAULT_CHUNK_SPANS = 4     # tramos del nivel fuente por ventana
+DEFAULT_MAX_SRC_LEN = 64
+DEFAULT_MAX_TGT_LEN = 96
+
+
+def windows(mel: List[Note], bass: List[Note], meter: Meter, level: int,
+            chunk_spans: int) -> List[Tuple[int, int]]:
+    size = meter.span_ticks(level) * chunk_spans
+    end = max((n.end for n in mel + bass), default=0)
+    bar = int(round(meter.bar_beats * meter.tpb))
+    end = -(-end // bar) * bar
+    return [(t, min(t + size, end)) for t in range(0, end, size)]
+
+
+def build_training_pairs(pr: PieceReduction, key: Optional[str] = None,
+                         chunk_spans: int = DEFAULT_CHUNK_SPANS
+                         ) -> List[Tuple[List[int], List[int]]]:
     pairs: List[Tuple[List[int], List[int]]] = []
-    for i in range(len(presented) - 1):
-        src_level = depths[presented[i]]
-        tgt_level = depths[presented[i + 1]]
-        bkt = level_bucket(i, len(presented))
-        for start in range(0, len(src_level), max_src_notes):
-            chunk = src_level[start:start + max_src_notes]
-            if not chunk:
-                continue
-            t0, t1 = chunk[0].note.start, chunk[-1].note.end
-            tgt_notes = [sn.note for sn in tgt_level if t0 <= sn.note.start < t1]
-            if not tgt_notes:
-                continue
-            src_tok = tokenize_source_chunk(chunk, bkt, voice, pr.tonic_pc, pr.mode, pr.tc, pr.spans)
-            tgt_tok = tokenize_target_notes(tgt_notes, pr.tc)
-            if len(tgt_tok) > max_tgt_tokens:
-                continue
-            pairs.append((src_tok, tgt_tok))
+    for level in range(N_TRANSITIONS):
+        # en algunos compases dos niveles comparten tramo: no hay nada que aprender
+        if level + 1 < SURFACE_LEVEL and pr.meter.span_ticks(level) == pr.meter.span_ticks(level + 1):
+            continue
+        mel, bass = pr.mel_levels[level], pr.bass_levels[level]
+        tonic, mode, spans = conditioning_harmony(mel, bass, pr.tc, pr.meter, level, key)
+        jobs = (("bass", bass, mel, pr.bass_levels[level + 1]),
+                ("mel", mel, pr.bass_levels[level + 1], pr.mel_levels[level + 1]))
+        for t0, t1 in windows(mel, bass, pr.meter, level, chunk_spans):
+            for voice, own, other, target in jobs:
+                if all(ev[0] is None for ev in window_events(own, t0, t1)):
+                    continue
+                pairs.append((
+                    tokenize_source(own, other, t0, t1, level, voice, tonic, mode, pr.tc, spans),
+                    tokenize_target(target, t0, t1, pr.tc)))
     return pairs
 
 
 def _pad(seq: List[int], length: int) -> List[int]:
-    seq = seq[:length]
+    if len(seq) > length:
+        raise ValueError(f"secuencia de {len(seq)} tokens > máximo {length}")
     return seq + [PAD] * (length - len(seq))
 
 
-def prepare_dataset(corpus_dir: str, out_path: str, n_levels: int = DEFAULT_N_LEVELS,
-                     max_src_notes: int = 4, max_reduction_depth: int = 500,
-                     window_beats: Optional[float] = None, key: Optional[str] = None,
-                     val_frac: float = 0.15, seed: int = 42,
-                     max_src_len: int = 24, max_tgt_len: int = 64,
-                     verbose: bool = True) -> dict:
+def prepare_dataset(corpus_dir: str, out_path: str, chunk_spans: int = DEFAULT_CHUNK_SPANS,
+                    window_beats: Optional[float] = None, key: Optional[str] = None,
+                    val_frac: float = 0.15, seed: int = 42,
+                    max_src_len: int = DEFAULT_MAX_SRC_LEN,
+                    max_tgt_len: int = DEFAULT_MAX_TGT_LEN, verbose: bool = True) -> dict:
     corpus = Path(corpus_dir)
     files = sorted(list(corpus.rglob("*.mid")) + list(corpus.rglob("*.midi")))
     if not files:
         raise ValueError(f"no se encontraron ficheros .mid/.midi en {corpus_dir}")
 
-    rng = random.Random(seed)
     file_list = list(files)
-    rng.shuffle(file_list)
+    random.Random(seed).shuffle(file_list)
     n_val_files = max(1, int(round(len(file_list) * val_frac))) if len(file_list) > 3 else 0
     val_files = set(str(f) for f in file_list[:n_val_files])
 
     all_src, all_tgt, all_split = [], [], []
-    n_ok, n_fail = 0, 0
+    n_ok, n_fail, n_long = 0, 0, 0
     for f in files:
         try:
-            pr = reduce_piece_depths(str(f), key=key, window_beats=window_beats,
-                                      max_depth=max_reduction_depth)
+            pr = reduce_piece_depths(str(f), key=key, window_beats=window_beats)
+            pairs = build_training_pairs(pr, key=key, chunk_spans=chunk_spans)
         except Exception as e:
             n_fail += 1
             if verbose:
                 print(f"  [aviso] omitido {f.name}: {e}")
             continue
-        split = 1 if str(f) in val_files else 0
-        got_any = False
-        for voice in ("mel", "bass"):
-            pairs = build_training_pairs(pr, voice, n_levels=n_levels,
-                                          max_src_notes=max_src_notes, max_tgt_tokens=max_tgt_len)
-            for src_tok, tgt_tok in pairs:
-                if len(src_tok) > max_src_len or len(tgt_tok) > max_tgt_len:
-                    continue
-                all_src.append(_pad(src_tok, max_src_len))
-                all_tgt.append(_pad(tgt_tok, max_tgt_len))
-                all_split.append(split)
-                got_any = True
-        if got_any:
-            n_ok += 1
+        got = 0
+        for src_tok, tgt_tok in pairs:
+            if len(src_tok) > max_src_len or len(tgt_tok) > max_tgt_len:
+                n_long += 1
+                continue
+            all_src.append(_pad(src_tok, max_src_len))
+            all_tgt.append(_pad(tgt_tok, max_tgt_len))
+            all_split.append(1 if str(f) in val_files else 0)
+            got += 1
+        n_ok += bool(got)
         if verbose:
-            print(f"  [ok] {f.name}: {len(pr.mel_depths)} niveles, "
-                  f"{sum(1 for s in all_split if True)} pares acumulados")
+            print(f"  [ok] {f.name}: {got} pares")
 
     if not all_src:
         raise ValueError("no se generó ningún par de entrenamiento válido a partir del corpus")
 
-    src_arr = np.array(all_src, dtype=np.int32)
-    tgt_arr = np.array(all_tgt, dtype=np.int32)
     split_arr = np.array(all_split, dtype=np.int8)
-
     meta = {
         "version": VERSION, "vocab_size": VOCAB_SIZE,
         "max_src_len": max_src_len, "max_tgt_len": max_tgt_len,
-        "n_levels": n_levels, "max_src_notes": max_src_notes,
-        "n_pairs": len(all_src), "n_files_ok": n_ok, "n_files_failed": n_fail,
+        "chunk_spans": chunk_spans, "n_pairs": len(all_src),
+        "n_files_ok": n_ok, "n_files_failed": n_fail, "n_pairs_too_long": n_long,
         "n_val_pairs": int(split_arr.sum()), "n_train_pairs": int((split_arr == 0).sum()),
     }
-    np.savez_compressed(_ensure_parent(out_path), src=src_arr, tgt=tgt_arr, split=split_arr,
-                         meta=json.dumps(meta))
+    np.savez_compressed(_ensure_parent(out_path), src=np.array(all_src, dtype=np.int32),
+                        tgt=np.array(all_tgt, dtype=np.int32), split=split_arr,
+                        meta=json.dumps(meta))
     if verbose:
         print(f"\nDataset guardado en {out_path}")
-        print(f"  ficheros OK: {n_ok}   ficheros omitidos: {n_fail}")
+        print(f"  ficheros OK: {n_ok}   ficheros omitidos: {n_fail}   pares demasiado largos: {n_long}")
         print(f"  pares train: {meta['n_train_pairs']}   pares val: {meta['n_val_pairs']}")
     return meta
 
@@ -1265,21 +1316,6 @@ class Trainer:
         print(f"  Checkpoints en: {self.model_dir}/")
 
 
-def rescale_notes(notes: List[Note], orig_start: int, orig_end: int,
-                   target_start: int, target_end: int) -> List[Note]:
-    orig_span = max(1, orig_end - orig_start)
-    target_span = max(1, target_end - target_start)
-    scale = target_span / orig_span
-    out = []
-    for n in notes:
-        ns = target_start + int(round((n.start - orig_start) * scale))
-        ne = target_start + int(round((n.end - orig_start) * scale))
-        if ne <= ns:
-            ne = ns + 1
-        out.append(Note(pitch=n.pitch, start=ns, end=ne, channel=n.channel))
-    return out
-
-
 # ══════════════════════════════════════════════════════════════════════════════
 #  [10] ENTRENAMIENTO — dataset PyTorch + comando CLI
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1291,9 +1327,7 @@ def _load_npz_dataset(path: str):
 
 
 def cmd_prepare(args):
-    prepare_dataset(args.corpus, args.out, n_levels=args.n_levels,
-                     max_src_notes=args.max_src_notes,
-                     max_reduction_depth=args.max_reduction_depth,
+    prepare_dataset(args.corpus, args.out, chunk_spans=args.chunk_spans,
                      window_beats=args.window, key=args.key,
                      val_frac=args.val_frac, seed=args.seed,
                      max_src_len=args.max_src_len, max_tgt_len=args.max_tgt_len)
@@ -1305,10 +1339,8 @@ def cmd_train(args):
     from torch.utils.data import TensorDataset, DataLoader
 
     src, tgt, split, meta = _load_npz_dataset(args.dataset)
-    if meta["vocab_size"] != VOCAB_SIZE:
-        print(f"[aviso] el vocab_size del dataset ({meta['vocab_size']}) no coincide con "
-              f"el vocabulario actual del programa ({VOCAB_SIZE}); si el dataset se generó "
-              f"con otra versión de schenker_composer.py, regenera con 'prepare'.")
+    if meta.get("version") != VERSION or meta["vocab_size"] != VOCAB_SIZE:
+        raise ValueError("dataset de otra versión: regenéralo con 'prepare'")
 
     src_t = torch.tensor(src, dtype=torch.long)
     tgt_t = torch.tensor(tgt, dtype=torch.long)
@@ -1334,7 +1366,7 @@ def cmd_train(args):
         "vocab_size": VOCAB_SIZE, "d_model": args.d_model, "nhead": args.nhead,
         "num_layers": args.num_layers, "dim_ff": args.dim_ff, "dropout": args.dropout,
         "max_len": max_len, "max_src_len": meta["max_src_len"], "max_tgt_len": meta["max_tgt_len"],
-        "n_levels": meta["n_levels"], "max_src_notes": meta["max_src_notes"], "subdiv": 4,
+        "chunk_spans": meta["chunk_spans"], "version": VERSION,
     }
     with open(model_dir / Trainer.CONFIG_NAME, "w") as f:
         json.dump(config, f, indent=2)
@@ -1348,6 +1380,8 @@ def _load_trained_model(model_dir: Path):
     import torch
     with open(model_dir / Trainer.CONFIG_NAME) as f:
         config = json.load(f)
+    if config.get("version") != VERSION:
+        raise ValueError("modelo de otra versión: regenera el dataset y reentrena")
     model = _build_model(config["vocab_size"], d_model=config["d_model"], nhead=config["nhead"],
                           num_layers=config["num_layers"], dim_ff=config["dim_ff"],
                           dropout=config["dropout"], max_len=config["max_len"])
@@ -1362,118 +1396,126 @@ def _load_trained_model(model_dir: Path):
     return model, config
 
 
-def generate_tokens(model, src_ids: List[int], max_len: int = 48, temperature: float = 0.9,
-                     top_k: int = 0, device: str = "cpu") -> List[int]:
+def generate_tokens(model, src_ids: List[int], total_units: int, max_len: int,
+                    temperature: float = 0.9, top_k: int = 0, device: str = "cpu",
+                    step: int = 1) -> List[int]:
+    """Decodificación restringida: alterna PITCH/DUR y las duraciones suman
+    exactamente la ventana, así no hace falta reescalar después. `step` es la
+    duración mínima (semicorcheas) que admite el nivel de destino."""
     import torch
     model.to(device)
     src = torch.tensor([src_ids], dtype=torch.long, device=device)
+    ys, remaining = [BOS], total_units
     with torch.no_grad():
         memory, src_pad_mask = model.encode(src)
-        ys = torch.tensor([[BOS]], dtype=torch.long, device=device)
-        for _ in range(max_len):
-            logits = model.decode(ys, memory, src_pad_mask)
-            next_logits = logits[0, -1].clone()
-            if temperature <= 0:
-                next_id = int(torch.argmax(next_logits).item())
-            else:
-                next_logits = next_logits / max(temperature, 1e-6)
-                if top_k and top_k < next_logits.size(-1):
-                    vals, idx = torch.topk(next_logits, top_k)
-                    probs = torch.zeros_like(next_logits)
-                    probs.scatter_(0, idx, torch.softmax(vals, dim=-1))
+        while remaining > 0 and len(ys) + 3 <= max_len:
+            for want_dur in (False, True):
+                y = torch.tensor([ys], dtype=torch.long, device=device)
+                logits = model.decode(y, memory, src_pad_mask)[0, -1]
+                lo, n = (_OFF_DUR, min(remaining, _N_DUR_TOK)) if want_dur \
+                    else (_OFF_PITCH, _N_PITCH_TOK)
+                allowed = logits[lo:lo + n]
+                if want_dur:
+                    units = torch.arange(1, n + 1, device=allowed.device)
+                    ok = (units % step == 0) | (units == remaining)
+                    allowed = allowed.masked_fill(~ok, float("-inf"))
+                if temperature <= 0:
+                    choice = int(torch.argmax(allowed))
                 else:
-                    probs = torch.softmax(next_logits, dim=-1)
-                next_id = int(torch.multinomial(probs, 1).item())
-            ys = torch.cat([ys, torch.tensor([[next_id]], device=device)], dim=1)
-            if next_id == EOS:
-                break
-        return ys[0].tolist()
+                    allowed = allowed / max(temperature, 1e-6)
+                    if top_k and top_k < allowed.size(-1):
+                        cut = torch.topk(allowed, top_k).values[-1]
+                        allowed = allowed.masked_fill(allowed < cut, float("-inf"))
+                    choice = int(torch.multinomial(torch.softmax(allowed, -1), 1))
+                ys.append(lo + choice)
+            remaining -= choice + 1
+    if remaining > 0:               # se agotó la longitud: alarga la última nota
+        extra = (ys[-1] - _OFF_DUR + 1) + remaining
+        ys[-1] = _OFF_DUR + min(extra, _N_DUR_TOK) - 1
+    return ys + [EOS]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  [11] GENERACIÓN (comando 'generate')
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _chunk_list(items: List, size: int) -> List[List]:
-    return [items[i:i + size] for i in range(0, len(items), size)] if items else []
+def elaborate_voice(own: List[Note], other: List[Note], voice: str, model, config: dict,
+                    level: int, tonic_pc: int, mode: str, tc: TimeContext, meter: Meter,
+                    spans: List[ChordSpan], win: List[Tuple[int, int]],
+                    temperature: float, top_k: int, device: str) -> List[Note]:
+    out: List[Note] = []
+    for t0, t1 in win:
+        if all(ev[0] is None for ev in window_events(own, t0, t1)):
+            continue
+        src = tokenize_source(own, other, t0, t1, level, voice, tonic_pc, mode, tc, spans)
+        units = int(round(tc.beat(t1 - t0) * SUBDIV))
+        step = 1 if level + 1 == SURFACE_LEVEL else \
+            max(1, int(round(meter.span_beats(level + 1) * SUBDIV)))
+        ids = generate_tokens(model, _pad(src, config["max_src_len"]), units,
+                              config["max_tgt_len"], temperature, top_k, device, step)
+        out.extend(detokenize_notes(ids, t0, meter.tpb, channel=own[0].channel))
+    return merge_repeated(out)
 
 
-def elaborate_voice(notes: List[Note], voice: str, model, config: dict, level_bkt: int,
-                     tonic_pc: int, mode: str, tc: TimeContext, spans: List[ChordSpan],
-                     tpb: int, temperature: float, top_k: int, device: str) -> List[Note]:
-    if not notes:
-        return []
-    chunks = _chunk_list(notes, config["max_src_notes"])
-    out_notes: List[Note] = []
-    for chunk in chunks:
-        scored_chunk = [ScoredNote(note=n, function="", weight=0.0, beat=n.start / tpb) for n in chunk]
-        src_tok = tokenize_source_chunk(scored_chunk, level_bkt, voice, tonic_pc, mode, tc, spans)
-        src_tok = _pad(src_tok, config["max_src_len"])
-        gen_ids = generate_tokens(model, src_tok, max_len=config["max_tgt_len"],
-                                   temperature=temperature, top_k=top_k, device=device)
-        notes_rel, cursor = detokenize_notes(gen_ids, start_tick=0, tpb=tpb, subdiv=config["subdiv"],
-                                              channel=chunk[0].channel)
-        chunk_start, chunk_end = chunk[0].start, chunk[-1].end
-        if notes_rel:
-            rescaled = rescale_notes(notes_rel, 0, max(cursor, 1), chunk_start, chunk_end)
-        else:
-            rescaled = [Note(pitch=chunk[0].pitch, start=chunk_start, end=chunk_end,
-                              channel=chunk[0].channel)]
-        out_notes.extend(rescaled)
-    out_notes.sort(key=lambda n: n.start)
-    return out_notes
+def write_voices(path: str, mel: List[Note], bass: List[Note], meter: Meter,
+                 tempo_map: List[Tuple[int, int]]):
+    tempo_trk = make_tempo_track(meter.tpb, bpm=60_000_000 / tempo_map[0][1],
+                                 num=meter.num, den=meter.den)
+    tracks = [tempo_trk]
+    for name, notes, ch, vel in (("melodia", mel, 0, 88), ("bajo", bass, 1, 78)):
+        trk = MidiTrackData(name=name)
+        for n in notes:
+            trk.events.append(MidiEvent(abs=n.start, kind="note_on", channel=ch, pitch=n.pitch, vel=vel))
+            trk.events.append(MidiEvent(abs=n.end, kind="note_off", channel=ch, pitch=n.pitch, vel=0))
+        tracks.append(trk)
+    write_midi(MidiData(fmt=1, tpb=meter.tpb, tracks=tracks), path)
 
 
 def cmd_generate(args):
-    model_dir = Path(args.model_dir)
-    model, config = _load_trained_model(model_dir)
-    device = "cuda" if _cuda_available() else "cpu"
+    import torch
+    torch.manual_seed(args.seed)
+    model, config = _load_trained_model(Path(args.model_dir))
+    device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    mid, tc, all_notes = load_notes(args.midi)
-    num = mid.timesig_map[0][1]
-    window_beats = args.window if args.window else float(num)
-    tonic_pc, mode, spans = analyze_harmony(all_notes, tc, key=args.key, window_beats=window_beats)
-    mel_notes, bass_notes = build_skyline(all_notes)
+    mid, tc, mel, bass = load_voices(args.midi)
+    meter = meter_of(mid)
 
-    voices = args.voices.split(",") if args.voices else ["mel", "bass"]
-    level_bkt = max(0, min(10, args.level))
+    voices = set(args.voices.split(","))
+    if not voices or voices - {"mel", "bass"}:
+        raise ValueError("--voices admite mel, bass o mel,bass")
+    level = args.level if args.level is not None else estimate_level(mel, bass, meter)
+    if not 0 <= level < SURFACE_LEVEL:
+        raise ValueError(f"nivel fuente {level}: solo se puede elaborar desde 0..{SURFACE_LEVEL - 1}")
 
-    cur_mel, cur_bass = mel_notes, bass_notes
-    for it in range(max(1, args.iterations)):
-        bkt_this_round = min(10, level_bkt + it)
-        new_mel = elaborate_voice(cur_mel, "mel", model, config, bkt_this_round, tonic_pc, mode,
-                                   tc, spans, mid.tpb, args.temperature, args.top_k, device) \
-            if "mel" in voices else cur_mel
-        new_bass = elaborate_voice(cur_bass, "bass", model, config, bkt_this_round, tonic_pc, mode,
-                                    tc, spans, mid.tpb, args.temperature, args.top_k, device) \
-            if "bass" in voices else cur_bass
-        cur_mel, cur_bass = new_mel, new_bass
-        print(f"  iteración {it+1}/{args.iterations}: melodía {len(cur_mel)} notas, "
-              f"bajo {len(cur_bass)} notas (nivel≈{bkt_this_round})")
+    densest = estimate_level(mel, bass, meter)
+    if densest > level:
+        raise ValueError(f"la entrada es más densa que el nivel {level} (corresponde al {densest}); "
+                         f"redúcela antes con 'inspect --export-levels'")
 
-    trk_mel = MidiTrackData(name="melodia generada")
-    trk_bass = MidiTrackData(name="bajo generado")
-    for n in cur_mel:
-        trk_mel.events.append(MidiEvent(abs=n.start, kind="note_on", channel=0, pitch=n.pitch, vel=88))
-        trk_mel.events.append(MidiEvent(abs=n.end, kind="note_off", channel=0, pitch=n.pitch, vel=0))
-    for n in cur_bass:
-        trk_bass.events.append(MidiEvent(abs=n.start, kind="note_on", channel=1, pitch=n.pitch, vel=78))
-        trk_bass.events.append(MidiEvent(abs=n.end, kind="note_off", channel=1, pitch=n.pitch, vel=0))
-    tempo_trk = make_tempo_track(mid.tpb, num=num, den=mid.timesig_map[0][2])
-    out_mid = MidiData(fmt=1, tpb=mid.tpb, tracks=[tempo_trk, trk_mel, trk_bass],
-                        tempo_map=[(0, 500000)], timesig_map=[(0, num, mid.timesig_map[0][2])])
-    write_midi(out_mid, args.output)
-    print(f"\n  Tonalidad detectada: {pc_name(tonic_pc)}{'m' if mode=='min' else ''}")
+    done = 0
+    tonic_pc, mode = None, None
+    for lv in range(level, SURFACE_LEVEL):
+        if done >= max(1, args.iterations):
+            break
+        if lv + 1 < SURFACE_LEVEL and meter.span_ticks(lv) == meter.span_ticks(lv + 1):
+            continue
+        tonic_pc, mode, spans = conditioning_harmony(mel, bass, tc, meter, lv, args.key)
+        win = windows(mel, bass, meter, lv, config["chunk_spans"])
+        common = (model, config, lv, tonic_pc, mode, tc, meter, spans, win,
+                  args.temperature, args.top_k, device)
+        if "bass" in voices:
+            bass = elaborate_voice(bass, mel, "bass", *common)
+        if "mel" in voices:
+            mel = elaborate_voice(mel, bass, "mel", *common)
+        done += 1
+        print(f"  nivel {lv} → {lv + 1}: melodía {len(mel)} notas, bajo {len(bass)} notas")
+
+    write_voices(args.output, mel, bass, meter, mid.tempo_map)
+    if done < args.iterations:
+        print(f"  [aviso] superficie alcanzada tras {done} iteraciones")
+    print(f"\n  Tonalidad del condicionamiento: {pc_name(tonic_pc)}{'m' if mode == 'min' else ''}")
     print(f"  MIDI generado: {args.output}")
     return 0
-
-
-def _cuda_available() -> bool:
-    try:
-        import torch
-        return torch.cuda.is_available()
-    except ImportError:
-        return False
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1481,46 +1523,21 @@ def _cuda_available() -> bool:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def cmd_inspect(args):
-    pr = reduce_piece_depths(args.midi, key=args.key, window_beats=args.window,
-                              max_depth=args.max_reduction_depth)
-    keyname = f"{pc_name(pr.tonic_pc)}{'m' if pr.mode == 'min' else ''}"
-    print(f"\n{'═'*70}")
-    print(f"  SCHENKER COMPOSER — inspección de {args.midi}")
-    print(f"{'═'*70}")
-    print(f"  Tonalidad detectada: {keyname}")
-    print(f"  Profundidad total de la escalera de reducción: {len(pr.mel_depths)} pasos")
-
-    presented = select_presented_depths(len(pr.mel_depths), args.n_levels)
-    print(f"\n  Niveles presentados (melodía), {len(presented)} de {len(pr.mel_depths)}:")
-    for i, d in enumerate(presented):
-        lvl = pr.mel_depths[d]
-        bkt = level_bucket(i, len(presented))
-        print(f"    nivel presentado {i} (bucket LEVEL_{bkt}, paso escalera {d}): "
-              f"{len(lvl)} notas -> {[pc_name(s.note.pitch % 12) + str(s.note.pitch // 12 - 1) for s in lvl[:12]]}"
-              f"{' ...' if len(lvl) > 12 else ''}")
-
+    pr = reduce_piece_depths(args.midi, key=args.key, window_beats=args.window)
+    print(f"\n  Reducción de {args.midi}  "
+          f"({pc_name(pr.tonic_pc)}{'m' if pr.mode == 'min' else ''}, {pr.meter.num}/{pr.meter.den})")
+    for lv, notes in enumerate(pr.mel_levels):
+        span = f"tramo {pr.meter.span_beats(lv):g} negras" if lv < SURFACE_LEVEL else "superficie"
+        names = [pc_name(n.pitch) + str(n.pitch // 12 - 1) for n in notes[:12]]
+        print(f"    nivel {lv} ({span}): mel {len(notes)}, bajo {len(pr.bass_levels[lv])}  "
+              f"{names}{' ...' if len(notes) > 12 else ''}")
     if args.export_levels:
-        outdir = Path(args.export_levels)
-        outdir.mkdir(parents=True, exist_ok=True)
+        mid = read_midi(args.midi)
         stem = Path(args.midi).stem
-        for i, d in enumerate(presented):
-            trk_mel = MidiTrackData(name="melodia")
-            trk_bass = MidiTrackData(name="bajo")
-            for sn in pr.mel_depths[d]:
-                trk_mel.events.append(MidiEvent(abs=sn.note.start, kind="note_on", channel=0,
-                                                 pitch=sn.note.pitch, vel=90))
-                trk_mel.events.append(MidiEvent(abs=sn.note.end, kind="note_off", channel=0,
-                                                 pitch=sn.note.pitch, vel=0))
-            for sn in pr.bass_depths[min(d, len(pr.bass_depths) - 1)]:
-                trk_bass.events.append(MidiEvent(abs=sn.note.start, kind="note_on", channel=1,
-                                                  pitch=sn.note.pitch, vel=80))
-                trk_bass.events.append(MidiEvent(abs=sn.note.end, kind="note_off", channel=1,
-                                                  pitch=sn.note.pitch, vel=0))
-            out_mid = MidiData(fmt=1, tpb=pr.tpb, tracks=[trk_mel, trk_bass],
-                                tempo_map=[(0, 500000)], timesig_map=[(0, 4, 4)])
-            write_midi(out_mid, str(outdir / f"{stem}.presentado{i}.mid"))
-        print(f"\n  Niveles exportados en: {outdir}/")
-    print(f"{'═'*70}\n")
+        for lv in range(SURFACE_LEVEL + 1):
+            write_voices(str(Path(args.export_levels) / f"{stem}.nivel{lv}.mid"),
+                         pr.mel_levels[lv], pr.bass_levels[lv], pr.meter, mid.tempo_map)
+        print(f"\n  Niveles exportados en: {args.export_levels}/")
     return 0
 
 
@@ -1605,8 +1622,6 @@ def build_argparser() -> argparse.ArgumentParser:
     p_insp.add_argument("midi")
     p_insp.add_argument("--key")
     p_insp.add_argument("--window", type=float, default=None)
-    p_insp.add_argument("--max-reduction-depth", type=int, default=500)
-    p_insp.add_argument("--n-levels", type=int, default=DEFAULT_N_LEVELS)
     p_insp.add_argument("--export-levels")
 
     p_prep = sub.add_parser("prepare", help="Corpus de MIDIs → dataset de pares (nivel n, nivel n+1)")
@@ -1614,11 +1629,9 @@ def build_argparser() -> argparse.ArgumentParser:
     p_prep.add_argument("--out", default="dataset.npz")
     p_prep.add_argument("--key")
     p_prep.add_argument("--window", type=float, default=None)
-    p_prep.add_argument("--max-reduction-depth", type=int, default=500)
-    p_prep.add_argument("--n-levels", type=int, default=DEFAULT_N_LEVELS)
-    p_prep.add_argument("--max-src-notes", type=int, default=4)
-    p_prep.add_argument("--max-src-len", type=int, default=24)
-    p_prep.add_argument("--max-tgt-len", type=int, default=64)
+    p_prep.add_argument("--chunk-spans", type=int, default=DEFAULT_CHUNK_SPANS)
+    p_prep.add_argument("--max-src-len", type=int, default=DEFAULT_MAX_SRC_LEN)
+    p_prep.add_argument("--max-tgt-len", type=int, default=DEFAULT_MAX_TGT_LEN)
     p_prep.add_argument("--val-frac", type=float, default=0.15)
     p_prep.add_argument("--seed", type=int, default=42)
 
@@ -1640,13 +1653,12 @@ def build_argparser() -> argparse.ArgumentParser:
     p_gen.add_argument("midi")
     p_gen.add_argument("--model-dir", default="modelo_schenker/")
     p_gen.add_argument("--output", default="salida_elaborada.mid")
-    p_gen.add_argument("--level", type=int, default=5,
-                        help="0=nivel más reducido/Ursatz-like ... 10=superficie (default: 5)")
+    p_gen.add_argument("--level", type=int, default=None,
+                        help="nivel de la entrada, 0..4 (por defecto se estima por densidad)")
     p_gen.add_argument("--iterations", type=int, default=1,
-                        help="aplica la elaboración N veces seguidas, subiendo de nivel cada vez")
+                        help="niveles consecutivos a elaborar")
     p_gen.add_argument("--voices", default="mel,bass", help="mel | bass | mel,bass")
     p_gen.add_argument("--key")
-    p_gen.add_argument("--window", type=float, default=None)
     p_gen.add_argument("--temperature", type=float, default=0.9)
     p_gen.add_argument("--top-k", type=int, default=0)
     p_gen.add_argument("--seed", type=int, default=42)
