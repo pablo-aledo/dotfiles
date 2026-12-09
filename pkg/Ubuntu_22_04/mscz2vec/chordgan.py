@@ -1,28 +1,48 @@
 #!/usr/bin/env python3
 r"""
-chordgan.py — Chordgan: transferencia de estilo MIDI condicionada por chroma
-(sin TF)
-(versión 1.1).
+chordgan.py — transferencia de «estilo» MIDI por RECUPERACIÓN, condicionada
+por chroma (sin TF)
+(versión 1.2).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
 CONCEPTO:
-  Inspirado en «ChordGAN» (Lu & Dubnov, UCSD 2021) pero NO es una GAN: no hay
-  discriminador y la v1.0 (Ridge/KNN + «ciclo») daba una media emborronada de
-  texturas, no un estilo. Desde la v1.1 el solver por defecto es «retrieve»:
-  para cada ventana del MIDI de entrada se buscan en el corpus ventanas reales
-  con el mismo chroma (en cualquier transposición) y se muestrea una. Así la
-  salida conserva la armonía y toma ritmo, textura y registro de música real.
-  Limitaciones: no hay continuidad melódica entre ventanas (cada una se elige
-  por separado; ventanas de 4 pasos ≈ 0,5 s) y la melodía original se pierde
-  (solo se conserva el chroma). Solvers ridge/knn quedan como línea base; train
-  valida por obra (armonía conservada vs azar, nitidez, densidad).
-  --lambda-cycle e --iters están obsoletos (sin efecto).
+  Qué ES: un sistema de recuperación (retrieval) condicionado por chroma.
+  Qué NO es: una GAN. No hay generador/discriminador, ni pérdida adversarial
+  ni de ciclo, y no se aprende ninguna representación de «estilo».
+  Relación con «ChordGAN» (Lu & Dubnov, 2021): de él se toma solo la IDEA de
+  usar el chroma como condición que separa la armonía (se conserva) de la
+  textura (se sustituye por la del corpus). El método es otro. El nombre del
+  fichero se mantiene por compatibilidad con la suite.
+
+  Algoritmo (solver «retrieve», por defecto):
+    1. El MIDI de entrada se corta en ventanas de num_steps pasos (≈0,5 s).
+    2. Por ventana se buscan en el corpus ventanas reales de chroma parecido
+       (en cualquier transposición): son los candidatos.
+    3. Se elige UNA secuencia de candidatos para toda la pieza, muestreada
+       (forward-filtering / backward-sampling) con coste = distancia de chroma
+       + --continuity × salto de registro en la frontera entre ventanas. El
+       coste de frontera es 0 si el candidato es la continuación real del
+       anterior (misma obra, ventana siguiente, misma transposición).
+  Con --continuity 0 cada ventana se elige por separado (comportamiento v1.1).
+
+  Limitaciones:
+    · Solo se conserva el chroma: la melodía original, la voz superior y la
+      disposición por octavas se pierden (inherente a condicionar por chroma).
+    · La continuidad es LOCAL (frontera + trozos reales consecutivos); no hay
+      modelo de frase, forma ni motivo.
+    · «Estilo» = lo que haya en el corpus: con corpus pequeño la salida es un
+      collage de fragmentos reales.
+  Historial: la v1.0 (Ridge/KNN + «ciclo») daba una media emborronada de
+  texturas; ridge/knn se mantienen solo como línea base. train valida por obra
+  (armonía conservada vs azar, nitidez, densidad).
+  --lambda-cycle e --iters están obsoletos (sin efecto; avisan si se usan).
 
 REPRESENTACIÓN:
   Piano roll: notas MIDI 24-101 (78 notas, C1–D#7), binarizado
-  Canal de ritmo: onset detection (78D extra) → vector de 156D
+  Canal de ritmo: onsets (78D extra) → vector de 156D; se usa al decodificar
+                  para re-articular notas repetidas
   Segmentación: ventanas de num_steps pasos a fs=8 step/s
   Chroma: 12 clases por paso, extraído del propio piano roll
 
@@ -63,6 +83,7 @@ input       file  io=in ext=mid required  # MIDI de entrada a transformar
 --bpm       float default=120.0 unit=BPM  # Tempo del MIDI de salida [default: 120.0]
 --program   int   default=0 min=0 max=127  # Programa GM del instrumento [default: 0 = piano]
 --threshold float default=0.35  # Umbral de activación del roll [default: 0.35]
+--continuity float default=1.0 min=0 typical=0..2  # Peso de la continuidad entre ventanas, solo retrieve (0 = ventanas independientes) [default: 1.0]
 --seed      int   default=42
 --verbose   bool  default=false
 [analyze]
@@ -82,10 +103,8 @@ Ejemplos de uso
       --corpus  midis_pop/ \
       --model   pop.cgan.pkl \
       --steps   4 \
-      --solver  ridge \
-      --alpha   1.0 \
-      --lambda-cycle 10.0 \
-      --iters   50 \
+      --solver  retrieve \
+      --k       5 \
       --verbose
 
   Opciones de train:
@@ -93,12 +112,12 @@ Ejemplos de uso
     --model  FILE      Ruta del modelo a guardar [default: chordgan.pkl]
     --steps  N         Pasos por ventana de entrenamiento [default: 4]
     --solver STR       retrieve | ridge | knn [default: retrieve]
-    --alpha  F         Regularización Ridge [default: 1.0]
-    --k      N         Vecinos para KNN [default: 5]
-    --lambda-cycle F   Peso de la pérdida de ciclo [default: 10.0]
+    --alpha  F         Regularización Ridge (solo solver ridge) [default: 1.0]
+    --k      N         Candidatos por ventana (retrieve) / vecinos (knn) [default: 5]
+    --lambda-cycle F   OBSOLETO (sin efecto) [default: 10.0]
     --iters  N         OBSOLETO (sin efecto) [default: 50]
     --seed   N         Semilla aleatoria [default: 42]
-    --verbose          Mostrar pérdidas por iteración
+    --verbose          Detalle del proceso
 
 ── USO — TRANSFER ──
   python chordgan.py transfer entrada.mid \
@@ -107,6 +126,7 @@ Ejemplos de uso
   python chordgan.py transfer entrada.mid \
       --model pop.cgan.pkl \
       --intensity 0.7 \
+      --continuity 1.0 \
       --bpm 120 \
       --output resultado.mid \
       --verbose
@@ -118,6 +138,8 @@ Ejemplos de uso
     --bpm       F      Tempo del MIDI de salida [default: 120.0]
     --program   N      Programa GM del instrumento [default: 0 = piano]
     --threshold F      Umbral de activación del roll [default: 0.35]
+    --continuity F     Peso de la continuidad entre ventanas, solo retrieve
+                       (0 = ventanas independientes) [default: 1.0]
     --seed      N      Semilla [default: 42]
     --verbose          Detalle del proceso
 
@@ -129,12 +151,12 @@ Ejemplos de uso
 ── USO — INFO ──
   python chordgan.py info --model pop.cgan.pkl
 
-── Más modos ──
+── Líneas base (regresión; salida emborronada) ──
 
-  # --solver ridge — Regresor base [default: ridge]
+  # --solver ridge — regresor lineal chroma→roll (el default es retrieve)
   python chordgan.py train --corpus valor --solver ridge
 
-  # --solver knn — Regresor base [default: ridge]
+  # --solver knn — regresor por vecinos (el default es retrieve)
   python chordgan.py train --corpus valor --solver knn
 
 ────────────────────────────────────────────────────────────────────────────
@@ -268,7 +290,9 @@ def roll_to_midi(roll: np.ndarray, output_path: str,
                  fs: int = FS, threshold: float = 0.35) -> None:
     """
     Convierte un piano roll (T, ROLL_DIM) en un fichero MIDI.
-    Usa el canal de notas [0:78]; el canal de ritmo se ignora en la salida.
+    Canal de notas [0:78] = nota activa; canal de ritmo [78:156] = onsets.
+    Un onset sobre una nota ya activa la re-articula (off + on en el mismo
+    paso), de modo que las notas repetidas no se funden en una sola.
     """
     mid = mido.MidiFile()
     track = mido.MidiTrack()
@@ -281,19 +305,27 @@ def roll_to_midi(roll: np.ndarray, output_path: str,
     track.append(mido.MetaMessage('set_tempo', tempo=tempo_us, time=0))
     track.append(mido.Message('program_change', program=program, time=0))
 
-    notes_roll = (roll[:, :N_NOTES] >= threshold).astype(np.uint8)  # (T, 78)
+    T = roll.shape[0]
+    active = roll[:, :N_NOTES] >= threshold                          # (T, 78)
+    if roll.shape[1] >= 2 * N_NOTES:
+        retrig = (roll[:, N_NOTES:2 * N_NOTES] >= threshold) & active
+    else:
+        retrig = np.zeros_like(active)
 
-    # Detectar eventos note_on / note_off por cambios
-    padded = np.pad(notes_roll, [(1, 1), (0, 0)], 'constant')
-    diff   = np.diff(padded.astype(np.int8), axis=0)  # (T+1, 78)
+    zero = np.zeros((1, N_NOTES), dtype=bool)
+    a    = np.vstack([active, zero])                                 # (T+1, 78)
+    o    = np.vstack([retrig, zero])
+    prev = np.vstack([zero, a[:-1]])
+    start = a & (~prev | o)       # nota nueva, o re-articulada
+    end   = prev & (~a | o)       # nota que termina, o se re-articula
 
     events = []  # (frame, note_midi, type)
-    for frame, note_idx in zip(*np.where(diff == 1)):
-        events.append((int(frame), note_idx + MIDI_LO, 'on'))
-    for frame, note_idx in zip(*np.where(diff == -1)):
-        events.append((int(frame), note_idx + MIDI_LO, 'off'))
+    for frame, note_idx in zip(*np.where(start)):
+        events.append((int(frame), int(note_idx) + MIDI_LO, 'on'))
+    for frame, note_idx in zip(*np.where(end)):
+        events.append((int(frame), int(note_idx) + MIDI_LO, 'off'))
 
-    events.sort(key=lambda e: (e[0], 0 if e[2] == 'off' else 1))
+    events.sort(key=lambda e: (e[0], 0 if e[2] == 'off' else 1, e[1]))
 
     ticks_per_step = int(tpb * bpm / 60.0 / fs)
     prev_tick = 0
@@ -442,22 +474,52 @@ def _shift_notes(win: np.ndarray, num_steps: int, shift: int) -> np.ndarray:
     return out.reshape(-1)
 
 
-class ChordGANModel:
-    """
-    Transferencia de estilo condicionada por chroma (v1.1).
+def _edge_centroids(notes: np.ndarray):
+    """notes (steps, N_NOTES) bool → (centroide del primer paso con notas,
+    centroide del último paso con notas), en índices de nota; (nan, nan) si
+    la ventana está vacía."""
+    nz = np.flatnonzero(notes.any(axis=1))
+    if nz.size == 0:
+        return np.nan, np.nan
+    return (float(np.flatnonzero(notes[nz[0]]).mean()),
+            float(np.flatnonzero(notes[nz[-1]]).mean()))
 
-    DISEÑO (honesto): no es una GAN. Solvers:
+
+def boundary_jump(roll: np.ndarray, num_steps: int, threshold: float = 0.5) -> float:
+    """Diagnóstico de continuidad: salto medio (semitonos) entre el último paso
+    con notas de una ventana y el primero de la siguiente. Se compara con el
+    de la entrada: una salida continua tiene un valor parecido."""
+    notes = roll[:, :N_NOTES] >= threshold
+    W = notes.shape[0] // num_steps
+    E = [_edge_centroids(notes[w * num_steps:(w + 1) * num_steps]) for w in range(W)]
+    j = [abs(E[w][1] - E[w + 1][0]) for w in range(W - 1)
+         if not np.isnan(E[w][1]) and not np.isnan(E[w + 1][0])]
+    return float(np.mean(j)) if j else float('nan')
+
+
+class ChordStyleModel:
+    """
+    Transferencia de estilo por recuperación, condicionada por chroma (v1.2).
+
+    NO es una GAN (sin discriminador ni pérdida adversarial). Solvers:
       · retrieve (por defecto): para cada ventana del MIDI de entrada se
-        recuperan del corpus las ventanas REALES cuyo chroma encaja mejor
-        (con transposición a cualquier tonalidad) y se muestrea una. La salida
-        conserva armonía (chroma) y toma ritmo/textura/registro de música real
-        del estilo; no hay promedios borrosos.
+        buscan en el corpus ventanas REALES de chroma parecido (con
+        transposición a cualquier tonalidad) y se muestrea una SECUENCIA de
+        candidatos que minimiza distancia de chroma + discontinuidad en las
+        fronteras (ver --continuity). Conserva armonía y toma ritmo/textura/
+        registro de música real; no hay promedios borrosos.
       · ridge / knn: regresión chroma→roll con MSE. Predicen la MEDIA de las
         texturas compatibles (salida emborronada que el umbral binariza); se
         mantienen solo como línea base comparable.
     El «ciclo» de la v1.0 (reajustar con residuos) no era una pérdida de ciclo
     real y se ha eliminado; F(G(x)) se mide una vez como diagnóstico.
     """
+
+    # Valores por defecto a nivel de clase: los modelos .pkl de v1.1 no los
+    # tienen como atributos de instancia y siguen cargando (sin continuidad real).
+    temperature = 0.15   # temperatura del muestreo (menor = más determinista)
+    bank_pos    = None   # posición de cada ventana del banco en el corpus de entrenamiento
+    bank_group  = None   # obra (id) de cada ventana del banco
 
     def __init__(self, solver='retrieve', alpha=1.0, k=5,
                  lambda_cycle=10.0, num_steps=4, iters=50):
@@ -485,12 +547,17 @@ class ChordGANModel:
     # ── Entrenamiento ─────────────────────────────────────────────────────────
 
     def fit(self, X_roll: np.ndarray, X_chroma: np.ndarray,
-            verbose: bool = False) -> None:
-        """X_roll (N, steps*ROLL_DIM); X_chroma (N, steps*CHROMA_DIM)."""
+            verbose: bool = False, groups: np.ndarray = None) -> None:
+        """X_roll (N, steps*ROLL_DIM); X_chroma (N, steps*CHROMA_DIM).
+        groups (N,): id de obra de cada ventana; permite saber qué ventanas
+        del banco son consecutivas en la obra original (continuidad real)."""
         if self.solver == 'retrieve':
             keep = X_chroma.reshape(len(X_chroma), -1).sum(axis=1) > 0  # sin silencios
             self.bank_roll = (X_roll[keep] > 0.5).astype(np.uint8)
             self.bank_chroma = X_chroma[keep].reshape(-1, self.num_steps, CHROMA_DIM).astype(np.float32)
+            self.bank_pos = np.arange(len(X_roll))[keep]
+            self.bank_group = (np.asarray(groups)[keep] if groups is not None
+                               else np.full(int(keep.sum()), -1))
             return
         Xc = self.scaler_c.fit_transform(X_chroma)
         Xr = self.scaler_r.fit_transform(X_roll)
@@ -506,43 +573,167 @@ class ChordGANModel:
 
     # ── Generación por ventanas ──────────────────────────────────────────────
 
-    def _retrieve_windows(self, cw: np.ndarray) -> np.ndarray:
-        """cw (M, steps*12) → (M, steps*ROLL_DIM) con ventanas reales transpuestas."""
-        M = cw.shape[0]
-        q = cw.reshape(M, self.num_steps, CHROMA_DIM)
+    def _next_ok(self) -> np.ndarray:
+        """next_ok[j]: la ventana j+1 del banco es la continuación real de la j
+        (misma obra, posición contigua en el corpus)."""
         N = self.bank_chroma.shape[0]
-        out = np.zeros((M, self.num_steps * ROLL_DIM), dtype=np.float32)
-        kk = max(1, min(self.k, N))
-        for i in range(M):
-            if q[i].sum() == 0:
-                continue                      # silencio → silencio
-            best = np.empty((12, N), dtype=np.float32)
-            for sft in range(12):
-                shifted = np.roll(self.bank_chroma, sft, axis=2)
-                d = ((shifted - q[i]) ** 2).sum(axis=(1, 2))
-                best[sft] = d + 0.01 * min(sft, 12 - sft)  # preferir poca transposición
-            flat = best.reshape(-1)
-            top = np.argpartition(flat, kk - 1)[:kk]
-            w = 1.0 / (flat[top] + 1e-3)
-            pick = top[self._rng.choice(kk, p=w / w.sum())]
-            sft, j = divmod(int(pick), N)
-            # chroma roll +sft equivale a transponer +sft semitonos
-            out[i] = _shift_notes(self.bank_roll[j].astype(np.float32), self.num_steps, sft)
+        ok = np.zeros(N, dtype=bool)
+        pos, grp = self.bank_pos, self.bank_group
+        if pos is not None and grp is not None and N > 1:
+            ok[:-1] = (grp[1:] == grp[:-1]) & (grp[:-1] >= 0) & (pos[1:] == pos[:-1] + 1)
+        return ok
+
+    def _top_candidates(self, qs: np.ndarray, P: int) -> np.ndarray:
+        """qs (M, steps, 12) → (M, P) índices planos (shift*N + j) de los P
+        candidatos con menor distancia de chroma, probando las 12 transposiciones."""
+        N = self.bank_chroma.shape[0]
+        Pe = min(P, N)
+        M = qs.shape[0]
+        Q = qs.reshape(M, -1).astype(np.float32)
+        qn = (Q ** 2).sum(axis=1)
+        ch = max(1, int(16_000_000 // max(N, 1)))          # filas por bloque (~64 MB)
+        cand_idx = np.empty((M, 12 * Pe), dtype=np.int64)
+        cand_val = np.empty((M, 12 * Pe), dtype=np.float32)
+        for sft in range(12):
+            Bs = np.roll(self.bank_chroma, sft, axis=2).reshape(N, -1)
+            bn = (Bs ** 2).sum(axis=1)
+            pen = 0.01 * min(sft, 12 - sft)                # preferir poca transposición
+            for a0 in range(0, M, ch):
+                D = qn[a0:a0 + ch, None] + bn[None, :] - 2.0 * (Q[a0:a0 + ch] @ Bs.T) + pen
+                if Pe < N:
+                    part = np.argpartition(D, Pe - 1, axis=1)[:, :Pe]
+                else:
+                    part = np.tile(np.arange(N), (D.shape[0], 1))
+                cand_idx[a0:a0 + ch, sft * Pe:(sft + 1) * Pe] = sft * N + part
+                cand_val[a0:a0 + ch, sft * Pe:(sft + 1) * Pe] = np.take_along_axis(D, part, axis=1)
+        sel = np.argpartition(cand_val, Pe - 1, axis=1)[:, :Pe]
+        return np.take_along_axis(cand_idx, sel, axis=1)
+
+    def _emission(self, idx: np.ndarray, q: np.ndarray) -> np.ndarray:
+        """Coste de chroma de los candidatos planos `idx` para la consulta q (steps, 12)."""
+        N = self.bank_chroma.shape[0]
+        sft, j = np.divmod(idx, N)
+        cols = (np.arange(CHROMA_DIM)[None, :] - sft[:, None]) % CHROMA_DIM   # = np.roll(+sft)
+        shifted = np.take_along_axis(self.bank_chroma[j], cols[:, None, :], axis=2)
+        d = ((shifted - q[None]) ** 2).sum(axis=(1, 2))
+        return d + 0.01 * np.minimum(sft, 12 - sft)
+
+    def _edges(self, idx: np.ndarray):
+        """Centroides (primer paso con notas, último paso con notas) de la
+        ventana ya transpuesta de cada candidato."""
+        N = self.bank_chroma.shape[0]
+        first = np.full(len(idx), np.nan)
+        last = np.full(len(idx), np.nan)
+        for i, c in enumerate(idx):
+            sft, j = divmod(int(c), N)
+            win = _shift_notes(self.bank_roll[j], self.num_steps, sft)
+            notes = win.reshape(self.num_steps, 2, N_NOTES)[:, 0, :] > 0
+            first[i], last[i] = _edge_centroids(notes)
+        return first, last
+
+    def _sample_path(self, pools, emis, lam: float, next_ok: np.ndarray) -> list:
+        """Muestrea una secuencia de candidatos (uno por ventana) con
+        p ∝ exp(-(Σ emisión + lam·Σ transición)/τ) mediante
+        forward-filtering / backward-sampling."""
+        T, tau, rng = len(pools), self.temperature, self._rng
+        N = self.bank_chroma.shape[0]
+
+        trans = []
+        if lam > 0 and T > 1:
+            edges = [self._edges(p) for p in pools]
+            for t in range(T - 1):
+                dc = np.abs(edges[t][1][:, None] - edges[t + 1][0][None, :]) / 12.0  # octavas
+                dc = np.minimum(np.nan_to_num(dc, nan=0.0), 1.5)                     # reposo: sin penalización
+                cont = next_ok[pools[t] % N][:, None] & (pools[t][:, None] + 1 == pools[t + 1][None, :])
+                dc[cont] = 0.0                                                       # continuación real
+                trans.append(lam * dc / tau)
+        else:
+            trans = [np.zeros((len(pools[t]), len(pools[t + 1]))) for t in range(T - 1)]
+
+        alpha = [-emis[0] / tau]
+        for t in range(1, T):
+            m = alpha[-1][:, None] - trans[t - 1]
+            mx = m.max(axis=0)
+            alpha.append(mx + np.log(np.exp(m - mx).sum(axis=0)) - emis[t] / tau)
+
+        def draw(logw):
+            p = np.exp(logw - logw.max())
+            return int(rng.choice(len(p), p=p / p.sum()))
+
+        pick = [0] * T
+        pick[T - 1] = draw(alpha[T - 1])
+        for t in range(T - 2, -1, -1):
+            pick[t] = draw(alpha[t] - trans[t][:, pick[t + 1]])
+        return [int(pools[t][pick[t]]) for t in range(T)]
+
+    def _retrieve_windows(self, cw: np.ndarray, continuity: float = 0.0) -> np.ndarray:
+        """cw (M, steps*12) → (M, steps*ROLL_DIM) con ventanas reales transpuestas.
+        continuity > 0: las ventanas contiguas no silenciosas se eligen JUNTAS
+        (secuencia), penalizando el salto de registro en la frontera y
+        favoreciendo trozos consecutivos reales del corpus. continuity = 0:
+        cada ventana se muestrea por separado."""
+        M = cw.shape[0]
+        S = self.num_steps
+        q = cw.reshape(M, S, CHROMA_DIM)
+        out = np.zeros((M, S * ROLL_DIM), dtype=np.float32)
+        N = self.bank_chroma.shape[0]
+        ids = np.flatnonzero(q.reshape(M, -1).sum(axis=1) > 0)    # silencio → silencio
+        if N == 0 or len(ids) == 0:
+            return out
+
+        lam = max(0.0, float(continuity))
+        P = max(1, min(self.k, N))
+        base = self._top_candidates(q[ids], P)
+        base_of = {int(w): base[r] for r, w in enumerate(ids)}
+        next_ok = self._next_ok()
+
+        # Tramos de ventanas consecutivas (el silencio corta la cadena)
+        if lam > 0:
+            runs, cur = [], [int(ids[0])]
+            for w in ids[1:]:
+                if int(w) == cur[-1] + 1:
+                    cur.append(int(w))
+                else:
+                    runs.append(cur); cur = [int(w)]
+            runs.append(cur)
+        else:
+            runs = [[int(w)] for w in ids]
+
+        cap = 3 * P
+        for run in runs:
+            pools, emis, prev = [], [], None
+            for w in run:
+                cand = base_of[w]
+                if lam > 0 and prev is not None:
+                    ok = next_ok[prev % N]
+                    cand = np.concatenate([cand, prev[ok] + 1])   # continuaciones reales
+                cand = np.unique(cand)
+                e = self._emission(cand, q[w])
+                if len(cand) > cap:                               # solo los mejores por chroma
+                    keep = np.argsort(e)[:cap]
+                    cand, e = cand[keep], e[keep]
+                pools.append(cand); emis.append(e); prev = cand
+            for w, c in zip(run, self._sample_path(pools, emis, lam, next_ok)):
+                sft, j = divmod(int(c), N)
+                # chroma roll +sft equivale a transponer +sft semitonos
+                out[w] = _shift_notes(self.bank_roll[j], S, sft)
         return out
 
-    def _gen_windows(self, cw: np.ndarray) -> np.ndarray:
+    def _gen_windows(self, cw: np.ndarray, continuity: float = 0.0) -> np.ndarray:
         if self.solver == 'retrieve':
-            return self._retrieve_windows(cw)
+            return self._retrieve_windows(cw, continuity)
         Xc = self.scaler_c.transform(cw)
         G = self.scaler_r.inverse_transform(self.G.predict(Xc))
         return np.clip(G, 0.0, 1.0)
 
     # ── Transformación ────────────────────────────────────────────────────────
 
-    def transform(self, roll: np.ndarray, intensity: float = 1.0) -> np.ndarray:
+    def transform(self, roll: np.ndarray, intensity: float = 1.0,
+                  continuity: float = 1.0) -> np.ndarray:
         """
         Aplica el estilo aprendido a un piano roll (T, ROLL_DIM).
         intensity: 0=original, 1=completamente transformado.
+        continuity: peso de la continuidad entre ventanas (solo retrieve; 0=independientes).
         (retrieve: probabilidad por ventana de sustituir la original;
          ridge/knn: mezcla lineal de la predicción con la original.)
         """
@@ -551,7 +742,7 @@ class ChordGANModel:
         if rw.shape[0] == 0:
             return roll
         self._rng = np.random.RandomState(int(np.random.randint(0, 2**31 - 1)))
-        G_pred = self._gen_windows(cw)
+        G_pred = self._gen_windows(cw, continuity)
 
         if self.solver == 'retrieve':
             use = self._rng.rand(rw.shape[0]) < intensity
@@ -616,12 +807,15 @@ class ChordGANModel:
         print(f"  Modelo guardado: {path}")
 
     @staticmethod
-    def load(path: str) -> 'ChordGANModel':
+    def load(path: str) -> 'ChordStyleModel':
         with open(path, 'rb') as f:
             model = pickle.load(f)
-        if not isinstance(model, ChordGANModel):
-            raise ValueError(f"{path} no contiene un ChordGANModel válido.")
+        if not isinstance(model, ChordStyleModel):
+            raise ValueError(f"{path} no contiene un modelo válido.")
         return model
+
+
+ChordGANModel = ChordStyleModel   # alias: los .pkl antiguos referencian este nombre
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -630,7 +824,8 @@ class ChordGANModel:
 
 def cmd_train(args):
     print("═" * 65)
-    print("  CHORDGAN v1.1 — TRAIN")
+    print("  CHORDGAN v1.2 — TRAIN")
+    print("  recuperación de estilo condicionada por chroma (no es una GAN)")
     print("═" * 65)
     print(f"  Corpus       : {args.corpus}")
     print(f"  Modelo       : {args.model}")
@@ -641,6 +836,8 @@ def cmd_train(args):
 
 
     print(f"  Semilla      : {args.seed}")
+    if args.lambda_cycle != 10.0 or args.iters != 50:
+        print("  AVISO: --lambda-cycle e --iters están obsoletos y no tienen efecto.")
     print()
 
     np.random.seed(args.seed)
@@ -657,7 +854,7 @@ def cmd_train(args):
         sys.exit(1)
 
     print(f"\n[2/3] Entrenando modelo (solver={args.solver})…")
-    model = ChordGANModel(
+    model = ChordStyleModel(
         solver       = args.solver,
         alpha        = args.alpha,
         k            = args.k,
@@ -673,7 +870,7 @@ def cmd_train(args):
     val_files = set(rng_.permutation(n_files)[:max(1, n_files // 5)].tolist()) if n_files >= 5 else set()
     is_val = np.isin(groups, list(val_files)) if val_files else np.zeros(len(groups), bool)
     model.n_train_wins = int((~is_val).sum())
-    model.fit(X_roll[~is_val], X_chroma[~is_val], verbose=args.verbose)
+    model.fit(X_roll[~is_val], X_chroma[~is_val], verbose=args.verbose, groups=groups[~is_val])
     if is_val.any():
         rep = model.evaluate(X_roll[is_val], X_chroma[is_val])
         if rep:
@@ -711,7 +908,8 @@ def cmd_train(args):
 
 def cmd_transfer(args):
     print("═" * 65)
-    print("  CHORDGAN v1.1 — TRANSFER")
+    print("  CHORDGAN v1.2 — TRANSFER")
+    print("  recuperación de estilo condicionada por chroma (no es una GAN)")
     print("═" * 65)
     print(f"  Entrada    : {args.input}")
     print(f"  Modelo     : {args.model}")
@@ -720,6 +918,7 @@ def cmd_transfer(args):
     print(f"  BPM        : {args.bpm}")
     print(f"  Programa   : {args.program} (GM)")
     print(f"  Umbral     : {args.threshold}")
+    print(f"  Continuidad: {args.continuity}")
     print()
 
     np.random.seed(args.seed)
@@ -730,7 +929,7 @@ def cmd_transfer(args):
         sys.exit(1)
 
     print("[1/3] Cargando modelo…")
-    model = ChordGANModel.load(args.model)
+    model = ChordStyleModel.load(args.model)
     print(f"  Corpus origen : {model.corpus_name}")
     print(f"  Steps/ventana : {model.num_steps}")
     print(f"  Ventanas entrenamiento: {model.n_train_wins}")
@@ -754,12 +953,21 @@ def cmd_transfer(args):
 
     # Transformar
     print("\n[3/3] Aplicando transferencia de estilo…")
-    out_roll = model.transform(roll, intensity=args.intensity)
+    out_roll = model.transform(roll, intensity=args.intensity,
+                               continuity=args.continuity)
 
     roll_to_midi(out_roll, args.output,
                  bpm=args.bpm,
                  program=args.program,
                  threshold=args.threshold)
+
+    # Diagnóstico de continuidad (salto de registro en las fronteras de ventana)
+    bj_in  = boundary_jump(roll, model.num_steps)
+    bj_out = boundary_jump(out_roll, model.num_steps, args.threshold)
+    print(f"  Salto medio en fronteras de ventana: entrada {bj_in:.2f} st  →  salida {bj_out:.2f} st")
+    if model.solver == 'retrieve' and getattr(model, 'bank_pos', None) is None:
+        print("  AVISO: modelo entrenado con v1.1 (sin posiciones de obra): la continuidad")
+        print("         solo usa el coste de frontera. Reentrena para trozos consecutivos reales.")
 
     # Estadísticas de salida
     if args.verbose:
@@ -813,7 +1021,8 @@ def _analyze_roll(roll: np.ndarray, label: str, plot: bool) -> dict:
 
 def cmd_analyze(args):
     print("═" * 65)
-    print("  CHORDGAN v1.1 — ANALYZE")
+    print("  CHORDGAN v1.2 — ANALYZE")
+    print("  recuperación de estilo condicionada por chroma (no es una GAN)")
     print("═" * 65)
     print(f"  Entrada: {args.input}")
     print()
@@ -874,7 +1083,8 @@ def cmd_analyze(args):
 
 def cmd_info(args):
     print("═" * 65)
-    print("  CHORDGAN v1.1 — INFO")
+    print("  CHORDGAN v1.2 — INFO")
+    print("  recuperación de estilo condicionada por chroma (no es una GAN)")
     print("═" * 65)
 
     if not os.path.isfile(args.model):
@@ -882,7 +1092,7 @@ def cmd_info(args):
         sys.exit(1)
 
     try:
-        model = ChordGANModel.load(args.model)
+        model = ChordStyleModel.load(args.model)
     except Exception as e:
         print(f"ERROR cargando modelo: {e}")
         sys.exit(1)
@@ -894,7 +1104,11 @@ def cmd_info(args):
     print(f"  Steps/ventana    : {model.num_steps}")
     print(f"  Solver           : {model.solver}")
     print(f"  Alpha (Ridge)    : {model.alpha}")
-    print(f"  K (KNN)          : {model.k}")
+    print(f"  K (candidatos/KNN): {model.k}")
+    if model.solver == 'retrieve' and model.bank_roll is not None:
+        has_pos = getattr(model, 'bank_pos', None) is not None
+        print(f"  Banco de ventanas: {model.bank_roll.shape[0]}  "
+              f"(continuación real: {'sí' if has_pos else 'no — modelo v1.1, reentrenar'})")
     if getattr(model, 'eval_report', None):
         r = model.eval_report
         print(f"  Armonía conservada (cos chroma, obras no vistas): {r['chroma_cos']:.3f}  (azar {r['chroma_cos_random_baseline']:.3f})")
@@ -920,7 +1134,8 @@ def main():
         prog='chordgan',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=textwrap.dedent("""\
-            CHORDGAN v1.1 — Transferencia de estilo MIDI condicionada por chroma
+            CHORDGAN v1.2 — Transferencia de estilo MIDI por recuperación, condicionada por chroma
+            (inspirado en ChordGAN; NO es una GAN)
 
             Flujo típico:
               1. analyze   — explorar el corpus antes de entrenar
@@ -945,7 +1160,7 @@ def main():
     p.add_argument('--alpha',         type=float, default=1.0, metavar='F',
                    help='Regularización Ridge [default: 1.0]')
     p.add_argument('--k',             type=int,   default=5,   metavar='N',
-                   help='Candidatos (retrieve) / vecinos (knn) [default: 5]')
+                   help='Candidatos por ventana (retrieve) / vecinos (knn) [default: 5]')
     p.add_argument('--lambda-cycle',  type=float, default=10.0, metavar='F',
                    help='OBSOLETO: sin efecto desde v1.1 [default: 10.0]')
     p.add_argument('--iters',         type=int,   default=50,  metavar='N',
@@ -970,6 +1185,9 @@ def main():
                    help='Programa GM del instrumento [default: 0 = piano]')
     p.add_argument('--threshold',     type=float, default=0.35, metavar='F',
                    help='Umbral de activación del roll [default: 0.35]')
+    p.add_argument('--continuity',    type=float, default=1.0, metavar='F',
+                   help='Peso de la continuidad entre ventanas, solo retrieve '
+                        '(0 = ventanas independientes) [default: 1.0]')
     p.add_argument('--seed',          type=int,   default=42,  metavar='N')
     p.add_argument('--verbose',       action='store_true')
     p.set_defaults(func=cmd_transfer)
