@@ -1,72 +1,71 @@
 #!/usr/bin/env python3
 """
-harmonic_gnn_analyzer.py — Harmonic Gnn Analyzer: análisis armónico por grafo
-de notas (simultaneidad + sucesión)
-(versión 1.1).
+harmonic_gnn_analyzer.py — análisis armónico compás a compás con croma
+ponderado por duración, grafo de notas (simultaneidad + sucesión) y
+clasificación estructural/ornamental por conducción de voces
+(versión 1.2).
 
-AVISO DE ALCANCE (v1.1): a pesar del nombre, NO es una red neuronal entrenada.
-Es un "message passing" SIN parámetros aprendidos (transformación identidad,
-pesos fijos w_self/w_simul/w_succ): en la práctica un suavizado del croma sobre
-un grafo de notas. Su utilidad real se mide con «selftest» (piezas sintéticas
-con acordes conocidos), no se presupone. Para una GNN entrenada con etiquetas
-ver chord_analyst.py. El nombre del fichero se conserva por compatibilidad.
+QUÉ ES Y QUÉ NO ES (medido, no presupuesto)
+────────────────────────────────────────────────────────────────────────────
+NO es una red neuronal entrenada y el paso de mensajes NO mejora el análisis.
+El nombre del fichero se conserva solo por compatibilidad con el resto de la
+suite (schenkerian_reducer.py, suite_index.py).
 
-RESULTADO DEL SELFTEST (piezas sintéticas I-vi-IV-V…, 40 por condición): el
-croma PLANO ponderado por duración iguala o supera a la propagación en todas
-las texturas probadas (p.ej. arpegio con 55 % de adornos: 0.72 plano vs 0.59 con
-2 capas); por eso --layers vale 0 por defecto. Lo que sí aportaba valor real era
-ponderar por duración (la fundamental larga pesa más que una corchea de adorno).
-Limitación: el benchmark es sintético y favorable al bajo largo; no equivale a
-una evaluación con anotaciones humanas.
+Resultado de «selftest» (piezas sintéticas I-vi-IV-V…, exactitud de la
+fundamental por compás; cifras de referencia con --pieces 40 --seed 0):
+
+  textura  adornos  sin_dur  plano  propagado(2)  refinado
+  block      0.55    0.85    1.00      0.94         1.00
+  arpeggio   0.30    0.83    0.90      0.78         0.90
+  arpeggio   0.55    0.57    0.71      0.57         0.71
+  («sin_dur» = croma plano sin ponderar por duración; «plano» = default.)
+
+  · Lo que aporta valor: ponderar por duración (la fundamental larga pesa
+    más que una corchea de adorno). NO necesita grafo.
+  · La propagación (--layers > 0) EMPEORA en toda textura con adornos: es un
+    suavizado lineal sin parámetros; sumada por compás equivale a reponderar
+    las notas por su grado y a filtrar croma entre compases contiguos.
+  · --refine (descarte de ornamentos por conducción de voces) iguala al plano
+    en exactitud de fundamental: no mejora esta métrica en este benchmark.
+  · Lo que sí hace el grafo: las aristas de SUCESIÓN dan la conducción de
+    voces (nota anterior/siguiente por pista) con la que classify-notes
+    etiqueta paso/bordadura/apoyatura/anticipación (precisión ~0.9-1.0,
+    recall ~0.3-0.45 en el selftest). Las aristas de SIMULTANEIDAD solo se
+    usan para propagar (--layers > 0) y para exportar el grafo.
+  · Limitación: benchmark sintético y favorable al bajo largo; no equivale a
+    una evaluación con anotaciones humanas.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
-Complementa a harmonic_analyzer.py. Ese analiza compás a compás con
-plantillas de acordes sobre un histograma de alturas "plano" (una sola
-secuencia lineal). Esta herramienta, en cambio, modela la pieza como un
-GRAFO DE NOTAS con dos tipos de arista — como describe la Parte III.10
-de la teoría de GNNs aplicada a música:
+Complementa a harmonic_analyzer.py. Pipeline por defecto (--layers 0):
+croma por compás ponderado por duración -> plantilla de acorde -> numeral
+romano. Sobre ese resultado, classify-notes etiqueta CADA NOTA como
+"estructural" (nota del acorde), "ornamental" (no-acorde CON evidencia
+melódica: paso, bordadura, apoyatura, anticipación, deducida de la conducción
+de voces —vecinos de sucesión y posición métrica—, no de pertenecer al acorde)
+o "no-acorde" (fuera del acorde sin evidencia de adorno).
 
-  · arista de SIMULTANEIDAD — dos notas suenan a la vez (verticalidad,
-    "esto es un acorde")
-  · arista de SUCESIÓN       — una nota sigue a otra en la misma voz
-    (horizontalidad, "esto es una línea melódica")
-
-Un histograma plano por compás no distingue "cuatro notas simultáneas
-= un acorde" de "cuatro notas en sucesión rápida = un arpegio o una
-floritura melódica que pasa por esas alturas sin ser ellas el acorde".
-El grafo sí: al propagar información entre vecinos (varias rondas de
-"message passing", igual que una capa de convolución de grafo) el
-contexto armónico de cada nota emerge de mezclar lo que sueña con ella
-Y lo que la rodea en el tiempo, no solo lo que cae dentro de una ventana
-temporal arbitraria.
-
-Efecto buscado: mejor desambiguación de compases con notas de adorno,
-arpegios o texturas no-en-bloque (comprobar con «selftest»), y clasificar
-CADA NOTA como "estructural" (nota del acorde), "ornamental" (no-acorde CON
-evidencia melódica: paso, bordadura, apoyatura, anticipación) o "no-acorde"
-(fuera del acorde pero sin evidencia de adorno). La clasificación ya NO es
-circular: el tipo de adorno sale de la conducción de voces (vecinos de
-sucesión y posición métrica), no de si la nota pertenece al acorde que se
-dedujo de esas mismas notas. --refine recalcula el acorde de cada compás
-excluyendo las notas ornamentales.
+El grafo de notas (simultaneidad + sucesión) y la propagación se conservan
+como EXPERIMENTO (--layers K, modo «compare»), no como ventaja demostrada.
+Para una GNN entrenada con etiquetas ver chord_analyst.py.
 
 COMO MÓDULO:
   from harmonic_gnn_analyzer import (
       extract_notes, build_graph, propagate, analyze_harmony_gnn,
-      classify_notes,
+      classify_notes_voiceleading, refine_analysis,
   )
+  (classify_notes, la versión circular, queda DEPRECADA: no usar.)
 
 ────────────────────────────────────────────────────────────────────────────
 Modos de uso
 ────────────────────────────────────────────────────────────────────────────
     selftest         — valida contra piezas sintéticas de acordes conocidos:
-                       exactitud de baseline vs. propagación vs. refinado
+                       sin_dur vs. plano (baseline) vs. propagación vs. refinado
     graph           — construye el grafo de notas y lo exporta (JSON)
-    analyze          — análisis armónico compás a compás vía GNN
+    analyze          — análisis armónico compás a compás (croma plano por duración)
     classify-notes   — nota a nota: estructural vs. ornamental
-    compare          — GNN (con contexto) vs. baseline (solo el compás)
+    compare          — croma plano vs. propagación en grafo (experimental)
 
   PIPELINE (analyze):
   [1] NOTAS        — extrae notas del MIDI (pitch, inicio/fin en tiempos)
@@ -123,7 +122,7 @@ midi            file  io=in ext=mid required  # Fichero MIDI de entrada
 --key           str    # Fuerza la tonalidad (p.ej. Cmaj, Am, F#min)
 --beats-per-bar float default=4.0 unit=tiempos
 --window        int   default=1  # Compases por ventana de análisis
---layers        int   default=0  # Rondas de propagación (0 = croma plano ponderado por duración)
+--layers        int   default=0  # Rondas de propagación experimental (0 = croma plano ponderado por duración)
 --w-self        float default=0.34
 --w-simul       float default=0.44
 --w-succ        float default=0.22
@@ -248,10 +247,6 @@ class Note:
     def pc(self) -> int:
         return self.pitch % 12
 
-    @property
-    def bar(self) -> int:
-        return None  # se asigna externamente según beats_per_bar
-
 
 @dataclass
 class Graph:
@@ -301,9 +296,10 @@ def extract_notes(path: str, track_filter: Optional[int] = None) -> list:
 #  [2] Construcción del grafo
 # ─────────────────────────────────────────────────────────────────────────
 
-def build_graph(notes: list) -> Graph:
+def build_graph(notes: list, simul: bool = True) -> Graph:
     """Construye dos tipos de arista:
-      - SIMULTANEIDAD: notas cuyos intervalos [start, end) se solapan
+      - SIMULTANEIDAD (solo si simul=True; solo la consumen propagate() y la
+        exportación del grafo, así que con --layers 0 se omite el coste O(n²)): notas cuyos intervalos [start, end) se solapan
         (peso = fracción de solape respecto a la nota más corta)
       - SUCESIÓN: dentro de cada pista, cada nota conecta con la siguiente
         nota (por tiempo de inicio) de esa misma pista (peso = 1, decayendo
@@ -314,7 +310,7 @@ def build_graph(notes: list) -> Graph:
 
     # --- simultaneidad: barrido por eventos (mucho más rápido que O(n^2) puro
     #     para MIDIs largos, pero para piezas de tutorial n^2 ya es instantáneo)
-    for i in range(n):
+    for i in range(n if simul else 0):
         ni = notes[i]
         for j in range(i + 1, n):
             nj = notes[j]
@@ -361,15 +357,15 @@ def _row_normalize(A: np.ndarray) -> np.ndarray:
 
 def propagate(g: Graph, layers: int = 2, w_self: float = 0.34,
               w_simul: float = 0.44, w_succ: float = 0.22) -> np.ndarray:
-    """Cada nota-nodo empieza como un one-hot de su clase de altura (croma,
-    12-dim) ponderado por su duración. En cada ronda, el vector de cada nodo
-    se mezcla con el promedio (normalizado por grado) de sus vecinos de
-    simultaneidad y de sucesión, más su propio vector — exactamente el
-    mismo patrón de la CapaGNN de la Parte III.10: transformar + agregar por
-    tipo de arista + combinar. Aquí la 'transformación' es la identidad
-    (se mantiene en la base de croma para que el resultado siga siendo
-    interpretable como distribución de alturas), y lo que aporta valor es
-    la agregación estructurada por tipo de arista.
+    """EXPERIMENTAL: suavizado lineal del croma sobre el grafo (sin parámetros
+    aprendidos, sin no-linealidad). Cada nota-nodo empieza como un one-hot de
+    su clase de altura (12-dim); la duración NO se conserva aquí (la
+    renormalización por fila la anula) y se aplica después, en
+    aggregate_chroma(). En cada ronda el vector se mezcla con el promedio
+    (normalizado por grado) de sus vecinos de simultaneidad y de sucesión.
+    Al ser lineal, el croma agregado por compás es una reponderación de las
+    notas más fuga entre compases; en el selftest EMPEORA el croma plano.
+    Con layers=0 devuelve el one-hot sin tocar (línea base).
     """
     n = len(g.notes)
     H = np.zeros((n, 12), dtype=np.float64)
@@ -522,11 +518,15 @@ def aggregate_chroma(H: np.ndarray, idxs: list, w: Optional[np.ndarray] = None) 
 # ─────────────────────────────────────────────────────────────────────────
 
 def analyze_harmony_gnn(notes: list, g: Graph, H: np.ndarray, beats_per_bar: float,
-                         window: int, key_arg: Optional[str] = None) -> dict:
+                         window: int, key_arg: Optional[str] = None,
+                         use_duration: bool = True) -> dict:
+    """use_duration=False desactiva la ponderación por duración (solo para
+    medir su aportación en el selftest; en uso normal debe ser True)."""
     if not notes:
         return {"key": None, "bars": []}
 
-    dur_w = np.array([n.dur for n in notes], dtype=float)
+    dur_w = (np.array([n.dur for n in notes], dtype=float) if use_duration
+             else np.ones(len(notes)))
     global_chroma = aggregate_chroma(H, list(range(len(notes))), dur_w)
     if key_arg:
         key_root, key_mode, key_label = parse_key_arg(key_arg)
@@ -569,7 +569,9 @@ def baseline_bar_chroma(notes: list, beats_per_bar: float, window: int) -> list:
 
 
 def classify_notes(notes: list, analysis: dict, H: np.ndarray, beats_per_bar: float) -> list:
-    """Nota a nota: ¿su clase de altura pertenece al acorde detectado en el
+    """DEPRECADA (circular: juzga cada nota contra el acorde deducido de esas
+    mismas notas). Usar classify_notes_voiceleading().
+    Nota a nota: ¿su clase de altura pertenece al acorde detectado en el
     compás donde suena? Si sí -> 'estructural'; si no -> 'ornamental'
     (nota de paso / bordadura / apoyatura / anticipación...). Además reporta
     la 'sorpresa' de la nota respecto a su propio vecindario en el grafo
@@ -789,7 +791,7 @@ def run_selftest(n_pieces: int = 40, seed: int = 0, quiet: bool = False) -> dict
     for texture in ("block", "arpeggio"):
         for n_orn in (0.0, 0.3, 0.55):
             key = (texture, n_orn)
-            acc = {"baseline": [0, 0], "propagado": [0, 0], "refinado": [0, 0]}
+            acc = {"sin_dur": [0, 0], "baseline": [0, 0], "propagado": [0, 0], "refinado": [0, 0]}
             tp = fp = fn = 0
             for _ in range(n_pieces):
                 notes, truth, orn_truth = _synth_piece(rng, n_orn, texture)
@@ -800,6 +802,8 @@ def run_selftest(n_pieces: int = 40, seed: int = 0, quiet: bool = False) -> dict
                 }
                 base_an = analyze_harmony_gnn(notes, g, variants["baseline"], 4.0, 1, "Cmaj")
                 variants_an = {
+                    "sin_dur": analyze_harmony_gnn(notes, g, variants["baseline"], 4.0, 1,
+                                                   "Cmaj", use_duration=False),
                     "baseline": base_an,
                     "propagado": analyze_harmony_gnn(notes, g, variants["propagado"], 4.0, 1, "Cmaj"),
                 }
@@ -822,17 +826,17 @@ def run_selftest(n_pieces: int = 40, seed: int = 0, quiet: bool = False) -> dict
             }
     if not quiet:
         _hr("SELFTEST: exactitud de la fundamental por compás (piezas sintéticas)")
-        print(f"{'textura':<9}{'adornos':>8}  {'baseline':>9} {'propagado':>10} "
+        print(f"{'textura':<9}{'adornos':>8}  {'sin_dur':>8} {'baseline':>9} {'propagado':>10} "
               f"{'refinado':>9}   {'orn.prec':>8} {'orn.rec':>8}")
         for (texture, n_orn), r in conds.items():
             pr = r["orn_precision"]; rc = r["orn_recall"]
-            print(f"{texture:<9}{n_orn:>8.2f}  {r['root_acc']['baseline']:>9.2f} "
+            print(f"{texture:<9}{n_orn:>8.2f}  {r['root_acc']['sin_dur']:>8.2f} {r['root_acc']['baseline']:>9.2f} "
                   f"{r['root_acc']['propagado']:>10.2f} {r['root_acc']['refinado']:>9.2f}"
                   f"   {('—' if pr is None else f'{pr:.2f}'):>8} "
                   f"{('—' if rc is None else f'{rc:.2f}'):>8}")
-        print(_C.wrap("Lectura: si «propagado» no supera a «baseline», el paso de "
-                       "mensajes no aporta en esa textura; «refinado» usa la "
-                       "conducción de voces y es el que se espera que ayude.", _C.DIM))
+        print(_C.wrap("Lectura: «sin_dur» -> «baseline» mide lo que aporta ponderar por "
+                       "duración; si «propagado» o «refinado» no superan a «baseline», "
+                       "el grafo no aporta en esa textura (hasta ahora no lo hace).", _C.DIM))
     return conds
 
 
@@ -847,7 +851,7 @@ def _hr(title, width=70):
 def print_analyze(analysis: dict, explain: bool, max_bars: int):
     key_label = analysis["key"]
     print(_C.wrap(f"Tonalidad estimada: {key_label}", _C.BOLD))
-    _hr("ANÁLISIS ARMÓNICO (GNN de grafo de notas)")
+    _hr("ANÁLISIS ARMÓNICO (croma ponderado por duración)")
     print(f"{'compás':>8}  {'acorde':<8} {'numeral':<12} {'func':<5} {'conf.':>6}  notas")
     for b in analysis["bars"][:max_bars]:
         rango = f"{b['bar_start']}" if b["bar_end"] - b["bar_start"] == 1 else f"{b['bar_start']}-{b['bar_end']-1}"
@@ -881,8 +885,8 @@ def print_classify(rows: list, explain: bool, max_bars: int):
 
 
 def print_compare(base_rows: list, gnn_rows: list, only_changed: bool):
-    _hr("COMPARACIÓN: baseline (solo compás) vs. GNN (con contexto de grafo)")
-    print(f"{'compás':>8}  {'baseline':<10} {'GNN':<10}  {'¿coincide?':<10}")
+    _hr("COMPARACIÓN: croma plano vs. propagación en grafo (experimental)")
+    print(f"{'compás':>8}  {'plano':<10} {'propag.':<10}  {'¿coincide?':<10}")
     n_diff = 0
     for a, b in zip(base_rows, gnn_rows):
         same = a["chord"] == b["chord"]
@@ -899,8 +903,8 @@ def print_compare(base_rows: list, gnn_rows: list, only_changed: bool):
           f"({(100*n_diff/total) if total else 0:.1f}%)")
     if n_diff:
         print(_C.wrap("En esos compases la propagación cambió la decisión respecto al croma "
-                       "plano. Cambiar no es mejorar: en «selftest» la propagación no "
-                       "superó al croma plano ponderado por duración.",
+                       "plano. Cambiar no es mejorar: en «selftest» la propagación "
+                       "empeoró al croma plano ponderado por duración.",
                        _C.DIM))
 
 
@@ -914,15 +918,15 @@ def _common_args(p):
     p.add_argument("--beats-per-bar", type=float, default=4.0)
     p.add_argument("--window", type=int, default=1, help="Compases por ventana de análisis")
     p.add_argument("--layers", type=int, default=0,
-                   help="Rondas de propagación en el grafo (default 0: en el selftest "
-                        "la propagación no mejoró el croma plano ponderado por duración)")
+                   help="Rondas de propagación EXPERIMENTAL (default 0: en el selftest "
+                        "empeora al croma plano ponderado por duración)")
     p.add_argument("--w-self", type=float, default=0.34)
     p.add_argument("--w-simul", type=float, default=0.44)
     p.add_argument("--w-succ", type=float, default=0.22)
     p.add_argument("--track", type=int, default=None)
     p.add_argument("--refine", action="store_true",
                    help="Recalcula el acorde excluyendo notas ornamentales "
-                        "(conducción de voces)")
+                        "(conducción de voces; en el selftest iguala al plano, no lo mejora)")
     p.add_argument("--explain", action="store_true")
     p.add_argument("--json", default=None)
     p.add_argument("--max-bars", type=int, default=64)
@@ -959,7 +963,7 @@ def cmd_analyze(args):
     if not notes:
         print(_C.wrap("No se encontraron notas en el MIDI.", _C.WARN))
         return
-    g = build_graph(notes)
+    g = build_graph(notes, simul=args.layers > 0)
     H = propagate(g, args.layers, args.w_self, args.w_simul, args.w_succ)
     analysis = analyze_harmony_gnn(notes, g, H, args.beats_per_bar, args.window, args.key)
     if getattr(args, "refine", False):
@@ -979,7 +983,7 @@ def cmd_classify_notes(args):
     if not notes:
         print(_C.wrap("No se encontraron notas en el MIDI.", _C.WARN))
         return
-    g = build_graph(notes)
+    g = build_graph(notes, simul=args.layers > 0)
     H = propagate(g, args.layers, args.w_self, args.w_simul, args.w_succ)
     analysis = analyze_harmony_gnn(notes, g, H, args.beats_per_bar, args.window, args.key)
     if getattr(args, "refine", False):
@@ -1031,7 +1035,7 @@ def cmd_selftest(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="harmonic_gnn_analyzer.py",
-        description="Análisis armónico por grafo de notas (simultaneidad + sucesión)",
+        description="Análisis armónico (croma ponderado por duración) + grafo de notas experimental",
     )
     sub = parser.add_subparsers(dest="mode", required=True)
 
@@ -1040,7 +1044,7 @@ def main(argv=None):
     p_graph.add_argument("--export-graph", default=None)
     p_graph.set_defaults(func=cmd_graph)
 
-    p_analyze = sub.add_parser("analyze", help="Análisis armónico compás a compás vía GNN")
+    p_analyze = sub.add_parser("analyze", help="Análisis armónico compás a compás (croma plano ponderado por duración)")
     _common_args(p_analyze)
     p_analyze.set_defaults(func=cmd_analyze)
 
@@ -1048,7 +1052,7 @@ def main(argv=None):
     _common_args(p_classify)
     p_classify.set_defaults(func=cmd_classify_notes)
 
-    p_compare = sub.add_parser("compare", help="GNN (con contexto) vs. baseline (solo el compás)")
+    p_compare = sub.add_parser("compare", help="Croma plano vs. propagación en grafo (experimental; --layers 2)")
     _common_args(p_compare)
     p_compare.add_argument("--only-changed", action="store_true")
     p_compare.set_defaults(layers=2)

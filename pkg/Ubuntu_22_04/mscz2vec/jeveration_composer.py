@@ -1,17 +1,36 @@
 #!/usr/bin/env python3
 r"""
-jeveration_composer.py — Composición end-to-end multi-rol EN UN PASO por compás
-mediante la técnica de Jeveration (MIDI → MIDI, requiere PyTorch)
-(versión 1: sustituye la difusión de diffusion_composer.py v4 por generación
-de un solo forward sobre códigos discretos; mantiene sus subcomandos, su
-formato de datos y la mayor parte de sus opciones).
+jeveration_composer.py — Composición multi-rol EN UN PASO por compás, ADAPTACIÓN de
+la receta de Jeveration al dominio musical (MIDI → MIDI, requiere PyTorch).
+NO es una reproducción del paper: ver «Diferencias respecto al paper».
+Sustituye la difusión de diffusion_composer.py v4 por generación de un solo
+forward sobre códigos discretos; mantiene sus subcomandos, su formato de datos
+y la mayor parte de sus opciones. Este fichero unifica las antiguas v1 y v2.
+
+────────────────────────────────────────────────────────────────────────────
+Historial (la antigua v1 queda absorbida; --contrast-weight 0 reproduce su pérdida)
+────────────────────────────────────────────────────────────────────────────
+  • Nuevo: --theta-train adapter. Aproxima la estructura del paper (backbone
+    congelado + adaptadores): en la fase decision solo se entrena la entrada
+    ξ y las cabezas de θ; el tronco transformer queda congelado en φ.
+  • Fase masked: pérdida contrastiva (InfoNCE) sobre z_style. Dos fragmentos
+    sin solapamiento de la misma obra se acercan; los de otras obras se alejan.
+    El mejor modelo se sigue eligiendo por la CE. --contrast-weight 0 la anula.
+  • Validación separada por fichero en las tres fases (antes, por ventanas
+    solapadas). Las métricas de val no son comparables con las de la v1.
+  • inspect --what style: recuperación por obra frente a una línea base.
+  • Misma arquitectura y mismos .npz. Para reutilizar un tokenizador de la v1,
+    copia model_config.json y tokenizer_best.pt a un --model-dir NUEVO y
+    entrena --phase masked y después --phase decision.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
-Jeveration (Liu, Li, Zhang, Wang; arXiv 2611.24738) genera una imagen como una
-única decisión conjunta sobre códigos discretos, sin muestreo secuencial. Aquí
-la «imagen» es el piano roll multi-rol de UN compás:
+Jeveration (Liu, Li, Zhang, Wang; arXiv 2611.24738, nov. 2026) genera una
+imagen como una única decisión conjunta sobre códigos discretos, sin muestreo
+secuencial, a partir de un VLM congelado (Qwen3.5-4B) y un estado aleatorio
+compartido ξ. Aquí se adapta la receta; la «imagen» es el piano roll
+multi-rol de UN compás:
 
   1. Tokenizador VQ (fase «tokenizer»). Una red convolucional convierte el
      compás (roles × ticks × pitch) en N códigos de un codebook (por defecto
@@ -34,10 +53,20 @@ la «imagen» es el piano roll multi-rol de UN compás:
   decoder del tokenizador. El contexto de cada compás son los códigos de los C
   anteriores, que se realimentan directamente.
 
-Lo que NO se traslada del paper: el VLM congelado (Qwen3.5-4B). No existe un VLM
-preentrenado en música, así que θ, φ y ψ son transformers pequeños entrenados
-desde cero (--d-model, --layers, --heads), y la cabeza de imagen de 8 capas se
-sustituye por las dos ramas lineales del paper (codebook + «wide»).
+Diferencias respecto al paper (leer antes de citar este código como «Jeveration»):
+  • Falta el VLM congelado, que aporta el prior semántico preentrenado. No hay
+    un equivalente musical, así que θ, φ y ψ son transformers pequeños entrenados
+    desde cero con el mismo corpus (--d-model, --layers, --heads).
+  • Por tanto la coordinación entre posiciones NO viene de un prior externo:
+    viene de ξ (que sí es el mecanismo del paper) y de destilar φ (un MaskGIT
+    propio) en θ. Es destilación de un modelo enmascarado a un paso, no
+    reutilización de conocimiento ajeno. φ aprende del mismo corpus que θ, así
+    que θ no puede superar a φ; φ es su techo.
+  • --theta-train adapter acerca la estructura al paper (tronco congelado, solo
+    ξ-entrada y cabezas entrenables), pero el tronco congelado sigue siendo φ,
+    no un modelo preentrenado aparte.
+  • La cabeza de imagen de 8 capas se sustituye por las dos ramas lineales del
+    paper (codebook + «wide»).
 
 Respecto a diffusion_composer.py v4:
   • Mismos subcomandos (prepare, train, encode, compose, transfer, style-corpus,
@@ -145,6 +174,11 @@ Opciones
     --decision-lr F (5e-6)  --correction-frac F (0.25)  --correction-weight F (1.0)
     --correction-samples F (0.5)  --correction-rounds N (4)  --cfg-scale F (3.0)
     --seed N   --phase   --tokenizer-epochs N   --decision-epochs N
+    --theta-train full|adapter   adapter: tronco de θ congelado (= φ); solo se
+                       entrenan la entrada ξ y las cabezas. Pruébese con un
+                       --decision-lr mayor (p. ej. 1e-4).
+    --contrast-weight F (0.1)  --contrast-temp F (0.1)  --contrast-min-gap N
+                       Contraste de estilo (fase masked). Mejor --batch-size ≥ 64.
   compose
     --sampler jeveration|maskgit   --candidates N   --cfg-scale F   --seed N
     --steps N (--ddim-steps)   --checkpoint best|last
@@ -200,11 +234,15 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --context-dropout   float default=0.2  # Prob. de ocultar el contexto en la fase masked, para poder usar CFG (default: 0.2)
 --rho               float default=0.6  # Prob. de enmascarar cada posición del estado aleatorio ξ (default: 0.6)
 --sigma             float default=0.1  # Ruido gaussiano sobre ξ (default: 0.1)
+--theta-train       enum  values=full|adapter default=full  # Fase decision: full entrena todo θ; adapter congela el tronco de θ (= φ) y entrena solo la entrada ξ y las cabezas
 --correction-frac   float default=0.25  # Fracción final de la fase decision con corrección guiada (default: 0.25)
 --correction-weight float default=1.0  # λ de la pérdida de corrección (default: 1.0)
 --correction-samples float default=0.5  # Fracción del batch que recibe corrección (default: 0.5)
 --correction-rounds int   default=4  # Rondas con que φ completa las posiciones de baja confianza (default: 4)
 --cfg-scale         float default=3.0  # Guía sin clasificador de φ en la corrección (default: 3.0, como el paper)
+--contrast-weight   float default=0.1 min=0  # λ de la pérdida contrastiva de z_style (fase masked); 0 = sin ella
+--contrast-temp     float default=0.1  # Temperatura de la pérdida contrastiva
+--contrast-min-gap  int     # Compases mínimos entre los dos fragmentos (default: los de contexto)
 --latent-dim       int   advanced  # Heredado de diffusion_composer: aceptado e ignorado (usa --code-dim)
 --diffusion-steps  int   advanced  # Heredado de diffusion_composer: aceptado e ignorado
 [encode]
@@ -289,7 +327,7 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --bpm               float default=120.0
 --threshold         float   # Umbral fijo de binarización (default: 0.5)
 [inspect]
---what              list  of=enum values=npz|loss_curve|codebook
+--what              list  of=enum values=npz|loss_curve|codebook|style
 --data-dir          dir   io=in
 --model-dir         dir   io=in
 --file              str
@@ -355,6 +393,12 @@ Ejemplos de uso
   python jeveration_composer.py reconstruct --model-dir model_jev/ --input ref.mid --stage tokenizer
   python jeveration_composer.py reconstruct --model-dir model_jev/ --input ref.mid --stage generator
   python jeveration_composer.py inspect --what loss_curve codebook --model-dir model_jev/ --data-dir data/
+
+  # Contraste de estilo reutilizando un tokenizador ya entrenado:
+  mkdir model_v2 && cp model_jev/model_config.json model_jev/tokenizer_best.pt model_v2/
+  python jeveration_composer.py train --data-dir data/ --model-dir model_v2/ \
+      --phase masked --batch-size 64 --contrast-weight 0.1
+  python jeveration_composer.py inspect --what style --model-dir model_v2/ --data-dir data/
 
 ────────────────────────────────────────────────────────────────────────────
 Dependencias
@@ -1244,6 +1288,8 @@ def _collate_fn(batch):
 MODEL_VERSION = 'v1_jeveration'
 RHO_DEFAULT   = 0.6    # prob. de enmascarar cada posición del estado ξ (paper: 0.6)
 SIGMA_DEFAULT = 0.1    # ruido gaussiano sobre ξ (paper: 0.1)
+CONTRAST_WEIGHT_DEFAULT = 0.1   # λ de la pérdida contrastiva de estilo (0 = sin ella)
+CONTRAST_TEMP_DEFAULT   = 0.1   # temperatura τ de InfoNCE
 
 
 def _code_grid(resolution: int, n_pitch: int, time_stride: int, pitch_stride: int):
@@ -1762,6 +1808,9 @@ class CodeDataset:
         'codes'     : LongTensor (N,)           — códigos del compás objetivo
         'tension'   : Tensor (TENSION_DIM,)
         'role_mask' : Tensor (N_ROLES,) bool
+        'ctx2'      : LongTensor (ctx_bars, N)  — otro contexto de la MISMA obra
+        'file_id'   : int  — identifica la obra (para excluir falsos negativos)
+        'has_pair'  : bool — False si la obra es demasiado corta para tener pareja
     """
     def __init__(self, base: 'MidiRollDataset', model, device, chunk: int = 128):
         import numpy as np
@@ -1771,6 +1820,9 @@ class CodeDataset:
         self.samples = base.samples
         self.roles   = base.roles
         self.codes   = {}
+        self.file_ids = {p: i for i, p in enumerate(base._cache)}
+        self.min_gap  = None          # distancia mínima (compases) entre ctx y ctx2
+        self.fixed_pairs = set()      # índices con pareja determinista (validación)
         n_files      = len(base._cache)
         model.eval()
         for fi, (path, data) in enumerate(base._cache.items()):
@@ -1816,12 +1868,54 @@ class CodeDataset:
         else:
             tension = torch.tensor(data['tension'][widx])
         rm = torch.tensor([f'roll_{r}' in data for r in self.roles], dtype=torch.bool)
-        return {'ctx': ctx, 'codes': tgt, 'tension': tension, 'role_mask': rm}
+        # pareja: ventana de contexto de la misma obra que no se solape con ctx
+        n_win = meta['n_windows']
+        gap   = max(C, self.min_gap or C)
+        valid = [(0, widx - gap + 1), (widx + gap, n_win)]
+        valid = [(a, max(a, b)) for a, b in valid]
+        total = sum(b - a for a, b in valid)
+        if total == 0:
+            ctx2, has_pair = ctx, False
+        else:
+            if idx in self.fixed_pairs:                 # val: siempre la misma
+                k = (idx * 7919) % total
+            else:
+                k = int(torch.randint(total, (1,)))
+            first = valid[0][1] - valid[0][0]
+            j = valid[0][0] + k if k < first else valid[1][0] + k - first
+            ctx2, has_pair = torch.from_numpy(codes[j:j + C].astype(np.int64)), True
+        return {'ctx': ctx, 'codes': tgt, 'tension': tension, 'role_mask': rm,
+                'ctx2': ctx2, 'file_id': torch.tensor(self.file_ids[path]),
+                'has_pair': torch.tensor(has_pair)}
 
 
 def _collate_codes(batch):
     import torch
-    return {k: torch.stack([b[k] for b in batch]) for k in ('ctx', 'codes', 'tension', 'role_mask')}
+    return {k: torch.stack([b[k] for b in batch]) for k in batch[0]}
+
+
+def _contrastive_loss(za, zb, file_id, tau=0.1):
+    """
+    InfoNCE simétrica: za[i] y zb[i] son dos fragmentos de la misma obra. Las
+    demás filas del batch son negativos, salvo las de la misma obra, que se
+    excluyen. Devuelve (pérdida, acierto de pareja, nº de filas con negativos).
+    """
+    import torch
+    import torch.nn.functional as F
+    za  = F.normalize(za.float(), dim=-1)
+    zb  = F.normalize(zb.float(), dim=-1)
+    sim = za @ zb.t() / tau
+    same = file_id[:, None] == file_id[None, :]
+    eye  = torch.eye(len(za), dtype=torch.bool, device=za.device)
+    sim  = sim.masked_fill(same & ~eye, float('-inf'))
+    use  = (~same).any(1)                    # filas con algún negativo real
+    n    = int(use.sum())
+    if n == 0:
+        return za.sum() * 0.0, 0.0, 0
+    y    = torch.arange(len(za), device=za.device)
+    loss = (F.cross_entropy(sim[use], y[use]) + F.cross_entropy(sim.t()[use], y[use])) / 2
+    acc  = float((sim.argmax(1)[use] == y[use]).float().mean())
+    return loss, acc, n
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2038,13 +2132,36 @@ CONFIG_NAME = 'model_config.json'
 PHASES      = ['tokenizer', 'masked', 'decision']
 
 
-def _split_dataset(ds, frac=0.1):
-    """Partición train/val determinista (misma en todas las fases y reanudaciones)."""
+def _file_split(samples, frac=0.1, seed=1234):
+    """
+    Índices (train, val) separando por FICHERO: ninguna obra aporta ventanas a
+    los dos lados. Determinista (misma partición en todas las fases y
+    reanudaciones mientras no cambie el corpus). Los índices de val van
+    barajados para que cada batch mezcle obras (hacen falta negativos).
+    """
     import torch
-    from torch.utils.data import random_split
-    n_val = max(1, int(len(ds) * frac))
-    return random_split(ds, [len(ds) - n_val, n_val],
-                        generator=torch.Generator().manual_seed(1234))
+    files = sorted({smp[0] for smp in samples}, key=lambda p: Path(p).name)
+    if len(files) < 2:
+        sys.exit("ERROR: hacen falta al menos 2 ficheros con ventanas para separar "
+                 "validación por fichero.")
+    g     = torch.Generator().manual_seed(seed)
+    order = torch.randperm(len(files), generator=g).tolist()
+    n_val = min(len(files) - 1, max(1, int(round(len(files) * frac))))
+    val_files = {files[i] for i in order[:n_val]}
+    tr = [i for i, smp in enumerate(samples) if smp[0] not in val_files]
+    va = [i for i, smp in enumerate(samples) if smp[0] in val_files]
+    va = [va[i] for i in torch.randperm(len(va), generator=g).tolist()]
+    return tr, va
+
+
+def _split_dataset(ds, frac=0.1):
+    """Partición train/val por fichero (ver _file_split)."""
+    from torch.utils.data import Subset
+    tr, va = _file_split(ds.samples, frac)
+    n_f, n_fv = (len({ds.samples[i][0] for i in idx}) for idx in (tr, va))
+    print(f"[train] Validación por fichero: {len(tr)} ventanas de {n_f} obras (train) / "
+          f"{len(va)} de {n_fv} obras (val)")
+    return Subset(ds, tr), Subset(ds, va)
 
 
 def _load_part(model, model_dir: Path, phase: str, kind: str = 'best'):
@@ -2129,6 +2246,23 @@ def _train_masked(args, model, dataset, device, model_dir, cfg):
     fresh = not (args.resume and (model_dir / 'masked_checkpoint.pt').exists())
     code_ds = _prepare_codes(args, model, dataset, device, model_dir, fresh)
     train_ds, val_ds = _split_dataset(code_ds)
+    # opciones del contraste: línea de órdenes > model_config.json > defecto
+    pick = lambda k, d: getattr(args, k) if getattr(args, k) is not None else cfg.get(k, d)
+    weight = pick('contrast_weight', CONTRAST_WEIGHT_DEFAULT)
+    tau    = pick('contrast_temp', CONTRAST_TEMP_DEFAULT)
+    gap    = pick('contrast_min_gap', cfg['window_bars'] - 1)
+    if weight < 0 or tau <= 0:
+        sys.exit("ERROR: --contrast-weight debe ser ≥ 0 y --contrast-temp > 0")
+    cfg.update(contrast_weight=weight, contrast_temp=tau, contrast_min_gap=gap)
+    with open(model_dir / CONFIG_NAME, 'w') as f:
+        json.dump(cfg, f, indent=2)
+    code_ds.min_gap     = gap
+    code_ds.fixed_pairs = set(val_ds.indices)
+    print(f"[train] masked: contraste de estilo λ={weight}  τ={tau}  "
+          f"separación mínima={max(gap, cfg['window_bars'] - 1)} compases")
+    if weight > 0 and args.batch_size < 32:
+        print(f"[train] ⚠  --batch-size {args.batch_size}: pocos negativos para el "
+              f"contraste (mejor 64 o más).")
     kw = dict(batch_size=args.batch_size, collate_fn=_collate_codes, num_workers=0)
     train_loader = DataLoader(train_ds, shuffle=True,  **kw)
     val_loader   = DataLoader(val_ds,   shuffle=False, **kw)
@@ -2141,12 +2275,23 @@ def _train_masked(args, model, dataset, device, model_dir, cfg):
         ten, rm    = batch['tension'].to(device), batch['role_mask'].to(device)
         with _amp_context(device):
             ce, acc = model.loss_masked(ctx, ten, rm, codes, ctx_drop=args.context_dropout)
+        total, con, pair_acc = ce, 0.0, 0.0
+        pair = batch['has_pair']
+        if bool(pair.any()):
+            za = model.masked.style_from_codes(ctx[pair.to(device)])
+            zb = model.masked.style_from_codes(batch['ctx2'][pair].to(device))
+            c_loss, pair_acc, n = _contrastive_loss(
+                za, zb, batch['file_id'][pair].to(device), tau)
+            if n:
+                total, con = ce + weight * c_loss, float(c_loss.detach())
         if training:
             opt.zero_grad()
-            ce.backward()
+            total.backward()
             torch.nn.utils.clip_grad_norm_(model.masked.parameters(), 1.0)
             opt.step()
-        return {'loss': float(ce.detach()), 'acc': float(acc)}
+        # 'loss' sigue siendo la CE: decide el mejor modelo y el early stopping
+        return {'loss': float(ce.detach()), 'acc': float(acc),
+                'con': con, 'pair_acc': pair_acc}
 
     tr = PhaseTrainer('masked', model_dir, {'masked': model.masked}, ['masked'],
                       [model.masked], [opt], run_batch,
@@ -2177,6 +2322,16 @@ def _train_decision(args, model, dataset, device, model_dir, cfg):
     for n in (model.net, model.aux):
         for p in n.style_enc.parameters():       # el espacio de estilo queda fijo (φ = θ = ψ)
             p.requires_grad_(False)
+    if getattr(args, 'theta_train', 'full') == 'adapter':
+        # tronco congelado como prior (= φ); solo se adapta la entrada ξ y las cabezas
+        model.net.requires_grad_(False)
+        for mod in (model.net.z_in, model.net.t_mlp, model.net.norm, model.net.out,
+                    model.net.code_head, model.net.code_wide):
+            mod.requires_grad_(True)
+        model.net.pos_dec.requires_grad_(True)
+        n_tr = sum(p.numel() for p in model.net.parameters() if p.requires_grad)
+        n_all = sum(p.numel() for p in model.net.parameters())
+        print(f"[train] θ en modo adapter: {n_tr/1e6:.2f}M de {n_all/1e6:.2f}M parámetros entrenables")
 
     train_ds, val_ds = _split_dataset(code_ds)
     kw = dict(batch_size=args.batch_size, collate_fn=_collate_codes, num_workers=0)
@@ -3060,6 +3215,74 @@ def cmd_compose(args):
 #  COMANDO: inspect
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _nn_same_file(feats, files):
+    """Fracción de fragmentos cuyo vecino más cercano (coseno) es de su misma obra."""
+    import numpy as np
+    z = feats / np.maximum(np.linalg.norm(feats, axis=1, keepdims=True), 1e-8)
+    sim = z @ z.T
+    np.fill_diagonal(sim, -np.inf)
+    return float((files[sim.argmax(1)] == files).mean())
+
+
+def _inspect_style(model_dir: Path, data_dir: str, per_file: int = 8,
+                   max_files: int = 500):
+    """
+    Recuperación por obra sobre los ficheros de VALIDACIÓN (misma partición que
+    train, si --data-dir es el del entrenamiento): z_style frente a una línea
+    base trivial (densidad y registro por rol + clases de altura).
+    """
+    import numpy as np
+    import torch
+    device = _device()
+    model, cfg = _load_model_and_config(model_dir)
+    model.to(device)
+    ds = MidiRollDataset(data_dir, roles=cfg['roles'])
+    _, va = _file_split(ds.samples)
+    C = cfg['window_bars'] - 1
+    by_file = {}
+    for i in sorted(va):
+        path, widx, _ = ds.samples[i]
+        if widx % C == 0:                        # fragmentos sin solapamiento
+            by_file.setdefault(path, []).append(i)
+    z_all, base_all, ids = [], [], []
+    for path in sorted(by_file)[:max_files]:
+        idx = by_file[path]
+        if len(idx) < 2:
+            continue
+        if len(idx) > per_file:                  # repartidos por toda la obra
+            idx = [idx[int(k)] for k in np.linspace(0, len(idx) - 1, per_file)]
+        ctx = torch.stack([ds[i]['context'] for i in idx]).to(device)   # (n,R,C,H,P)
+        n, R, _, H, P = ctx.shape
+        codes = model.encode_bars(ctx.transpose(1, 2).reshape(n * C, R, H, P))
+        with torch.no_grad():
+            z = _style_net(model).style_from_codes(codes.view(n, C, -1))
+        z_all.append(z.float().cpu().numpy())
+        roll = (ctx > 0.5).float().cpu().numpy()
+        pitch = np.arange(P) + cfg.get('pitch_lo', 0)
+        dens = roll.mean((2, 3, 4))
+        hist = roll.sum((2, 3))                                          # (n,R,P)
+        reg  = (hist * pitch).sum(-1) / np.maximum(hist.sum(-1), 1)
+        pc   = np.stack([hist[:, :, pitch % 12 == k].sum((1, 2)) for k in range(12)], 1)
+        pc   = pc / np.maximum(pc.sum(1, keepdims=True), 1)
+        base_all.append(np.concatenate([dens, reg, pc], 1))
+        ids += [len(z_all)] * n
+    if len(z_all) < 2:
+        print("[inspect] Hacen falta al menos 2 obras de validación con 2 fragmentos "
+              "sin solapar cada una.")
+        return
+    ids  = np.array(ids)
+    z    = np.concatenate(z_all)
+    base = np.concatenate(base_all)
+    base = (base - base.mean(0)) / np.maximum(base.std(0), 1e-8)
+    counts = np.bincount(ids)[1:]
+    chance = float((counts * (counts - 1)).sum() / (len(ids) * (len(ids) - 1)))
+    print(f"\n  Estilo: {len(z_all)} obras de validación, {len(ids)} fragmentos")
+    print(f"    Vecino más cercano de la misma obra:")
+    print(f"      z_style            : {_nn_same_file(z, ids):.3f}")
+    print(f"      línea base trivial : {_nn_same_file(base, ids):.3f}")
+    print(f"      azar               : {chance:.3f}")
+
+
 def cmd_inspect(args):
     import numpy as np
 
@@ -3126,6 +3349,12 @@ def cmd_inspect(args):
                     for ep, (tr, vl) in enumerate(zip(h['train'], h['val'])):
                         vs = '  '.join(f"{k}={vl[k]:.4f}" for k in keys[:5])
                         print(f"    ep {ep+1:>4}  train.loss={tr.get('loss', float('nan')):.4f}  val: {vs}")
+
+    if 'style' in what:
+        if not (args.model_dir and args.data_dir):
+            print("[inspect] --model-dir y --data-dir requeridos para --what style")
+        else:
+            _inspect_style(Path(args.model_dir), args.data_dir)
 
     if 'codebook' in what:
         if not (args.model_dir and args.data_dir):
@@ -3483,6 +3712,10 @@ def build_parser():
         help='Prob. de enmascarar cada posición del estado aleatorio ξ (default: 0.6)')
     p_train.add_argument('--sigma',      type=float, default=SIGMA_DEFAULT,
         help='Ruido gaussiano sobre ξ (default: 0.1)')
+    p_train.add_argument('--theta-train', choices=['full', 'adapter'], default='full',
+        dest='theta_train',
+        help='Fase decision: full entrena todo θ (defecto); adapter congela el tronco '
+             'transformer de θ (= φ) y entrena solo la entrada ξ y las cabezas')
     p_train.add_argument('--correction-frac', type=float, default=0.25, dest='correction_frac',
         help='Fracción final de la fase decision con corrección guiada (default: 0.25)')
     p_train.add_argument('--correction-weight', type=float, default=1.0, dest='correction_weight',
@@ -3493,6 +3726,13 @@ def build_parser():
         help='Rondas con que φ completa las posiciones de baja confianza (default: 4)')
     p_train.add_argument('--cfg-scale',  type=float, default=3.0, dest='cfg_scale',
         help='Guía sin clasificador de φ en la corrección (default: 3.0, como el paper)')
+    # contraste de estilo (fase masked)
+    p_train.add_argument('--contrast-weight', type=float, default=None, dest='contrast_weight',
+        help='λ de la pérdida contrastiva de z_style en la fase masked (default: 0.1; 0 = sin ella)')
+    p_train.add_argument('--contrast-temp', type=float, default=None, dest='contrast_temp',
+        help='Temperatura de la pérdida contrastiva (default: 0.1)')
+    p_train.add_argument('--contrast-min-gap', type=int, default=None, dest='contrast_min_gap',
+        help='Compases mínimos entre los inicios de los dos fragmentos (default: los de contexto)')
     # heredados de diffusion_composer: aceptados e ignorados
     p_train.add_argument('--latent-dim',      type=int, default=None, help=argparse.SUPPRESS)
     p_train.add_argument('--diffusion-steps', type=int, default=None, dest='diffusion_steps',
@@ -3661,7 +3901,7 @@ def build_parser():
 
     # ── inspect ───────────────────────────────────────────────────────────────
     p_ins = sub.add_parser('inspect', help='Diagnóstico del modelo y los datos')
-    p_ins.add_argument('--what', nargs='+', choices=['npz', 'loss_curve', 'codebook'],
+    p_ins.add_argument('--what', nargs='+', choices=['npz', 'loss_curve', 'codebook', 'style'],
         default=['npz'])
     p_ins.add_argument('--data-dir',   metavar='DIR', default=None)
     p_ins.add_argument('--model-dir',  metavar='DIR', default=None)
