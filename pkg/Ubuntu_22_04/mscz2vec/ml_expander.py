@@ -2,7 +2,7 @@
 r"""
 ml_expander.py — Ml Expander: expansión orquestal de bocetos pianísticos
 mediante machine learning
-(versión 1.1).
+(versión 1.2).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -25,7 +25,14 @@ QUÉ APRENDE REALMENTE (v1.1, tras corregir el etiquetado):
   histograma por rol) y escribe train_report.json: si el modelo no las supera,
   lo dice.
 
-TRES MODELOS PyTorch (MLP, entrenables en CPU):
+v1.2 — LAS REDES SON OPCIONALES. expand/variants funcionan sin torch y sin
+checkpoints (modo REGLAS: arquetipo heurístico, tensión = densidad+dinámica,
+octava/velocidad por RANGES/SWEET, CC1/CC11 por regla analítica). Las redes
+solo se usan si hay torch y checkpoints, y puede forzarse el modo reglas con
+--rules. Contrasta siempre train_report.json: si M1/M2 no superan las líneas
+base, usa --rules. El módulo ya se importa sin torch.
+
+TRES MODELOS PyTorch (MLP, entrenables en CPU; opcionales):
 [M1] TextureNet     — features de sección → arquetipo + tensión
 [M2] InstrumentNet  — features + rol → secuencia de eventos MIDI
 [M3] ExpressionNet  — tensión + instrumento → curvas CC1/CC11
@@ -209,6 +216,7 @@ Dependencias
   pip install mido numpy torch
 """
 
+from __future__ import annotations
 import sys
 import os
 import json
@@ -241,7 +249,15 @@ try:
     TORCH_OK = True
 except ImportError:
     TORCH_OK = False
-    # Se comprueba en los modos que lo necesitan
+    # v1.2: el módulo se importa sin torch; las clases de red quedan como
+    # stubs inertes y expand/variants usan el modo de REGLAS (sin redes).
+    class _TorchStub:
+        Module = object
+        Dataset = object
+        def __getattr__(self, name):
+            return object
+    nn = _TorchStub()
+    Dataset = object
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1600,6 +1616,25 @@ def train(midi_dir: str, checkpoint_dir: str, quantizer: EventQuantizer,
     return m1, m2, m3
 
 
+def _load_nets_or_rules(checkpoint_dir: str, args=None):
+    """
+    v1.2: las redes son OPCIONALES. Se usan solo si hay torch, existen los .pt
+    y no se pasa --rules. En otro caso devuelve (None, None, None, None) y la
+    expansión usa el modo de reglas (arquetipo heurístico, tensión por
+    densidad+dinámica, octava/velocidad por tablas de rango, CC analítico).
+    """
+    if getattr(args, 'rules', False):
+        print("  Modo reglas (--rules): sin redes neuronales.")
+        return None, None, None, None
+    ck = Path(checkpoint_dir)
+    have = TORCH_OK and ck.exists() and any(ck.glob('*.pt'))
+    if not have:
+        why = 'torch no instalado' if not TORCH_OK else f'sin checkpoints en {checkpoint_dir}'
+        print(f"  Modo reglas ({why}): expansión determinista sin redes.")
+        return None, None, None, None
+    return load_checkpoints(checkpoint_dir)
+
+
 def load_checkpoints(checkpoint_dir: str):
     """
     Carga m1.pt, m2.pt, m3.pt desde checkpoint_dir.
@@ -2163,6 +2198,54 @@ def _fig_counter(ts: int, te: int, tpb: int,
     return notes
 
 
+def _rule_tension(section: dict) -> float:
+    """Tensión por regla (misma fórmula que etiqueta el dataset de M1)."""
+    return clamp(section['density'] * 0.5 + (section['mean_vel'] / 127) * 0.5, 0, 1)
+
+
+def _rule_pitch_velocity(raw_notes: List[dict], instr_name: str,
+                         chord_pcs: List[int], scale: List[int],
+                         tension: float, mean_vel: float) -> List[dict]:
+    """
+    Modo REGLAS (sin torch): misma clase de altura y contorno que el patrón de
+    figuración; la octava se elige más cercana a la nota previa (o al centro de
+    SWEET), y la velocidad sale de la dinámica del boceto modulada por tensión.
+    """
+    lo, hi = RANGES.get(instr_name, (36, 96))
+    slo, shi = SWEET.get(instr_name, (lo, hi))
+    centre = (slo + shi) / 2
+    out, prev = [], None
+    for n in raw_notes:
+        pcls = n['pitch'] % 12
+        cands = [pp for pp in range(lo, hi + 1) if pp % 12 == pcls]
+        ref = prev if prev is not None else centre
+        pitch = min(cands, key=lambda pp: abs(pp - ref)) if cands else n['pitch']
+        corrected = correct_note(pitch, instr_name, chord_pcs, scale,
+                                 prev, n['pitch'], tension)
+        if corrected is None:
+            corrected = n['pitch']
+        vel = clamp(int(mean_vel * (0.75 + 0.35 * tension)), 20, 120)
+        out.append({**n, 'pitch': corrected, 'velocity': vel})
+        prev = corrected
+    return out
+
+
+def _rule_cc_points(ts: int, te: int, tpb: int, tension: float) -> List[tuple]:
+    """CC1/CC11 por la regla analítica cc1=0.8t+0.1, cc11=0.6t+0.2 + hinchazón."""
+    cc1_val = int(clamp((0.8 * tension + 0.1) * 127, 1, 127))
+    cc11_val = int(clamp((0.6 * tension + 0.2) * 127, 1, 127))
+    sec_len = te - ts
+    n_points = max(2, sec_len // (tpb * 8))
+    pts = []
+    for pt in range(n_points):
+        t_pt = ts + pt * sec_len // n_points
+        alpha = pt / max(n_points - 1, 1)
+        swell = math.sin(math.pi * alpha) * 10
+        pts.append((t_pt, 'cc', 1, clamp(cc1_val + int(swell), 1, 127)))
+        pts.append((t_pt, 'cc', 11, clamp(cc11_val + int(swell * 0.8), 1, 127)))
+    return pts
+
+
 def _apply_m2_pitch(raw_notes: List[dict], feat_t: 'torch.Tensor',
                     rol_t: 'torch.Tensor', m2: 'InstrumentNet',
                     quantizer: 'EventQuantizer',
@@ -2242,21 +2325,26 @@ def expand_with_ml(piano_notes: List[dict], tpb: int, tempo: int,
     instr_notes: Dict[str, List[dict]] = {i: [] for i in instruments}
     instr_cc:    Dict[str, List[tuple]]= {i: [] for i in instruments}
 
-    with torch.no_grad():
+    use_nets = m1 is not None and TORCH_OK
+    import contextlib
+    with (torch.no_grad() if use_nets else contextlib.nullcontext()):
         for sec_idx, section in enumerate(sections):
             feat    = section_to_feature_vector(section, tpb, total_sec)
-            feat_t  = torch.tensor(feat, dtype=torch.float32).unsqueeze(0)
-
-            # M1: arquetipo y tensión
-            arch_logits, tension_t = m1(feat_t)
-            arch_probs = torch.softmax(arch_logits, dim=-1)
-            arch_conf  = float(arch_probs.max().item())
-            arch_idx   = int(torch.argmax(arch_logits, dim=-1).item())
-            tension    = float(tension_t.item())
+            if use_nets:
+                feat_t  = torch.tensor(feat, dtype=torch.float32).unsqueeze(0)
+                # M1: arquetipo y tensión
+                arch_logits, tension_t = m1(feat_t)
+                arch_probs = torch.softmax(arch_logits, dim=-1)
+                arch_conf  = float(arch_probs.max().item())
+                arch_idx   = int(torch.argmax(arch_logits, dim=-1).item())
+                tension    = float(tension_t.item())
+            else:
+                feat_t, arch_conf = None, 0.0
+                arch_idx = _classify_texture_heuristic_section(section, tpb)
+                tension  = _rule_tension(section)
 
             # Fallback heurístico si M1 tiene baja confianza (< 0.4)
-            # — ocurre cuando el modelo no está bien entrenado con datos reales
-            if arch_conf < 0.40:
+            if use_nets and arch_conf < 0.40:
                 arch_idx = _classify_texture_heuristic_section(section, tpb)
 
             archetype  = ARCHETYPES[arch_idx]
@@ -2267,7 +2355,7 @@ def expand_with_ml(piano_notes: List[dict], tpb: int, tempo: int,
             sec_melody = [n for n in melody_global if ts <= n['tick'] < te]
 
             if verbose:
-                conf_str = f"M1({arch_conf:.2f})" if arch_conf >= 0.40 else "heurístico"
+                conf_str = f"M1({arch_conf:.2f})" if (use_nets and arch_conf >= 0.40) else "reglas"
                 print(f"  Sec {sec_idx+1:>2}  [{archetype}] {conf_str}  "
                       f"tensión={tension:.2f}  "
                       f"cc {section['bar_start']}-{section['bar_end']}")
@@ -2280,7 +2368,7 @@ def expand_with_ml(piano_notes: List[dict], tpb: int, tempo: int,
                 family   = FAMILY.get(instr_name, 'strings')
                 rol_name = INSTR_ROLE.get(instr_name, 'harmony')
                 rol_idx  = ROLE_IDX.get(rol_name, 0)
-                rol_t    = torch.tensor([rol_idx], dtype=torch.long)
+                rol_t    = torch.tensor([rol_idx], dtype=torch.long) if use_nets else None
 
                 # ── Capa 1: melodía directa del piano ─────────────────────────
                 if rol_name in ('melody', 'melody_high'):
@@ -2316,6 +2404,11 @@ def expand_with_ml(piano_notes: List[dict], tpb: int, tempo: int,
                     continue
 
                 # ── Capa 3: M2 sustituye pitches del patrón ───────────────────
+                if not use_nets:
+                    instr_notes[instr_name].extend(_rule_pitch_velocity(
+                        raw, instr_name, chord_pcs, scale, tension, mean_vel))
+                    instr_cc[instr_name].extend(_rule_cc_points(ts, te, tpb, tension))
+                    continue
                 voiced = _apply_m2_pitch(raw, feat_t, rol_t, m2, quantizer,
                                          instr_name, chord_pcs, scale, tension)
                 instr_notes[instr_name].extend(voiced)
@@ -2461,7 +2554,8 @@ def _forced_expand(piano_notes: List[dict], tpb: int, tempo: int,
                    None → comportamiento normal (M1 / heurístico decide).
     seed: fija torch y random para reproducibilidad de M2.
     """
-    torch.manual_seed(seed)
+    if TORCH_OK:
+        torch.manual_seed(seed)
     random.seed(seed)
 
     sections = segment_sections(piano_notes, tpb)
@@ -2476,16 +2570,19 @@ def _forced_expand(piano_notes: List[dict], tpb: int, tempo: int,
     instr_notes: Dict[str, List[dict]] = {i: [] for i in instruments}
     instr_cc:    Dict[str, List[tuple]]= {i: [] for i in instruments}
 
-    with torch.no_grad():
+    use_nets = m1 is not None and TORCH_OK
+    import contextlib
+    with (torch.no_grad() if use_nets else contextlib.nullcontext()):
         for sec_idx, section in enumerate(sections):
             feat   = section_to_feature_vector(section, tpb, total_sec)
-            feat_t = torch.tensor(feat, dtype=torch.float32).unsqueeze(0)
+            feat_t = (torch.tensor(feat, dtype=torch.float32).unsqueeze(0)
+                      if use_nets else None)
 
             # Arquetipo: forzado si se pasa, si no M1 / heurístico
             if arch_override and sec_idx < len(arch_override):
                 archetype = arch_override[sec_idx]
                 arch_idx  = ARCHETYPES.index(archetype)
-            else:
+            elif use_nets:
                 arch_logits, _ = m1(feat_t)
                 arch_probs     = torch.softmax(arch_logits, dim=-1)
                 arch_conf      = float(arch_probs.max().item())
@@ -2493,10 +2590,16 @@ def _forced_expand(piano_notes: List[dict], tpb: int, tempo: int,
                 if arch_conf < 0.40:
                     arch_idx = _classify_texture_heuristic_section(section, tpb)
                 archetype = ARCHETYPES[arch_idx]
+            else:
+                arch_idx  = _classify_texture_heuristic_section(section, tpb)
+                archetype = ARCHETYPES[arch_idx]
 
-            # Tensión: siempre de M1 (no se fuerza)
-            _, tension_t = m1(feat_t)
-            tension      = float(tension_t.item())
+            # Tensión: de M1 si hay redes, si no por regla (no se fuerza)
+            if use_nets:
+                _, tension_t = m1(feat_t)
+                tension      = float(tension_t.item())
+            else:
+                tension      = _rule_tension(section)
 
             chord_pcs  = infer_chord(section['notes'])
             ts, te     = section['tick_start'], section['tick_end']
@@ -2510,7 +2613,7 @@ def _forced_expand(piano_notes: List[dict], tpb: int, tempo: int,
                 family   = FAMILY.get(instr_name, 'strings')
                 rol_name = INSTR_ROLE.get(instr_name, 'harmony')
                 rol_idx  = ROLE_IDX.get(rol_name, 0)
-                rol_t    = torch.tensor([rol_idx], dtype=torch.long)
+                rol_t    = torch.tensor([rol_idx], dtype=torch.long) if use_nets else None
 
                 if rol_name in ('melody', 'melody_high'):
                     shift = 1 if rol_name == 'melody_high' else 0
@@ -2541,6 +2644,11 @@ def _forced_expand(piano_notes: List[dict], tpb: int, tempo: int,
                 if not raw:
                     continue
 
+                if not use_nets:
+                    instr_notes[instr_name].extend(_rule_pitch_velocity(
+                        raw, instr_name, chord_pcs, scale, tension, mean_vel))
+                    instr_cc[instr_name].extend(_rule_cc_points(ts, te, tpb, tension))
+                    continue
                 voiced = _apply_m2_pitch(raw, feat_t, rol_t, m2, quantizer,
                                          instr_name, chord_pcs, scale, tension)
                 instr_notes[instr_name].extend(voiced)
@@ -2696,7 +2804,7 @@ def _select_variants(n_sections: int, n_target: int = 8,
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description='ML Expander v1.1 — Expansión orquestal por machine learning',
+        description='ML Expander v1.2 — Expansión orquestal por machine learning',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 modos:
@@ -2738,6 +2846,8 @@ ejemplos:
                        help='Nota de split para separar manos (default: G4)')
     p_exp.add_argument('--output',  default=None)
     p_exp.add_argument('--checkpoint-dir', default=DEFAULT_CHECKPOINT)
+    p_exp.add_argument('--rules', action='store_true',
+                       help='Fuerza el modo de reglas (ignora checkpoints)')
     p_exp.add_argument('--verbose', action='store_true')
 
     # ── variants ─────────────────────────────────────────────────────────────
@@ -2749,6 +2859,8 @@ ejemplos:
                        help='Directorio de salida (default: junto al MIDI de entrada)')
     p_var.add_argument('--split',   default='G4')
     p_var.add_argument('--checkpoint-dir', default=DEFAULT_CHECKPOINT)
+    p_var.add_argument('--rules', action='store_true',
+                       help='Fuerza el modo de reglas (ignora checkpoints)')
     p_var.add_argument('--archetypes', nargs='+', default=None,
                        help='Combinaciones de arquetipos forzadas, formato A-B-D '
                             '(una por argumento). Ej: --archetypes A-B-D B-C-E')
@@ -2835,9 +2947,6 @@ def main():
 
     # ── MODO: expand ─────────────────────────────────────────────────────────
     elif args.mode == 'expand':
-        if not TORCH_OK:
-            print("ERROR: pip install torch"); sys.exit(1)
-
         if not Path(args.midi).exists():
             print(f"ERROR: {args.midi} no encontrado"); sys.exit(1)
 
@@ -2847,7 +2956,7 @@ def main():
 
         # Cargar checkpoints
         print(f"\n  Cargando checkpoints desde {args.checkpoint_dir}...")
-        m1, m2, m3, quantizer = load_checkpoints(args.checkpoint_dir)
+        m1, m2, m3, quantizer = _load_nets_or_rules(args.checkpoint_dir, args)
 
         # Cargar y preparar piano
         mid, tpb, tempo = load_midi(args.midi)
@@ -2914,9 +3023,6 @@ def main():
 
     # ── MODO: variants ───────────────────────────────────────────────────────
     elif args.mode == 'variants':
-        if not TORCH_OK:
-            print("ERROR: pip install torch"); sys.exit(1)
-
         if not Path(args.midi).exists():
             print(f"ERROR: {args.midi} no encontrado"); sys.exit(1)
 
@@ -2926,7 +3032,7 @@ def main():
 
         # Cargar checkpoints
         print(f"\n  Cargando checkpoints desde {args.checkpoint_dir}...")
-        m1, m2, m3, quantizer = load_checkpoints(args.checkpoint_dir)
+        m1, m2, m3, quantizer = _load_nets_or_rules(args.checkpoint_dir, args)
 
         # Preparar piano
         mid, tpb, tempo = load_midi(args.midi)

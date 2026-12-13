@@ -12,7 +12,8 @@ convierten en flags --mt-* para midi_dna_unified.py y se pasan
 directamente al pipeline.
 
 CURVAS EDITABLES:
-[T] Tensión          — curva principal de tensión armónica 0-1
+[T] Tensión          — curva principal de tensión 0-1 (→ --mt-tension: gobierna el
+                       Markov melódico, la envolvente dinámica y la disonancia)
 [A] Actividad/Densidad — densidad rítmica 0-1 (→ --mt-density)
 [R] Registro         — registro melódico 0-1 (→ --mt-register)
 [H] Armonía          — complejidad armónica 0-1 (→ --mt-harmony-complexity)
@@ -102,7 +103,7 @@ Ejemplos de uso
 ────────────────────────────────────────────────────────────────────────────
 Dependencias
 ────────────────────────────────────────────────────────────────────────────
-  matplotlib, pygame (solo para GUI), midi_dna_unified.py
+  matplotlib (solo para GUI), midi_dna_unified.py (con --mt-tension)
 """
 
 import sys
@@ -515,6 +516,7 @@ def curves_to_flags(curves_dict, n_bars):
     flags = []
 
     curve_to_flag = {
+        'tension':  '--mt-tension',
         'activity': '--mt-density',
         'register': '--mt-register',
         'harmony':  '--mt-harmony-complexity',
@@ -526,34 +528,7 @@ def curves_to_flags(curves_dict, n_bars):
             spec = curves_dict[curve_name]['mt_spec']
             flags.extend([flag, spec])
 
-    # La curva de tensión no tiene un flag directo en midi_dna_unified
-    # (se usa internamente), pero la exportamos como metadato
     return flags
-
-
-def apply_tension_to_dna(tension_values, source_dna):
-    """
-    Inyecta la curva de tensión diseñada directamente en el DNA fuente.
-    Retorna una copia modificada del DNA.
-    """
-    modified = copy.deepcopy(source_dna)
-    n = len(tension_values)
-    if n > 0:
-        modified.tension_curve = list(tension_values)
-        # Actualizar el arco emocional según la forma de la curva
-        arr = np.array(tension_values)
-        peak_pos = np.argmax(arr) / max(n - 1, 1)
-        if peak_pos > 0.6:
-            modified.emotional_arc_label = 'late_climax'
-        elif arr[-1] > arr[0] + 0.2:
-            modified.emotional_arc_label = 'crescendo'
-        elif arr[0] > arr[-1] + 0.2:
-            modified.emotional_arc_label = 'decrescendo'
-        elif max(arr) - min(arr) < 0.15:
-            modified.emotional_arc_label = 'plateau'
-        else:
-            modified.emotional_arc_label = 'arch'
-    return modified
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -584,8 +559,10 @@ def generate_with_preset(preset_name, midi_paths, n_bars, mode,
         cmd += ['--key', key]
     if tempo:
         cmd += ['--tempo', str(tempo)]
-    # Usar la tensión como guía de densidad y registro
-    cmd += ['--mt-density', spec, '--mt-register', spec]
+    # La tensión gobierna directamente el generador (--mt-tension); densidad y
+    # registro se dejan al comportamiento por defecto en lugar de forzarlos a
+    # seguirla (tensión ≠ más notas y más agudo).
+    cmd += ['--mt-tension', spec]
 
     if verbose:
         print(f"  CMD: {' '.join(cmd[:10])} …")
@@ -697,11 +674,12 @@ def main():
 
         mt_flags = curves_to_flags(curves_dict, args.bars)
 
-        # Usar la tensión diseñada para guiar la densidad también
-        tension_spec = curves_dict['tension']['mt_spec']
-
         cmd = [sys.executable, mixer_script] + midi_paths
         cmd += ['--output', args.output, '--bars', str(args.bars), '--mode', args.mode]
+        if args.key:
+            cmd += ['--key', args.key]
+        if args.tempo:
+            cmd += ['--tempo', str(args.tempo)]
         cmd += mt_flags
 
         if args.verbose:
@@ -724,6 +702,10 @@ def main():
         mt_flags = curves_to_flags(final_curves, args.bars)
         cmd = [sys.executable, mixer_script] + midi_paths
         cmd += ['--output', args.output, '--bars', str(args.bars), '--mode', args.mode]
+        if args.key:
+            cmd += ['--key', args.key]
+        if args.tempo:
+            cmd += ['--tempo', str(args.tempo)]
         cmd += mt_flags
         result = subprocess.run(cmd, capture_output=not args.verbose, text=True, timeout=120)
         if result.returncode == 0:

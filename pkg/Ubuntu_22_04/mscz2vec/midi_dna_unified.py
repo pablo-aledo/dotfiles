@@ -4228,6 +4228,29 @@ def score_candidate(melody_notes, acc_notes, key_obj):
 #  MODOS DE MEZCLA
 # ══════════════════════════════════════════════════════════════════════════════
 
+_TENSION_OVERRIDE = None   # MutationTimeline (--mt-tension) o None
+
+def set_tension_override(timeline):
+    """Fija la curva de tensión objetivo (MutationTimeline) que sustituye a la
+    heredada de la fuente emocional. None la desactiva."""
+    global _TENSION_OVERRIDE
+    _TENSION_OVERRIDE = timeline
+
+
+def _apply_tension_override(ec, n_bars):
+    """Sustituye ec.tension por la curva --mt-tension (valores absolutos 0-1,
+    sin renormalizar min-max) y recalcula la envolvente dinámica."""
+    if _TENSION_OVERRIDE is None:
+        return ec
+    curve = [float(np.clip(_TENSION_OVERRIDE.at(i), 0.0, 1.0))
+             for i in range(max(1, n_bars))]
+    ec.tension = curve
+    # La envolvente dinámica (swells / piano súbito) se deriva de la tensión.
+    if getattr(ec, '_n_bars', 0):
+        ec._dynamic_envelope = _build_dynamic_envelope(ec._n_bars, curve)
+    return ec
+
+
 def _prepare_controllers(dnas, emotion_src_idx, form_src_idx, n_bars,
                           form_override=None, use_dynamic_swells=True):
     ed = dnas[min(emotion_src_idx, len(dnas)-1)]
@@ -4241,6 +4264,7 @@ def _prepare_controllers(dnas, emotion_src_idx, form_src_idx, n_bars,
         emotional_arc_label = ed.emotional_arc_label,
         n_bars          = n_bars if use_dynamic_swells else 0,
     )
+    ec = _apply_tension_override(ec, n_bars)
     form_str = form_override or fd.form_string
     fg = FormGenerator(
         form_string      = form_str,
@@ -5416,6 +5440,13 @@ def main():
              '0.0=todo fuente A, 1.0=todo fuente B. '
              'Requiere al menos 2 ficheros de entrada. '
              'Ej: "0:0.0, 16:1.0"')
+    parser.add_argument('--mt-tension',
+        metavar='"BAR:VAL, ..."',
+        help='[MT8] Curva de TENSIÓN objetivo 0-1 por compás: sobrescribe la '
+             'curva de tensión heredada de la fuente emocional y gobierna el '
+             'Markov melódico, las envolventes dinámicas y la disonancia '
+             'presupuestada. Valores nominales como registro (low..high) o '
+             'numéricos. Ej: "0:0.2, 8:0.9, 16:0.3"')
     parser.add_argument('--mt-emotion-morph',
         metavar='"BAR:VAL, ..."',
         help='[MT7] Curva de morphing emocional entre primera y segunda fuente. '
@@ -5641,6 +5672,8 @@ def main():
     mt_swing              = _mt(args.mt_swing)
     mt_rhythm_morph       = _mt(args.mt_rhythm_morph)
     mt_emotion_morph      = _mt(args.mt_emotion_morph)
+    mt_tension            = _mt(args.mt_tension)
+    set_tension_override(mt_tension)
 
     # Fuentes B para morphing (segunda fuente de entrada, si existe)
     rhythm_morph_dna  = dnas[1] if (mt_rhythm_morph  and len(dnas) > 1) else None
@@ -5669,6 +5702,7 @@ def main():
         'MT5-Swing':       mt_swing,
         'MT6-RhythmMorph': mt_rhythm_morph,
         'MT7-EmotionMorph':mt_emotion_morph,
+        'MT8-Tension':     mt_tension,
     }
     activas_mt = [k for k, v in mts.items() if v and v.is_active()]
     if activas_mt:

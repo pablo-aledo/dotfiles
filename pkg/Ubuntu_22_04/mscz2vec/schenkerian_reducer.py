@@ -2,7 +2,7 @@
 r"""
 schenkerian_reducer.py — Schenkerian Reducer: reducción analítica inversa: de
 la superficie al Ursatz
-(versión 1.0).
+(versión 2.0).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -36,9 +36,24 @@ PIPELINE:
 [2] CLASIFICACIÓN  — cada nota: CT/PT/NT/APP/SUS/ANT/ESC/UNCLASSIFIED
 [3] PESO           — peso estructural por nota (armonía+métrica+duración)
 [4] NIVEL 1        — elimina ornamentación local de superficie
-[5] ÁRBOL          — árbol de prolongación (time-span tree) por acorde
-[6] NIVELES 2..N   — colapso recursivo de subárboles de bajo peso
-[7] URSATZ         — 3 hipótesis de Urlinie (3̂/5̂/8̂) puntuadas
+[5] ÁRBOL          — árbol de prolongación jerárquico, construido de abajo
+                     arriba: en cada ronda las notas que son mínimos locales
+                     de peso estructural se subordinan (como hijas) a la
+                     vecina con más afinidad (misma clase de altura >
+                     mismo acorde > proximidad > mayor peso); una cabeza que
+                     ya prolonga material pesa más (log del nº de
+                     descendientes). Primera y última nota y las resoluciones
+                     sensible→tónica están protegidas hasta el final.
+[6] NIVELES 2..N   — cortes del árbol con tamaños en progresión geométrica
+                     desde el nivel 1 hasta ~3-5 notas (--max-levels fija
+                     cuántos se exportan), no un único colapso por acorde
+[7] URSATZ         — 3 hipótesis de Urlinie (3̂/5̂/8̂) buscadas en CADA nivel
+                     del árbol y puntuadas: una línea ya recuperable en un
+                     nivel alto (cabezas estructurales) puntúa más que una
+                     que solo existe como subsecuencia de la superficie. La
+                     confianza del Bassbrechung combina la cadencia V→I con
+                     la presencia 1̂…5̂…1̂ en los cortes altos del bajo real
+                     (si hay uno distinto de la melodía)
 
 COMO MÓDULO:
   from schenkerian_reducer import reduce_piece
@@ -71,7 +86,8 @@ Opciones
                          detecta bien automáticamente
   --window BEATS         Resolución del análisis armónico (default: 1
                          compás)
-  --max-levels N         Tope de iteraciones de reducción (default: 5)
+  --max-levels N         Nº de niveles de reducción a exportar, de la
+                         superficie al más estructural (default: 5)
   --threshold F          Umbral de structural_weight para nivel 1
                          (default: 0.35)
   --weights-config FILE  JSON opcional con coeficientes de §4.3
@@ -118,6 +134,7 @@ Ejemplos de uso
 
 import sys
 import json
+import math
 import argparse
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -125,7 +142,7 @@ from typing import Optional, List, Dict, Tuple, Literal
 
 import numpy as np
 
-VERSION = "1.0"
+VERSION = "2.0"
 _COLORS = {"R": "\033[0m", "B": "\033[1m", "G": "\033[90m",
            "GRN": "\033[92m", "YEL": "\033[93m", "RED": "\033[91m", "CYA": "\033[96m"}
 _USE_COLOR = sys.stdout.isatty()
@@ -801,6 +818,7 @@ class ProlongationNode:
     weight: float
     children: List["ProlongationNode"] = field(default_factory=list)
     span: Tuple[float, float] = (0.0, 0.0)
+    size: int = 0          # nº de descendientes (notas que esta cabeza prolonga)
 
 
 @dataclass
@@ -820,6 +838,7 @@ class UrsatzCandidate:
     bassbrechung_notes: List[Note]
     score: float
     bassbrechung_confidence: float
+    level: int = 0                     # nivel donde se encontró (0 = superficie)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -920,62 +939,140 @@ def _is_leading_tone_resolution(prev: ScoredNote, cur: ScoredNote, tonic_pc: int
     return abs(cur.note.pitch - prev.note.pitch) in (1, 2) and cur.note.pitch > prev.note.pitch
 
 
-def build_prolongation_spans(scored: List[ScoredNote], spans: List[ChordSpan],
-                              tc: TimeContext) -> List[List[int]]:
-    """Agrupa índices de `scored` consecutivos que comparten el mismo acorde
-    vigente en un span de prolongación."""
-    groups: List[List[int]] = []
-    cur: List[int] = []
-    cur_chord = None
-    for i, s in enumerate(scored):
-        ch = chord_at(spans, s.beat)
-        key = (ch.root, ch.quality) if ch is not None else None
-        if cur and key != cur_chord:
-            groups.append(cur)
-            cur = []
-        cur.append(i)
-        cur_chord = key
-    if cur:
-        groups.append(cur)
-    return groups
+def _eff_weight(n: ProlongationNode) -> float:
+    """Peso efectivo de una cabeza: una nota que ya prolonga material es más
+    estructural que una hoja con el mismo peso propio."""
+    return n.weight * (1.0 + 0.15 * math.log2(1 + n.size))
 
 
-def collapse_iteration(scored: List[ScoredNote], spans: List[ChordSpan], tc: TimeContext,
-                        tonic_pc: int, mode: str) -> Tuple[List[ScoredNote], List[Note], bool]:
-    """Una iteración de reducción de nivel superior (§4.6). Devuelve la nueva
-    lista de notas, las eliminadas en esta pasada, y si hubo algún colapso."""
-    groups = build_prolongation_spans(scored, spans, tc)
-    protected = set()
-    for i in range(1, len(scored)):
-        if _is_leading_tone_resolution(scored[i - 1], scored[i], tonic_pc, mode):
-            protected.add(i - 1)
-            protected.add(i)
+def _affinity(node: ProlongationNode, nb: ProlongationNode,
+              other: Optional[ProlongationNode],
+              spans: List[ChordSpan], tc: TimeContext) -> float:
+    """Preferencia (GTTM, reglas de prolongación) por subordinar `node` a `nb`."""
+    a = 0.0
+    if node.note.pitch % 12 == nb.note.pitch % 12:
+        a += 2.0                       # repetición: prolongación más fuerte
+    c1 = chord_at(spans, node.note.start_beat(tc))
+    c2 = chord_at(spans, nb.note.start_beat(tc))
+    if c1 is not None and c2 is not None and (c1.root, c1.quality) == (c2.root, c2.quality):
+        a += 1.0                       # mismo acorde vigente
+    if abs(node.note.pitch - nb.note.pitch) <= 2:
+        a += 0.5                       # proximidad (grado conjunto)
+    if other is None or _eff_weight(nb) >= _eff_weight(other):
+        a += 0.25                      # preferir la cabeza más pesada
+    return a
 
-    new_scored: List[ScoredNote] = []
-    removed: List[Note] = []
-    changed = False
-    for grp in groups:
-        if len(grp) <= 1:
-            new_scored.append(scored[grp[0]])
-            continue
-        if any(idx in protected for idx in grp):
-            # no colapsar: regla dura (sensible sin resolver / disonancia protegida)
-            for idx in grp:
-                new_scored.append(scored[idx])
-            continue
-        head = max(grp, key=lambda idx: scored[idx].weight)
-        span_start = min(scored[idx].note.start for idx in grp)
-        span_end = max(scored[idx].note.end for idx in grp)
-        head_note = Note(pitch=scored[head].note.pitch, start=span_start, end=span_end,
-                          vel=scored[head].note.vel)
-        new_scored.append(ScoredNote(note=head_note, function=scored[head].function,
-                                     weight=scored[head].weight, beat=scored[head].beat))
-        for idx in grp:
-            if idx != head:
-                removed.append(scored[idx].note)
-        changed = True
 
-    return new_scored, removed, changed
+def _attach(parent: ProlongationNode, child: ProlongationNode) -> None:
+    """Subordina `child` a `parent` y amplía la nota/tramo de la cabeza."""
+    parent.children.append(child)
+    parent.size += 1 + child.size
+    pn, cn = parent.note, child.note
+    parent.note = Note(pitch=pn.pitch, start=min(pn.start, cn.start),
+                       end=max(pn.end, cn.end), vel=pn.vel, channel=pn.channel)
+    parent.span = (min(parent.span[0], child.span[0]), max(parent.span[1], child.span[1]))
+
+
+def _sort_children(node: ProlongationNode) -> None:
+    node.children.sort(key=lambda c: c.note.start)
+    for c in node.children:
+        _sort_children(c)
+
+
+def tree_depth(node: Optional[ProlongationNode]) -> int:
+    if node is None:
+        return 0
+    return 1 + max((tree_depth(c) for c in node.children), default=0)
+
+
+def tree_count(node: Optional[ProlongationNode]) -> int:
+    return 0 if node is None else 1 + sum(tree_count(c) for c in node.children)
+
+
+def build_prolongation_tree(scored: List[ScoredNote], spans: List[ChordSpan],
+                             tc: TimeContext, tonic_pc: int, mode: str):
+    """Construye de abajo arriba el árbol de prolongación de una voz (§4.5/4.6).
+
+    Devuelve (rondas, raíz). `rondas[k]` = (notas, funciones, nodos) de las
+    cabezas que quedan tras k rondas (rondas[0] = hojas = entrada). Cada ronda
+    subordina los mínimos locales de peso efectivo (nunca dos adyacentes) a su
+    vecina con más afinidad, así que el nº de cabezas decrece ~1/3 por ronda y
+    cada corte es una reducción coherente con la jerarquía.
+    """
+    heads = [ProlongationNode(note=s.note, function=s.function, weight=s.weight,
+                              span=(s.note.start_beat(tc), s.note.end_beat(tc)))
+             for s in scored]
+    if not heads:
+        return [], None
+
+    def snapshot():
+        return ([h.note for h in heads], [h.function for h in heads], list(heads))
+
+    rounds = [snapshot()]
+    while len(heads) > 2:
+        n = len(heads)
+        protected = set()
+        if n > 4:
+            protected |= {0, n - 1}
+            for k in range(1, n):
+                if _is_leading_tone_resolution(heads[k - 1], heads[k], tonic_pc, mode):
+                    protected |= {k - 1, k}
+        keys = [(_eff_weight(h), k) for k, h in enumerate(heads)]
+        removable = [k for k in range(n) if k not in protected
+                     and (k == 0 or keys[k] < keys[k - 1])
+                     and (k == n - 1 or keys[k] < keys[k + 1])]
+        if not removable:
+            cand = [k for k in range(n) if k not in protected]
+            if not cand:
+                break
+            removable = [min(cand, key=lambda k: keys[k])]
+        removable.sort(key=lambda k: keys[k])
+        removable = removable[:max(1, n - 2)]
+        rem = set(removable)
+        for k in sorted(removable):
+            left = heads[k - 1] if k > 0 and (k - 1) not in rem else None
+            right = heads[k + 1] if k < n - 1 and (k + 1) not in rem else None
+            if left is None and right is None:
+                rem.discard(k)
+                continue
+            if left is not None and right is not None:
+                al = _affinity(heads[k], left, right, spans, tc)
+                ar = _affinity(heads[k], right, left, spans, tc)
+                parent = left if al >= ar else right
+            else:
+                parent = left if left is not None else right
+            _attach(parent, heads[k])
+        heads = [h for k, h in enumerate(heads) if k not in rem]
+        rounds.append(snapshot())
+
+    # Cabeza global (Kopfton): a igualdad de peso, la tónica es la más estructural.
+    def _root_key(h):
+        return _eff_weight(h) * (1.25 if scale_degree(h.note.pitch, tonic_pc, mode) == 1 else 1.0)
+    root = max(heads, key=_root_key) if len(heads) > 1 else heads[0]
+    for h in heads:
+        if h is not root:
+            _attach(root, h)
+    _sort_children(root)
+    return rounds, root
+
+
+def select_cut_indices(rounds, max_levels: int) -> List[int]:
+    """Elige qué rondas exportar como niveles 2..N: tamaños en progresión
+    geométrica desde el nivel 1 hasta ~3-5 notas."""
+    extra = max(0, max_levels - 1)
+    cand = list(range(1, len(rounds)))
+    if len(cand) <= extra:
+        return cand
+    sizes = [len(r[0]) for r in rounds]
+    s0 = sizes[0]
+    fin = next((sizes[i] for i in range(len(sizes) - 1, 0, -1) if sizes[i] >= 3), sizes[-1])
+    chosen: List[int] = []
+    for j in range(1, extra + 1):
+        target = s0 * (max(fin, 1) / max(s0, 1)) ** (j / extra)
+        best = min(cand, key=lambda i: (abs(sizes[i] - target), -i))
+        if best not in chosen:
+            chosen.append(best)
+    return sorted(chosen)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1011,13 +1108,14 @@ def bassbrechung_confidence(spans: List[ChordSpan]) -> float:
 
 def find_urlinie_candidate(degree_start: int, melody: List[Note], tc: TimeContext,
                             tonic_pc: int, mode: str,
-                            climax_beat: Optional[float]) -> Optional[UrsatzCandidate]:
-    """Busca la hipótesis de Urlinie recorriendo la melodía HACIA ATRÁS desde
-    la última llegada a 1̂. Se ancla en la superficie (nivel 0) — no en el
-    nivel más reducido — porque las reducciones de nivel alto colapsan
-    precisamente las notas de paso intermedias (p.ej. 2̂) que la propia
-    Urlinie necesita como eslabones; el "saltarse notas" del §4.7 se cuenta
-    aquí sobre la superficie original, que es donde vive esa información."""
+                            climax_beat: Optional[float],
+                            level: int = 0, max_level: int = 0) -> Optional[UrsatzCandidate]:
+    """Busca la hipótesis de Urlinie recorriendo la voz HACIA ATRÁS desde la
+    última llegada a 1̂. `melody` son las notas de UN nivel de reducción (las
+    cabezas del árbol en ese corte): identify_ursatz la llama para todos los
+    niveles. El "saltarse notas" se cuenta sobre ese nivel, de modo que una
+    línea que ya es casi contigua entre cabezas estructurales puntúa mejor que
+    una que solo existe dispersa en la superficie."""
     wanted = URLINIE_DEGREES[degree_start]
     degrees = [scale_degree(n.pitch, tonic_pc, mode) for n in melody]
 
@@ -1063,7 +1161,9 @@ def find_urlinie_candidate(degree_start: int, melody: List[Note], tc: TimeContex
     reaches_end = end_idx >= len(melody) - max(1, len(melody) // 6)
     end_bonus = 1.0 if reaches_end else 0.5
 
-    score = 0.55 * (1.0 - min(1.0, skip_ratio)) + 0.25 * end_bonus + 0.20 * climax_bonus
+    level_frac = (level / max_level) if max_level else 0.0
+    score = (0.40 * (1.0 - min(1.0, skip_ratio)) + 0.20 * end_bonus
+             + 0.15 * climax_bonus + 0.25 * level_frac)
 
     return UrsatzCandidate(
         urlinie_degree_start=degree_start,
@@ -1071,22 +1171,57 @@ def find_urlinie_candidate(degree_start: int, melody: List[Note], tc: TimeContex
         bassbrechung_notes=[],
         score=round(float(score), 4),
         bassbrechung_confidence=0.0,
+        level=level,
     )
+
+
+def bass_line_evidence(levels: List[ReductionLevel], tonic_pc: int, mode: str) -> Optional[float]:
+    """Evidencia 1̂…5̂…1̂ en los cortes altos de la voz de bajo real.
+
+    Devuelve None si el "bajo" es la misma línea que la melodía (entrada
+    monofónica: no hay evidencia independiente). En otro caso recorre los
+    niveles de más a menos reducido y, en el primero con ≥3 notas de bajo,
+    puntúa 1.0 si contiene 1̂ … 5̂ … 1̂ como subsecuencia, 0.5 si solo empieza
+    y acaba en 1̂, 0.0 en otro caso."""
+    if not levels:
+        return None
+    if [n.pitch for n in levels[0].notes] == [n.pitch for n in levels[0].bass_notes]:
+        return None
+    for lv in reversed(levels[1:]):
+        if len(lv.bass_notes) < 3:
+            continue
+        degs = [scale_degree(n.pitch, tonic_pc, mode) for n in lv.bass_notes]
+        if degs[0] == 1 and degs[-1] == 1:
+            inner = degs[1:-1]
+            return 1.0 if 5 in inner else 0.5
+        return 0.0
+    return 0.0
 
 
 def identify_ursatz(levels: List[ReductionLevel], tc: TimeContext, tonic_pc: int, mode: str,
                      spans: List[ChordSpan], n_candidates: int) -> List[UrsatzCandidate]:
-    surface_melody = levels[0].notes
+    """Busca cada Urlinie (3̂/5̂/8̂) en TODOS los niveles del árbol y se queda
+    con el mejor puntuado por hipótesis. Una línea recuperable en un nivel alto
+    (cabezas estructurales) puntúa más que una que solo existe en la superficie."""
     climax_beat = _climax_beat(levels[0].notes, tc)
-    conf = bassbrechung_confidence(spans)
+    conf_h = bassbrechung_confidence(spans)
+    ev = bass_line_evidence(levels, tonic_pc, mode)
+    conf = conf_h if ev is None else 0.5 * conf_h + 0.5 * ev
+    max_level = max(1, levels[-1].level)
 
     cands: List[UrsatzCandidate] = []
     for deg in (3, 5, 8):
-        cand = find_urlinie_candidate(deg, surface_melody, tc, tonic_pc, mode, climax_beat)
-        if cand is not None:
-            cand.bassbrechung_confidence = conf
-            cand.score = round(cand.score * (0.7 + 0.3 * conf), 4)
-            cands.append(cand)
+        best: Optional[UrsatzCandidate] = None
+        for lv in levels:
+            cand = find_urlinie_candidate(deg, lv.notes, tc, tonic_pc, mode, climax_beat,
+                                          level=lv.level, max_level=max_level)
+            if cand is not None and (best is None or cand.score > best.score):
+                best = cand
+                best.bassbrechung_notes = list(lv.bass_notes)
+        if best is not None:
+            best.bassbrechung_confidence = conf
+            best.score = round(best.score * (0.7 + 0.3 * conf), 4)
+            cands.append(best)
 
     cands.sort(key=lambda c: c.score, reverse=True)
     return cands[:n_candidates]
@@ -1104,7 +1239,11 @@ def reduce_piece(midi_path: str,
                   weights_config: Optional[str] = None,
                   candidates: int = 3,
                   subdiv: int = 4) -> Tuple[List[ReductionLevel], List[UrsatzCandidate]]:
-    """API pública. Devuelve (niveles_de_reduccion, hipotesis_de_ursatz)."""
+    """API pública. Devuelve (niveles_de_reduccion, hipotesis_de_ursatz).
+
+    Nivel 0 = superficie; nivel 1 = sin ornamentación local; niveles 2..N =
+    cortes del árbol de prolongación (cada `ReductionLevel.tree` es la raíz del
+    árbol completo de la melodía; para el nivel 0 es None)."""
     mid, tc, all_notes = load_notes(midi_path)
     tonic_pc, mode, spans = analyze_harmony_local(all_notes, tc, key=key, window_beats=window_beats)
     melody_notes, bass_notes = build_skyline(all_notes)
@@ -1122,24 +1261,34 @@ def reduce_piece(midi_path: str,
 
     mel1, removed1 = reduce_level1(scored_mel, threshold)
     bass1, _ = reduce_level1(scored_bass, threshold)
+
+    mel_rounds, mel_root = build_prolongation_tree(mel1, spans, tc, tonic_pc, mode)
+    bass_rounds, _bass_root = build_prolongation_tree(bass1, spans, tc, tonic_pc, mode)
+
+    def bass_cut(target: int):
+        if not bass_rounds:
+            return []
+        sizes = [len(r[0]) for r in bass_rounds]
+        k = min(range(len(sizes)), key=lambda i: (abs(sizes[i] - target), -i))
+        return bass_rounds[k][0]
+
     levels.append(ReductionLevel(
         level=1, notes=[s.note for s in mel1], bass_notes=[s.note for s in bass1],
-        tree=None, removed_from_previous=removed1, functions=[s.function for s in mel1]))
+        tree=mel_root, removed_from_previous=removed1, functions=[s.function for s in mel1]))
 
-    cur = mel1
-    cur_bass = bass1
-    lvl = 1
-    while lvl < max_levels:
-        new_mel, removed, changed_m = collapse_iteration(cur, spans, tc, tonic_pc, mode)
-        new_bass, _, changed_b = collapse_iteration(cur_bass, spans, tc, tonic_pc, mode)
-        if not changed_m and not changed_b:
-            break
-        lvl += 1
-        cur = new_mel if new_mel else cur
-        cur_bass = new_bass if new_bass else cur_bass
-        levels.append(ReductionLevel(
-            level=lvl, notes=[s.note for s in cur], bass_notes=[s.note for s in cur_bass],
-            tree=None, removed_from_previous=removed, functions=[s.function for s in cur]))
+    if mel_rounds:
+        s0 = max(1, len(mel_rounds[0][0]))
+        b0 = len(bass_rounds[0][0]) if bass_rounds else 0
+        prev_notes, prev_nodes = mel_rounds[0][0], mel_rounds[0][2]
+        for ridx in select_cut_indices(mel_rounds, max_levels):
+            notes, funcs, nodes = mel_rounds[ridx]
+            keep = {id(nd) for nd in nodes}
+            removed = [pn for pn, nd in zip(prev_notes, prev_nodes) if id(nd) not in keep]
+            target_b = max(2, round(b0 * len(notes) / s0)) if b0 else 0
+            levels.append(ReductionLevel(
+                level=len(levels), notes=list(notes), bass_notes=list(bass_cut(target_b)),
+                tree=mel_root, removed_from_previous=removed, functions=list(funcs)))
+            prev_notes, prev_nodes = notes, nodes
 
     ursatz = identify_ursatz(levels, tc, tonic_pc, mode, spans, candidates)
     return levels, ursatz
@@ -1173,6 +1322,19 @@ def _unclassified_ratio(level0: ReductionLevel) -> float:
     return level0.functions.count("UNCLASSIFIED") / len(level0.functions)
 
 
+def _tree_to_dict(node: Optional[ProlongationNode], tc: TimeContext) -> Optional[dict]:
+    if node is None:
+        return None
+    return {
+        "pitch": node.note.pitch,
+        "function": node.function,
+        "weight": round(float(node.weight), 3),
+        "span_beats": [round(node.span[0], 3), round(node.span[1], 3)],
+        "prolongs": node.size,
+        "children": [_tree_to_dict(c, tc) for c in node.children],
+    }
+
+
 def build_json_report(midi_path: str, tonic_pc: int, mode: str,
                        levels: List[ReductionLevel], ursatz: List[UrsatzCandidate],
                        tc: TimeContext) -> dict:
@@ -1181,6 +1343,8 @@ def build_json_report(midi_path: str, tonic_pc: int, mode: str,
         "file": midi_path,
         "key": f"{pc_name(tonic_pc)}{'m' if mode == 'min' else 'maj'}",
         "unclassified_ratio": round(_unclassified_ratio(levels[0]), 4),
+        "tree_depth": tree_depth(levels[1].tree) if len(levels) > 1 else 0,
+        "tree": _tree_to_dict(levels[1].tree, tc) if len(levels) > 1 else None,
         "levels": [
             {
                 "level": lv.level,
@@ -1203,6 +1367,7 @@ def build_json_report(midi_path: str, tonic_pc: int, mode: str,
         "ursatz_candidates": [
             {
                 "degree_start": c.urlinie_degree_start,
+                "level": c.level,
                 "score": c.score,
                 "bassbrechung_confidence": round(c.bassbrechung_confidence, 3),
                 "urlinie_notes": [
@@ -1237,6 +1402,9 @@ def print_report(midi_path: str, tonic_pc: int, mode: str, levels: List[Reductio
               f"la melodía — la confianza de Bassbrechung se apoya solo en la secuencia "
               f"armónica de números romanos (ver limitaciones en la cabecera).{R}")
 
+    if len(levels) > 1 and levels[1].tree is not None:
+        print(f"\n  Árbol de prolongación: {tree_count(levels[1].tree)} nodos, "
+              f"profundidad {tree_depth(levels[1].tree)}")
     print(f"\n  {G}nivel  notas  eliminadas{R}")
     for lv in levels:
         print(f"  {lv.level:>5}  {len(lv.notes):>5}  {len(lv.removed_from_previous):>10}")
@@ -1254,11 +1422,14 @@ def print_report(midi_path: str, tonic_pc: int, mode: str, levels: List[Reductio
         degs = "-".join(str(d) for d in URLINIE_DEGREES[c.urlinie_degree_start])
         pitches = " ".join(pc_name(n.pitch) for n in c.urlinie_notes)
         print(f"    {c.urlinie_degree_start}̂ ({degs}) score={c.score:.2f}  "
+              f"nivel={c.level}  "
               f"confianza_bassbrechung={c.bassbrechung_confidence:.2f}   [{pitches}]")
         if explain:
-            print(f"      {G}explicación: línea de {len(c.urlinie_notes)} notas identificada "
-                  f"en la reducción final; puntuada por continuidad diatónica, cercanía al "
-                  f"clímax registral y presencia de cadencia V→I.{R}")
+            print(f"      {G}explicación: línea de {len(c.urlinie_notes)} notas recuperada "
+                  f"en el nivel {c.level} (0 = superficie; más alto = más estructural); "
+                  f"puntuada por continuidad entre cabezas de ese nivel, nivel alcanzado, "
+                  f"cercanía al clímax registral, resolución final y confianza del "
+                  f"Bassbrechung (cadencia V→I y bajo 1̂…5̂…1̂).{R}")
     print(f"{'═' * 78}\n")
 
 
