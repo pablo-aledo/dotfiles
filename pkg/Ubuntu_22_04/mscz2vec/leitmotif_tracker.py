@@ -2,7 +2,19 @@
 r"""
 leitmotif_tracker.py — Leitmotif Tracker: gestión, siembra y rastreo de
 leitmotifs en obras MIDI
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — correcciones en el reconocimiento (trace/report):
+  · La comparación es por ALINEAMIENTO (distancia de edición sobre intervalos y
+    sobre razones de duración), no por coincidencia posición a posición de los
+    primeros 8 elementos. Tolera notas añadidas/omitidas.
+  · trace_appearances recorre la LÍNEA SUPERIOR de la obra (skyline) con ventanas
+    de la longitud de cada motivo (±1 nota), no de 4 notas fijas: ya no hay
+    falsos positivos por parecerse solo al arranque del motivo.
+  · Detecta también la INVERSIÓN del motivo (campo "variant").
+  · propagate conserva la huella original (original_fingerprint) y trace busca
+    con ambas, así no se pierde la identidad del motivo.
+  · Umbral por defecto 0.70 (con la métrica nueva 0.70 era demasiado laxo).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -76,11 +88,11 @@ OPCIONES GLOBALES:
                                 Exportar hints para orchestrator.py
 
   trace
-    --threshold THRESHOLD       Umbral de similitud 0-1 (default: 0.55)
+    --threshold THRESHOLD       Umbral de similitud 0-1 (default: 0.70)
     --output OUTPUT             Guardar resultado en JSON
 
   report
-    --threshold THRESHOLD       (defecto 0.55)
+    --threshold THRESHOLD       (defecto 0.70)
     --output OUTPUT             Guardar resultado en JSON
 
   propagate
@@ -127,11 +139,11 @@ schedule              str   required  # Schedule JSON (de plan o suggest)
 --export-orchestrator str    # Exportar hints para orchestrator.py
 [trace]
 midi        file  io=in ext=mid required  # MIDI de la obra completa
---threshold float default=0.55 min=0 max=1  # Umbral de similitud 0-1
+--threshold float default=0.70 min=0 max=1  # Umbral de similitud 0-1
 --output    file  io=out ext=json  # Guardar resultado en JSON
 [report]
 midi        file  io=in ext=mid required  # MIDI de la obra completa
---threshold float default=0.55
+--threshold float default=0.70
 --output    file  io=out ext=json  # Guardar resultado en JSON
 [propagate]
 --instruction str   required  # Instrucción semántica (ej: 'más oscuro')
@@ -198,7 +210,7 @@ try:
 except ImportError:
     SCIPY_OK = False
 
-VERSION = "1.0"
+VERSION = "1.1"
 DEFAULT_BANK = "leitmotif_bank.json"
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -290,6 +302,41 @@ def extract_notes_from_midi(midi_path: str) -> list[tuple]:
         return []
 
 
+def extract_melody_line(midi_path: str) -> list[tuple]:
+    """Línea superior (skyline) de toda la obra: la nota más aguda de cada
+    ataque (agrupando ±1/32 de negra... ±30 ms equivalentes en ticks).
+    Devuelve (pitch, vel, onset_ticks, dur_ticks)."""
+    notes = []
+    if not MIDO_OK:
+        return notes
+    try:
+        mid = mido.MidiFile(midi_path)
+    except Exception:
+        return notes
+    tpb = mid.ticks_per_beat or 480
+    active = {}
+    tick = 0
+    for msg in mido.merge_tracks(mid.tracks):
+        tick += msg.time
+        if getattr(msg, 'channel', -1) == 9:
+            continue
+        if msg.type == 'note_on' and msg.velocity > 0:
+            active[(msg.channel, msg.note)] = (tick, msg.velocity)
+        elif msg.type in ('note_off', 'note_on'):
+            k = (msg.channel, msg.note)
+            if k in active:
+                on, vel = active.pop(k)
+                notes.append((msg.note, vel, on, max(1, tick - on)))
+    notes.sort(key=lambda n: (n[2], -n[0]))
+    tol = max(1, tpb // 16)
+    line, last = [], None
+    for n in notes:
+        if last is None or n[2] - last > tol:
+            line.append(n)
+            last = n[2]
+    return line
+
+
 def build_contour_fingerprint(notes: list[tuple]) -> list[int]:
     """
     Capa 1: Huella de contorno melódico.
@@ -372,31 +419,44 @@ def fingerprint_motif(midi_path: str, verbose: bool = False) -> dict:
     }
 
 
+def _edit_sim(a, b, cost) -> float:
+    """Similitud [0,1] = 1 - distancia de edición normalizada (ins/del=1,
+    sustitución=cost(x,y) en [0,1])."""
+    if not a or not b:
+        return 0.0
+    n, m = len(a), len(b)
+    prev = list(range(m + 1))
+    for i in range(1, n + 1):
+        cur = [i] + [0] * m
+        for j in range(1, m + 1):
+            cur[j] = min(prev[j] + 1, cur[j-1] + 1,
+                         prev[j-1] + cost(a[i-1], b[j-1]))
+        prev = cur
+    return max(0.0, 1.0 - prev[m] / max(n, m))
+
+
 def contour_similarity(c1: list[int], c2: list[int]) -> float:
     """
-    Similitud entre dos contornos melódicos [0, 1].
-    Compara los N primeros deltas con tolerancia ±1 semitono.
+    Similitud entre dos contornos melódicos [0, 1] por alineamiento.
+    Sustituir un intervalo cuesta min(|Δ|,4)/4 (parecidos ⇒ barato).
     """
-    if not c1 or not c2:
-        return 0.0
-    n = min(len(c1), len(c2), 8)
-    matches = sum(1 for i in range(n) if abs(c1[i] - c2[i]) <= 1)
-    return matches / n
+    return _edit_sim(list(c1), list(c2), lambda x, y: min(abs(x - y), 4) / 4.0)
 
 
 def rhythm_similarity(r1: list[float], r2: list[float]) -> float:
-    """Similitud rítmica [0, 1]. Tolerancia ±20%."""
-    if not r1 or not r2:
-        return 0.0
-    n = min(len(r1), len(r2), 8)
-    matches = sum(1 for i in range(n) if abs(r1[i] - r2[i]) < 0.2)
-    return matches / n
+    """Similitud rítmica [0, 1] por alineamiento sobre la razón de duraciones
+    (coste = |log2(x/y)| limitado a 1)."""
+    import math as _m
+    def c(x, y):
+        x, y = max(x, 0.05), max(y, 0.05)
+        return min(abs(_m.log2(x / y)), 1.0)
+    return _edit_sim(list(r1), list(r2), c)
 
 
 def motif_similarity(fp_a: dict, fp_b: dict) -> float:
     """
     Similitud global entre dos huellas de motivo [0, 1].
-    Combina contorno (60%) + ritmo (40%).
+    Combina contorno (60%) + ritmo (40%), por alineamiento.
     """
     cs = contour_similarity(fp_a.get("contour", []), fp_b.get("contour", []))
     rs = rhythm_similarity(fp_a.get("rhythm", []), fp_b.get("rhythm", []))
@@ -1180,7 +1240,7 @@ def _copy_midi(src: str, dst: str) -> bool:
 
 def trace_appearances(bank: dict,
                        midi_path: str,
-                       threshold: float = 0.55,
+                       threshold: float = 0.70,
                        verbose: bool = False) -> dict:
     """
     Busca apariciones de los motivos del banco en una obra ya compuesta.
@@ -1213,38 +1273,55 @@ def trace_appearances(bank: dict,
         ticks_per_bar = 480 * 4
 
     detections = []
+    line = extract_melody_line(midi_path) or notes
 
-    # Sliding window de ~4 notas
-    window_size = 4
-    for start_idx in range(len(notes) - window_size + 1):
-        window_notes = notes[start_idx:start_idx + window_size]
-        w_fp = {
-            "contour": build_contour_fingerprint(window_notes),
-            "rhythm":  build_rhythm_fingerprint(window_notes),
-        }
-        w_bar = int(window_notes[0][2] / ticks_per_bar)
-
-        for motif_name, motif in motifs.items():
-            m_fp = motif.get("fingerprint", {})
-            sim  = motif_similarity(m_fp, w_fp)
-
-            if sim >= threshold:
-                # Evitar duplicados en el mismo compás
-                already = any(
-                    d["motif"] == motif_name and abs(d["bar"] - w_bar) < 2
-                    for d in detections
-                )
-                if not already:
-                    detections.append({
-                        "motif":      motif_name,
-                        "bar":        w_bar,
-                        "similarity": round(sim, 3),
-                        "notes_idx":  start_idx,
-                        "type":       "detected",
-                    })
-                    if verbose:
-                        print(f"  ✓ '{motif_name}' detectado en compás {w_bar} "
-                              f"(similitud {sim:.2f})")
+    for motif_name, motif in motifs.items():
+        fps = [motif.get("fingerprint", {})]
+        if motif.get("original_fingerprint"):
+            fps.append(motif["original_fingerprint"])
+        for m_fp in fps:
+            mc = m_fp.get("contour", [])
+            mr = m_fp.get("rhythm", [])
+            m_len = len(mc) + 1
+            if m_len < 3:
+                continue
+            variants = (("original", mc), ("inversion", [-x for x in mc]))
+            for start_idx in range(len(line) - m_len + 2):
+                best = (0.0, None, 0)
+                for L in (m_len, m_len - 1, m_len + 1):
+                    if L < 3 or start_idx + L > len(line):
+                        continue
+                    w = line[start_idx:start_idx + L]
+                    wc = build_contour_fingerprint(w)
+                    wr = build_rhythm_fingerprint(w)
+                    rs = rhythm_similarity(mr, wr)
+                    for vname, vc in variants:
+                        cs = contour_similarity(vc, wc)
+                        sim = 0.6 * cs + 0.4 * rs
+                        if sim > best[0]:
+                            best = (sim, vname, L)
+                sim, vname, L = best
+                if vname is None or sim < threshold:
+                    continue
+                w_bar = int(line[start_idx][2] / ticks_per_bar)
+                prev = [d for d in detections
+                        if d["motif"] == motif_name and abs(d["bar"] - w_bar) < 2]
+                if prev:
+                    if sim > prev[0]["similarity"]:       # conservar la mejor
+                        prev[0].update(similarity=round(sim, 3), bar=w_bar,
+                                       notes_idx=start_idx, variant=vname)
+                    continue
+                detections.append({
+                    "motif":      motif_name,
+                    "bar":        w_bar,
+                    "similarity": round(sim, 3),
+                    "notes_idx":  start_idx,
+                    "variant":    vname,
+                    "type":       "detected",
+                })
+                if verbose:
+                    print(f"  ✓ '{motif_name}' ({vname}) en compás {w_bar} "
+                          f"(similitud {sim:.2f})")
 
     detections.sort(key=lambda x: x["bar"])
 
@@ -1386,6 +1463,8 @@ def propagate_mutation(bank: dict,
                 if result.returncode == 0 and Path(out_path).exists():
                     # Actualizar el banco con la nueva versión mutada
                     motifs[name]["midi"] = out_path
+                    if "original_fingerprint" not in motifs[name]:
+                        motifs[name]["original_fingerprint"] = motifs[name].get("fingerprint", {})
                     motifs[name]["fingerprint"] = fingerprint_motif(out_path, verbose)
                     print(f"  ✓ '{name}' mutado → {Path(out_path).name}")
                 else:
@@ -1826,15 +1905,15 @@ def main():
     # ── trace ─────────────────────────────────────────────────────────────────
     p_trace = sub.add_parser("trace", parents=[common], help="Detectar apariciones en obra existente")
     p_trace.add_argument("midi", help="MIDI de la obra completa")
-    p_trace.add_argument("--threshold", type=float, default=0.55,
-                          help="Umbral de similitud 0-1 (default: 0.55)")
+    p_trace.add_argument("--threshold", type=float, default=0.70,
+                          help="Umbral de similitud 0-1 (default: 0.70)")
     p_trace.add_argument("--output", default=None,
                           help="Guardar resultado en JSON")
 
     # ── report ────────────────────────────────────────────────────────────────
     p_rep = sub.add_parser("report", parents=[common], help="Mapa visual de apariciones")
     p_rep.add_argument("midi", help="MIDI de la obra completa")
-    p_rep.add_argument("--threshold", type=float, default=0.55)
+    p_rep.add_argument("--threshold", type=float, default=0.70)
     p_rep.add_argument("--output", default=None, help="Guardar resultado en JSON")
 
     # ── propagate ─────────────────────────────────────────────────────────────

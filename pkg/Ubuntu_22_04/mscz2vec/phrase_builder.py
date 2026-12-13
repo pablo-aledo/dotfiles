@@ -2,7 +2,16 @@
 """
 phrase_builder.py — Phrase Builder: motor de sintaxis melódica: antecedente /
 consecuente
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — correcciones:
+  · Cadencias con ARMONÍA real (bajo + triada): AC/IAC/HC/DC/PC/modal; IAC usa
+    el acorde de tónica invertido y soprano en la 3ª. Antes eran dos notas
+    sueltas.
+  · La cadencia ocupa 1 compás (antes 2, y la última nota solapaba el inicio de
+    la sección siguiente).
+  · _fit_motif_to_bars recorta/repite en lugar de estirar (duraciones no métricas).
+  · La salida MIDI es ahora monofónica en la melodía + acordes en las cadencias.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -646,82 +655,77 @@ def resolve_to_cadence(motif: List[MotifNote], cadence_type: str,
                         root_pc: int, mode: str,
                         beats_per_bar: int = 4) -> List[MotifNote]:
     """
-    Ajusta las últimas notas del motivo para que terminen en la cadencia indicada.
-    Devuelve las notas de cadencia (2 acordes = 2 × beats_per_bar).
+    Genera la cadencia (v1.1): UN compás con dos acordes (medio compás cada uno).
+    Devuelve la melodía (2 notas) más los acordes (bajo + triada) con
+    armonía real:
+      AC  V → I   (fundamental en soprano y bajo)
+      IAC V → I6  (soprano en la 3ª, bajo en la 3ª: acorde invertido)
+      HC  I → V   (semicadencia)
+      DC  V → vi  (engañosa)
+      PC  IV → I  (plagal)
+      modal bVII → i
+    El compás de cadencia ocupa exactamente beats_per_bar (antes eran 2 compases
+    y se solapaba con la sección siguiente).
     """
     intervals = SCALE_INTERVALS.get(mode, SCALE_INTERVALS["major"])
-
-    def pitch_for_degree(degree_semitones: int, target_range=(60, 80)):
-        pc = (root_pc + degree_semitones) % 12
-        for p in range(target_range[0], target_range[1] + 1):
-            if p % 12 == pc:
-                return p
-        return 60 + degree_semitones
-
-    # Construir las notas de cadencia
-    cadence_notes = []
     if not motif:
-        return cadence_notes
-
+        return []
     last_offset = max(n.offset + n.duration for n in motif)
+    last_offset = math.ceil(last_offset / beats_per_bar - 1e-9) * beats_per_bar   # compás entero
+    h = beats_per_bar / 2.0
 
-    if cadence_type == "AC":
-        # V → I: dominante → tónica
-        dom_pitch   = pitch_for_degree(intervals[4])  # 5° grado
-        tonic_pitch = pitch_for_degree(0)
-        cadence_notes = [
-            MotifNote(dom_pitch,   beats_per_bar,     70, last_offset),
-            MotifNote(tonic_pitch, beats_per_bar,     75, last_offset + beats_per_bar),
-        ]
-    elif cadence_type == "IAC":
-        # V → I pero soprano en 3ª o 5ª
-        dom_pitch   = pitch_for_degree(intervals[4])
-        third_pitch = pitch_for_degree(intervals[2])  # 3° de la tónica
-        cadence_notes = [
-            MotifNote(dom_pitch,   beats_per_bar, 70, last_offset),
-            MotifNote(third_pitch, beats_per_bar, 72, last_offset + beats_per_bar),
-        ]
-    elif cadence_type == "HC":
-        # I → V: tónica → dominante (tensión abierta)
-        tonic_pitch = pitch_for_degree(0)
-        dom_pitch   = pitch_for_degree(intervals[4])
-        cadence_notes = [
-            MotifNote(tonic_pitch, beats_per_bar, 70, last_offset),
-            MotifNote(dom_pitch,   beats_per_bar, 65, last_offset + beats_per_bar),
-        ]
-    elif cadence_type == "DC":
-        # V → vi: engañosa
-        dom_pitch    = pitch_for_degree(intervals[4])
-        submed_pitch = pitch_for_degree(intervals[5])
-        cadence_notes = [
-            MotifNote(dom_pitch,    beats_per_bar, 70, last_offset),
-            MotifNote(submed_pitch, beats_per_bar, 68, last_offset + beats_per_bar),
-        ]
-    elif cadence_type == "PC":
-        # IV → I: plagal
-        sub_pitch   = pitch_for_degree(intervals[3])
-        tonic_pitch = pitch_for_degree(0)
-        cadence_notes = [
-            MotifNote(sub_pitch,   beats_per_bar, 70, last_offset),
-            MotifNote(tonic_pitch, beats_per_bar, 75, last_offset + beats_per_bar),
-        ]
-    elif cadence_type == "modal":
-        # bVII → i: cadencia modal
-        bvii_pc    = (root_pc + 10) % 12   # pitch class del bVII
-        bvii_pitch = pitch_for_degree(bvii_pc - root_pc if bvii_pc >= root_pc
-                                      else bvii_pc - root_pc + 12)
-        tonic_pitch = pitch_for_degree(0)
-        cadence_notes = [
-            MotifNote(bvii_pitch,  beats_per_bar, 70, last_offset),
-            MotifNote(tonic_pitch, beats_per_bar, 73, last_offset + beats_per_bar),
-        ]
+    def place(pc, lo):
+        p_ = lo + ((pc - lo) % 12)
+        return p_
 
-    return cadence_notes
+    def triad_pcs(root_semi, quality):
+        third = 4 if quality == "M" else 3
+        return [(root_pc + root_semi) % 12, (root_pc + root_semi + third) % 12,
+                (root_pc + root_semi + 7) % 12]
 
+    minor_like = mode in ("minor", "aeolian", "dorian", "phrygian", "locrian")
+    t_q = "m" if minor_like else "M"
+    def chord(name):
+        """(pcs de la triada, índice de la nota del bajo)"""
+        if name == "I":   return triad_pcs(0, t_q), 0
+        if name == "I6":  return triad_pcs(0, t_q), 1
+        if name == "V":   return triad_pcs(intervals[4], "M"), 0   # V siempre mayor
+        if name == "IV":  return triad_pcs(intervals[3], "m" if minor_like else "M"), 0
+        if name == "vi":  return triad_pcs(intervals[5], "m" if not minor_like else "M"), 0
+        if name == "bVII": return triad_pcs(10, "M"), 0
+        return triad_pcs(0, t_q), 0
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  CONSTRUCTORES DE FORMA
-# ══════════════════════════════════════════════════════════════════════════════
+    plan = {
+        "AC":    (("V", None), ("I", 0)),
+        "IAC":   (("V", None), ("I6", 2)),
+        "HC":    (("I", 0), ("V", None)),
+        "DC":    (("V", None), ("vi", None)),
+        "PC":    (("IV", None), ("I", 0)),
+        "modal": (("bVII", None), ("I", 0)),
+    }.get(cadence_type)
+    if plan is None:
+        return []
+
+    out = []
+    for i, (cname, _) in enumerate(plan):
+        pcs, bass_i = chord(cname)
+        off = last_offset + i * h
+        # soprano: AC/PC/modal/IAC acaban en 1ª/3ª (según tipo); resto: nota del acorde más próxima a 72
+        if i == 1 and cadence_type in ("AC", "PC", "modal"):
+            sop_pc = pcs[0]
+        elif i == 1 and cadence_type == "IAC":
+            sop_pc = pcs[1]
+        elif cname in ("V",) and i == 0:
+            sop_pc = pcs[0]
+        else:
+            sop_pc = pcs[0]
+        out.append(MotifNote(place(sop_pc, 67), h, 72 if i == 1 else 70, off))
+        # armonía: bajo + acorde cerrado por debajo de la melodía
+        out.append(MotifNote(place(pcs[bass_i], 40), h, 62, off))
+        for pc in pcs:
+            out.append(MotifNote(place(pc, 52), h, 52, off))
+    return out
+
 
 def _offset_notes(notes: List[MotifNote], delta: float) -> List[MotifNote]:
     """Desplaza todos los offsets en delta beats."""
@@ -732,37 +736,28 @@ def _offset_notes(notes: List[MotifNote], delta: float) -> List[MotifNote]:
 def _fit_motif_to_bars(motif: List[MotifNote], target_bars: int,
                         beats_per_bar: int = 4) -> List[MotifNote]:
     """
-    Ajusta el motivo para que quepa en target_bars compases.
-    Si el motivo es más corto, lo repite / aumenta.
-    Si es más largo, lo trunca.
+    Ajusta el motivo a target_bars compases SIN deformar el ritmo (antes se
+    estiraba por un factor y salían duraciones no métricas): si sobra se
+    recorta, si falta se repite el motivo (en compases enteros) hasta llenar.
     """
-    target_beats = target_bars * beats_per_bar
-    motif_dur = max(n.offset + n.duration for n in motif) if motif else beats_per_bar
-
+    target_beats = max(1, target_bars) * beats_per_bar
+    if not motif:
+        return motif
+    motif_dur = max(n.offset + n.duration for n in motif)
     if motif_dur < 0.01:
         return motif
-
-    factor = target_beats / motif_dur
-
-    if abs(factor - 1.0) < 0.1:
-        return deepcopy(motif)
-    elif factor >= 1.5:
-        # Aumentación
-        return augment_motif(deepcopy(motif), factor)
-    elif factor <= 0.6:
-        # Diminución
-        return diminish_motif(deepcopy(motif), factor)
-    else:
-        # Ajuste fino: pequeño stretch temporal
-        result = []
+    period = max(beats_per_bar, math.ceil(motif_dur / beats_per_bar - 1e-9) * beats_per_bar)
+    out = []
+    k = 0
+    while k * period < target_beats - 1e-6:
         for n in motif:
-            result.append(MotifNote(
-                pitch=n.pitch,
-                duration=n.duration * factor,
-                velocity=n.velocity,
-                offset=n.offset * factor,
-            ))
-        return result
+            on = n.offset + k * period
+            if on >= target_beats - 1e-6:
+                continue
+            out.append(MotifNote(n.pitch, min(n.duration, target_beats - on),
+                                 n.velocity, on))
+        k += 1
+    return out
 
 
 def _vary_motif(motif: List[MotifNote], phrase_type: str,
@@ -933,7 +928,7 @@ def build_bar_form(motif: List[MotifNote], root_pc: int, mode: str,
     Clásica del Meistersinger y coral luterano.
     """
     third = bars // 3
-    two_third = bars - third
+    two_third = bars - 2 * third   # el resto de compases (antes sumaba de más)
     beats_t = third * beats_per_bar
     beats_2t = two_third * beats_per_bar
 
@@ -1028,7 +1023,8 @@ def build_ternary(motif: List[MotifNote], root_pc: int, mode: str,
     )
 
     section_a2 = _vary_motif(deepcopy(motif), "parallel", root_pc, mode, 2)
-    section_a2 = _fit_motif_to_bars(section_a2, third - 1, beats_per_bar)
+    a2_bars = bars - 2 * third
+    section_a2 = _fit_motif_to_bars(section_a2, a2_bars - 1, beats_per_bar)
     section_a2 = _offset_notes(section_a2, 2 * beats_t)
     cad_a2 = _offset_notes(
         resolve_to_cadence(
@@ -1044,7 +1040,7 @@ def build_ternary(motif: List[MotifNote], root_pc: int, mode: str,
     return [
         PhraseSection("A",  section_a,  0.0, third, "AC", cad_a),
         PhraseSection("B",  section_b,  beats_t, third, "DC", cad_b),
-        PhraseSection("A2", section_a2, 2 * beats_t, third, "AC", cad_a2),
+        PhraseSection("A2", section_a2, 2 * beats_t, a2_bars, "AC", cad_a2),
     ]
 
 

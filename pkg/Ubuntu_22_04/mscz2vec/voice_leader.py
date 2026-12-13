@@ -2,7 +2,18 @@
 """
 voice_leader.py — Voice Leader: motor de voice leading para bloques de acordes
 SATB
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — correcciones de diseño:
+  · Búsqueda en HAZ (beam search, --beam, default 16) con puntuación acumulada
+    en vez de elección voraz paso a paso: un buen movimiento en el acorde k ya
+    no puede forzar paralelas o saltos en k+1 sin que se pague en la suma.
+  · R10 real: la 7ª del acorde ANTERIOR debe bajar por grado (1-2 st); la
+    comprobación anterior miraba la 7ª del acorde nuevo.
+  · Completitud: se penaliza omitir fundamental, 3ª (o su sustituta en sus2/sus4)
+    o 7ª de los acordes con séptima.
+  · El estilo ahora actúa en todos los acordes: 'close' penaliza S–T > 8ª,
+    'open' penaliza S–T ≤ 8ª (antes solo cambiaba el primer acorde).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -123,6 +134,7 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --listen       bool  default=false  # Reproducir al terminar (requiere pygame)
 --verbose      bool  default=false  # Informe regla a regla
 --seed         int   default=42  # Semilla aleatoria
+--beam         int   default=16 min=1  # Anchura del haz de la búsqueda global
 @end
 
 ────────────────────────────────────────────────────────────────────────────
@@ -573,15 +585,18 @@ def _evaluate_voicing(prev: ChordBlock, cand: Tuple[int, int, int, int],
         elif leap > 7: # 6ª mayor
             score -= 0.1
 
-    # ── R08: Resolución de 7ª ────────────────────────────────────────────────
-    if quality in ("7", "M7", "m7", "dim7", "m7b5"):
-        seventh_pc = (root_pc + CHORD_INTERVALS[quality][3]) % 12
-        for vi, (now, prev_p) in enumerate(zip(voices_now, voices_prev)):
-            if vi in fixed:
-                continue
-            if prev_p % 12 == seventh_pc:
-                if now > prev_p:  # la 7ª debería bajar
-                    violations.append(f"R08:7a_no_resuelve_{voice_names[vi]}")
+    # ── R08/R10: la 7ª del acorde ANTERIOR baja por grado ───────────────────
+    if prev.quality in ("7", "M7", "m7", "dim7", "m7b5", "mM7", "9", "M9"):
+        ivs = CHORD_INTERVALS.get(prev.quality, [])
+        if len(ivs) >= 4:
+            seventh_prev = (prev.root_pc + ivs[3]) % 12
+            for vi, (now, prev_p) in enumerate(zip(voices_now, voices_prev)):
+                if vi in fixed or prev_p % 12 != seventh_prev:
+                    continue
+                if prev.quality in ("M7", "m7", "mM7", "M9") and now == prev_p:
+                    continue          # 7ª diatónica sostenida como nota común
+                if not (-2 <= now - prev_p <= -1):
+                    violations.append(f"R10:7a_no_resuelve_{voice_names[vi]}")
                     score -= 0.3
 
     # ── R09: Sensible resuelve hacia arriba ──────────────────────────────────
@@ -609,6 +624,27 @@ def _evaluate_voicing(prev: ChordBlock, cand: Tuple[int, int, int, int],
     if lt_count > 1:
         violations.append("R12:sensible_duplicada")
         score -= 0.3
+
+    # ── Completitud del acorde ───────────────────────────────────────────────
+    cp = chord_pcs(root_pc, quality)
+    present = {v % 12 for v in voices_now}
+    need = [cp[0]]
+    if len(cp) > 1:
+        need.append(cp[1])
+    ivs_q = CHORD_INTERVALS.get(quality, [])
+    if len(ivs_q) >= 4 and ivs_q[3] in (9, 10, 11):
+        need.append(cp[3])
+    w_missing = 0.15 if fixed else 0.4
+    for npc in need:
+        if npc not in present:
+            violations.append("R15:acorde_incompleto")
+            score -= w_missing
+
+    # ── Estilo (aplica a todos los acordes) ──────────────────────────────────
+    if style == "close" and s - t > 12:
+        score -= 0.15
+    elif style == "open" and s - t <= 12:
+        score -= 0.15
 
     # ── Bonus: movimiento mínimo total ───────────────────────────────────────
     total_motion = sum(abs(n - p) for n, p in zip(voices_now, voices_prev))
@@ -722,6 +758,7 @@ def voice_lead_progression(
     seed: int = 42,
     verbose: bool = False,
     alto_hints: Optional[List[Optional[int]]] = None,
+    beam: int = 16,
 ) -> Tuple[List[ChordBlock], VLReport]:
     """
     Genera voice leading SATB para una progresión de acordes.
@@ -775,59 +812,64 @@ def voice_lead_progression(
     if verbose:
         print(f"  [1/{len(chords)}] {first_name:8s} → S={s0} A={a0} T={t0} B={b0}  (inicial)")
 
-    # ── Acordes siguientes: búsqueda de mejor candidato ──────────────────────
+    # ── Acordes siguientes: BÚSQUEDA EN HAZ con puntuación acumulada ─────────
+    beam_w = max(1, int(beam))
+    beam_states = [(0.0, [first_block])]       # (puntuación acumulada, camino)
     for idx, (chord_name, dur) in enumerate(chords[1:], start=1):
         root_pc, quality = parse_chord_name(chord_name)
-        prev = result[-1]
-
-        candidates = _generate_candidates(
-            root_pc, quality, style, prev, soprano_hints[idx], alto_hints[idx]
-        )
-
-        best_cand = None
-        best_score = -9999.0
-        best_viols = []
-
-        for cand in candidates:
-            sc, viols = _evaluate_voicing(
-                prev, cand, root_pc, quality, key_pc, is_major, style, _fixed(idx)
+        expanded = {}
+        for cum, path in beam_states:
+            prev = path[-1]
+            cands = _generate_candidates(
+                root_pc, quality, style, prev, soprano_hints[idx], alto_hints[idx]
             )
-            if sc > best_score:
-                best_score = sc
-                best_cand  = cand
-                best_viols = viols
+            for cand in cands:
+                sc, viols = _evaluate_voicing(
+                    prev, cand, root_pc, quality, key_pc, is_major, style, _fixed(idx)
+                )
+                total = cum + sc
+                key_ = (id(path), cand)
+                # un mismo voicing alcanzado desde distintos caminos: se conserva
+                # el de mejor puntuación acumulada (poda de Viterbi sobre el haz)
+                prev_best = expanded.get(cand)
+                if prev_best is None or total > prev_best[0]:
+                    expanded[cand] = (total, path, sc, viols)
+        ranked = sorted(expanded.items(), key=lambda kv: -kv[1][0])[:beam_w]
+        new_states = []
+        for cand, (total, path, sc, viols) in ranked:
+            s_, a_, t_, b_ = cand
+            blk = ChordBlock(
+                soprano=s_, alto=a_, tenor=t_, bass=b_, duration_beats=dur,
+                chord_name=chord_name, root_pc=root_pc, quality=quality,
+                violations=viols, score=sc,
+            )
+            new_states.append((total, path + [blk]))
+        beam_states = new_states
 
-        s, a, t, b = best_cand
-        block = ChordBlock(
-            soprano=s, alto=a, tenor=t, bass=b,
-            duration_beats=dur,
-            chord_name=chord_name, root_pc=root_pc, quality=quality,
-            violations=best_viols,
-            score=best_score,
-        )
-        result.append(block)
+    result = max(beam_states, key=lambda st: st[0])[1]
 
-        # Acumular informe
-        report.total_violations += len(best_viols)
-        for v in best_viols:
+    # ── Informe y verbose a partir del camino elegido ────────────────────────
+    for idx in range(1, len(result)):
+        block, prev = result[idx], result[idx - 1]
+        viols = block.violations
+        report.total_violations += len(viols)
+        for v in viols:
             rule = v.split(":")[0]
             report.violations_by_rule[rule] = report.violations_by_rule.get(rule, 0) + 1
-
         if verbose:
-            viols_str = ", ".join(best_viols) if best_viols else "sin violaciones"
-            print(f"  [{idx+1}/{len(chords)}] {chord_name:8s} → "
-                  f"S={s} A={a} T={t} B={b}  score={best_score:.2f}  [{viols_str}]")
-
-        # Guardar transición en el informe
+            viols_str = ", ".join(viols) if viols else "sin violaciones"
+            print(f"  [{idx+1}/{len(chords)}] {block.chord_name:8s} → "
+                  f"S={block.soprano} A={block.alto} T={block.tenor} B={block.bass}  "
+                  f"score={block.score:.2f}  [{viols_str}]")
         report.transitions.append({
             "from": prev.chord_name,
-            "to":   chord_name,
+            "to":   block.chord_name,
             "motion": {
-                "S": s - prev.soprano, "A": a - prev.alto,
-                "T": t - prev.tenor,   "B": b - prev.bass,
+                "S": block.soprano - prev.soprano, "A": block.alto - prev.alto,
+                "T": block.tenor - prev.tenor,     "B": block.bass - prev.bass,
             },
-            "violations": best_viols,
-            "score": best_score,
+            "violations": viols,
+            "score": block.score,
         })
 
     # ── Calcular métricas globales del informe ────────────────────────────────
@@ -1203,6 +1245,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Reproducir al terminar (requiere pygame)")
     p.add_argument("--verbose", action="store_true",
                    help="Informe regla a regla")
+    p.add_argument("--beam", type=int, default=16,
+                   help="Anchura del haz de la búsqueda global (1 = voraz)")
     p.add_argument("--seed", type=int, default=42,
                    help="Semilla aleatoria (default: 42)")
     return p
@@ -1314,6 +1358,7 @@ def main():
             alto_hints=alto_hints,
             seed=args.seed,
             verbose=args.verbose,
+            beam=args.beam,
         )
 
         if args.score_report or args.verbose:

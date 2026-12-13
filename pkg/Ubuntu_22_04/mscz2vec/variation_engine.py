@@ -1,7 +1,14 @@
 """
 variation_engine.py — Variation Engine: motor de variaciones musicales
 automáticas
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — correcciones:
+  · _scale_melody_to_bars ya NO estira el tiempo hasta llenar n_bars (eso
+    anulaba la aumentación V04 y la diminución V05, que salían idénticas a la
+    melodía original): ahora recorta si sobra y repite el tema si falta.
+  · Retrógrado (V02/V03) refleja los inicios en el tiempo conservando los
+    silencios (antes encadenaba duraciones y los borraba).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -316,12 +323,9 @@ def variation_retrograde(dna, melody, n_bars, seed=42):
         return _empty_variation(dna, n_bars)
 
     # Reordenar notas en orden inverso, manteniendo sus duraciones
-    total_dur = sum(d for _, _, d, _ in melody)
-    retro = []
-    cursor = 0.0
-    for (_, p, d, v) in reversed(melody):
-        retro.append((cursor, p, d, v))
-        cursor += d
+    total_len = max(o + d for o, _, d, _ in melody)
+    retro = sorted(((total_len - (o + d), p, d, v) for o, p, d, v in melody),
+                   key=lambda x: x[0])
 
     retro = _scale_melody_to_bars(retro, n_bars, bpb)
     ec, fg = _build_controllers(dna, n_bars)
@@ -341,13 +345,10 @@ def variation_retrograde_inversion(dna, melody, n_bars, seed=42):
 
     # Invertir
     inv = [(o, int(2 * center - p), d, v) for o, p, d, v in melody]
-    # Retrógrado
-    cursor = 0.0
-    retro_inv = []
-    for (_, p, d, v) in reversed(inv):
-        snapped = _snap_to_scale(p, key_obj)
-        retro_inv.append((cursor, snapped, d, v))
-        cursor += d
+    # Retrógrado (refleja inicios, conserva silencios)
+    total_len = max((o + d for o, _, d, _ in inv), default=0.0)
+    retro_inv = sorted(((total_len - (o + d), _snap_to_scale(p, key_obj), d, v)
+                        for o, p, d, v in inv), key=lambda x: x[0])
 
     retro_inv = _scale_melody_to_bars(retro_inv, n_bars, bpb)
     ec, fg = _build_controllers(dna, n_bars)
@@ -718,15 +719,25 @@ def variation_counterpoint(dna, melody, n_bars, seed=42):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _scale_melody_to_bars(melody, n_bars, bpb):
-    """Escala temporalmente la melodía para que llene exactamente n_bars compases."""
+    """Ajusta la melodía a n_bars compases SIN alterar su ritmo: recorta lo que
+    exceda y repite el material (en bloques de compases enteros) si falta."""
     if not melody:
         return melody
-    total_beats_target = n_bars * bpb
-    total_beats_src = max(o + d for o, _, d, _ in melody)
-    if total_beats_src <= 0:
+    target = n_bars * bpb
+    src_len = max(o + d for o, _, d, _ in melody)
+    if src_len <= 0:
         return melody
-    scale = total_beats_target / total_beats_src
-    return [(o * scale, p, d * scale, v) for o, p, d, v in melody]
+    period = max(bpb, math.ceil(src_len / bpb - 1e-9) * bpb)
+    out = []
+    rep_i = 0
+    while rep_i * period < target:
+        off = rep_i * period
+        for o, p, d, v in melody:
+            if o + off >= target - 1e-6:
+                continue
+            out.append((o + off, p, min(d, target - (o + off)), v))
+        rep_i += 1
+    return sorted(out, key=lambda x: x[0])
 
 
 def _empty_variation(dna, n_bars):

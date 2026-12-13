@@ -2,7 +2,13 @@
 r"""
 modulator.py — Modulator: modulación continua y musicalmente informada de
 parámetros MIDI
-(versión 2.0).
+(versión 2.1).
+
+v2.1 — los parámetros se COMPONEN: antes cada apply_* leía el análisis del MIDI
+original (raw_notes), de modo que density/articulation reconstruían las notas
+desde el original y borraban lo hecho por tension/register/dynamics. Ahora,
+con varios parámetros, tras cada uno se re-analiza el MIDI ya modificado y el
+siguiente opera sobre ese estado vivo.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -11,7 +17,7 @@ MEJORAS v2.0 sobre v1.0:
 [1] Análisis armónico por compás — tonalidad local, perfiles Krumhansl
 [2] Separación de voces — melodía / bajo / armonía tratadas individualmente
 [3] Density con grid rítmica — notas de paso en subdivisiones coherentes
-[4] Tension con voice-leading — séptimas/novenas con resolución planificada
+[4] Tension — alteración cromática/diatónica de notas (NO hay armonización con séptimas/novenas)
 [5] Scope por voz con offset configurable (stagger entre voces)
 [6] Detección de estructura formal — respeta cadencias y cierres de frase
 [7] Smoothing entre compases — crossfade en boundaries de parámetros
@@ -143,7 +149,7 @@ from typing import Optional
 
 import numpy as np
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  CONSTANTES
@@ -1106,24 +1112,48 @@ def modulate_midi(
         use_groove_map=use_groove_map, voice=voice, voice_stagger=voice_stagger,
     )
 
-    APPLY = {
-        "density":      engine.apply_density,
-        "tension":      engine.apply_tension,
-        "dynamics":     engine.apply_dynamics,
-        "register":     engine.apply_register,
-        "articulation": engine.apply_articulation,
-        "tempo":        engine.apply_tempo,
-        "rhythm":       engine.apply_rhythm,
-        "spread":       engine.apply_spread,
-        "contour":      engine.apply_contour,
-        "brightness":   engine.apply_brightness,
-    }
+    def _make_apply(eng):
+        return {
+            "density":      eng.apply_density,
+            "tension":      eng.apply_tension,
+            "dynamics":     eng.apply_dynamics,
+            "register":     eng.apply_register,
+            "articulation": eng.apply_articulation,
+            "tempo":        eng.apply_tempo,
+            "rhythm":       eng.apply_rhythm,
+            "spread":       eng.apply_spread,
+            "contour":      eng.apply_contour,
+            "brightness":   eng.apply_brightness,
+        }
+    APPLY = _make_apply(engine)
 
-    for param in params:
+    import tempfile, os as _os
+    tmp_files = []
+    for k, param in enumerate(params):
+        if k > 0:
+            # v2.1: re-analizar el estado ACTUAL para que este parámetro no pise
+            # los anteriores (los apply_* leen A.raw_notes / pitch_map del análisis)
+            fd, tmp = tempfile.mkstemp(suffix=".mid")
+            _os.close(fd)
+            tmp_files.append(tmp)
+            mid.save(tmp)
+            A = MusicAnalysis(tmp, verbose=False)
+            mid = mido.MidiFile(tmp)
+            engine = ModulationEngine(
+                mid=mid, A=A, verbose=verbose,
+                smooth_beats=smooth_beats, respect_cadences=respect_cadences,
+                use_groove_map=use_groove_map, voice=voice, voice_stagger=voice_stagger,
+            )
+            APPLY = _make_apply(engine)
         s_eff, e_eff = get_voice_scope(scope_start, scope_end, voice, voice_stagger, n_bars) \
                        if voice_stagger > 0 else (scope_start, scope_end)
         print(f"  ▶ Aplicando {param}…")
         APPLY[param](curve=curves[param], intensity=intensity, s=s_eff, e=e_eff)
+    for _t in tmp_files:
+        try:
+            _os.remove(_t)
+        except OSError:
+            pass
 
     out_path = output or _auto_output_name(input_path, params, curve)
     mid.save(_ensure_parent(out_path))

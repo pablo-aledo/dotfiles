@@ -2,7 +2,19 @@
 """
 section_score.py — Section Score: detección de secciones musicalmente
 incoherentes en ficheros MIDI
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — correcciones en lo que se mide:
+  · Eje tonal: ya no compara con la escala GLOBAL (castigaba cualquier
+    modulación). Mide si el segmento es tonalmente claro respecto a SU mejor
+    tonalidad local (Krumhansl) y solo suma penalización por alejarse de la
+    tónica global más de 1 paso en el círculo de quintas.
+  · Ejes estructural y vecinal: el z-score interno siempre produce «anomalías»
+    aunque la obra sea homogénea, y la distancia coseno era casi ciega. Ahora
+    la distancia es ABSOLUTA (RMS en unidades de «cambio relevante»), así que una
+    pieza coherente puntúa bajo y --threshold tiene significado absoluto.
+  · Avisos explícitos cuando falta un módulo hermano (harvester, mscz2vec,
+    melody_adapter, completer): antes el eje rítmico devolvía 0.0 sin decirlo.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -172,6 +184,11 @@ def _load_module(name: str):
     """Carga un módulo del ecosistema situado en el mismo directorio."""
     path = _SCRIPT_DIR / f"{name}.py"
     if not path.exists():
+        _eff = {'harvester': 'segmentación forma/textura/cadencia cae a ventanas fijas',
+                'mscz2vec': 'el eje rítmico queda a 0.0 (desactivado)',
+                'melody_adapter': 'sin compatibilidad melodía-acordes en el eje tonal',
+                'completer': 'tonalidad por detección propia (Krumhansl)'}.get(name, 'funciones degradadas')
+        print(f"  [AVISO] Falta {name}.py junto a este script: {_eff}.")
         return None
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -500,7 +517,7 @@ def build_segments(mid: MidiFile, midi_path: str, notes: list,
 #  DESCRIPTOR DE COMPÁS / SEGMENTO (propio, no depende de harvester)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _descriptor_for_notes(notes_in_seg: list, bar_ticks: int) -> np.ndarray:
+def _descriptor_for_notes(notes_in_seg: list, bar_ticks: int, n_bars: float = 1.0) -> np.ndarray:
     """
     Vector de 8 características para un conjunto de notas.
     Compatible con harvester.descriptor_for_window pero autónomo.
@@ -513,7 +530,7 @@ def _descriptor_for_notes(notes_in_seg: list, bar_ticks: int) -> np.ndarray:
     durations  = [n[1] - n[0] for n in notes_in_seg]
     intervals  = np.diff(pitches) if len(pitches) > 1 else [0]
 
-    density    = len(notes_in_seg) / max(bar_ticks, 1)
+    density    = len(notes_in_seg) / max(bar_ticks, 1) / max(n_bars, 1e-9)
     mean_pitch = np.mean(pitches)
     pitch_std  = np.std(pitches)
     mean_vel   = np.mean(velocities)
@@ -735,15 +752,39 @@ def _score_tonal(seg_notes: list, seg_melody: list, chord_timeline: list,
     reasons = []
     scores = []
 
-    # a) Escala global
-    scale_pcs = global_profile['scale_pitches']
-    if scale_pcs and seg_notes:
-        pitches = [n[2] for n in seg_notes]
-        out_of_scale = sum(1 for p in pitches if (p % 12) not in scale_pcs)
-        oos_ratio = out_of_scale / len(pitches)
-        scores.append(oos_ratio)
-        if oos_ratio > 0.3:
-            reasons.append(f"fuera de escala: {oos_ratio:.0%} de notas")
+    # a) Claridad tonal LOCAL (mejor tonalidad del propio segmento) + distancia
+    #    a la tónica global en el círculo de quintas (modular a una vecina es normal).
+    if seg_notes:
+        counts = np.zeros(12)
+        for n in seg_notes:
+            counts[n[2] % 12] += max(1, (n[1] - n[0]))
+        MAJ = [6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88]
+        MIN = [6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17]
+        best = (-2.0, 0, 'major')
+        if counts.sum() > 0 and np.std(counts) > 0:
+            for root in range(12):
+                for mode, prof in (('major', MAJ), ('minor', MIN)):
+                    r = float(np.corrcoef(counts, np.roll(prof, root))[0, 1])
+                    if r > best[0]:
+                        best = (r, root, mode)
+            steps = [0,2,4,5,7,9,11] if best[2] == 'major' else [0,2,3,5,7,8,10]
+            local_scale = {(best[1] + i) % 12 for i in steps}
+            oos = sum(1 for n in seg_notes if (n[2] % 12) not in local_scale) / len(seg_notes)
+            # distancia en círculo de quintas entre tónica local y global
+            g_root = global_profile.get('key_root_pc', 0)
+            g_mode = global_profile.get('key_mode', 'major')
+            def _fifths(root, mode):          # relativa menor ≡ mayor 3 semitonos arriba
+                r = (root + 3) % 12 if mode == 'minor' else root
+                return (r * 7) % 12
+            d = abs(_fifths(best[1], best[2]) - _fifths(g_root, g_mode))
+            d = min(d, 12 - d)
+            mod_pen = 0.5 * max(0, d - 1) / 5.0
+            score_a = min(1.0, oos + mod_pen)
+            scores.append(score_a)
+            if oos > 0.2:
+                reasons.append(f"tonalmente difuso: {oos:.0%} de notas fuera de su mejor tonalidad local")
+            if d > 1:
+                reasons.append(f"tonalidad local lejana a la global ({d} quintas)")
 
     # b) Compatibilidad melodía-acordes
     if chord_timeline and seg_melody and _adapter:
@@ -773,73 +814,51 @@ def _score_tonal(seg_notes: list, seg_melody: list, chord_timeline: list,
     return min(1.0, max(0.0, final)), reasons
 
 
+def _desc_dist(a: np.ndarray, b: np.ndarray, ref: np.ndarray) -> float:
+    """Distancia RMS entre descriptores en unidades de «cambio relevante»:
+    1 unidad = diferir un 15 % del valor de referencia (0.1 absoluto en las
+    proporciones). Sustituye a la coseno, casi ciega (vectores dominados por
+    magnitudes similares) y a los z-scores internos."""
+    scale = np.maximum(0.15 * np.abs(ref), 1e-3)
+    scale[6:8] = np.maximum(scale[6:8], 0.1)
+    return float(np.sqrt(np.mean(((a - b) / scale) ** 2)))
+
+
+_DESC_FULL = 5.0   # distancia (en unidades) que se puntúa como anomalía 1.0
+
+
 def _score_structural(seg_descriptor: np.ndarray,
                        global_descriptor: np.ndarray,
                        all_descriptors: List[np.ndarray]) -> Tuple[float, List[str]]:
     """
-    Anomalía estructural [0,1]: distancia del segmento al centroide global.
+    Anomalía estructural [0,1]: distancia ABSOLUTA del segmento al perfil global.
     """
     reasons = []
-    dist = _cosine_distance(seg_descriptor, global_descriptor)
-
-    # Normalizar: si la distancia es > umbral respecto a la media de distancias,
-    # es anómalo
-    if len(all_descriptors) >= 2:
-        all_dists = [_cosine_distance(d, global_descriptor) for d in all_descriptors]
-        mean_d = np.mean(all_dists)
-        std_d  = np.std(all_dists)
-        if std_d > 0:
-            z = (dist - mean_d) / std_d
-            anomaly = min(1.0, max(0.0, (z + 2) / 4))  # z=-2→0, z=+2→1
-        else:
-            anomaly = dist
-    else:
-        anomaly = dist
-
+    d = _desc_dist(seg_descriptor, global_descriptor, global_descriptor)
+    anomaly = min(1.0, d / _DESC_FULL)
     if anomaly > 0.65:
-        reasons.append(f"descriptor muy alejado del perfil global (dist={dist:.3f})")
-
+        reasons.append(f"descriptor muy alejado del perfil global (d={d:.2f})")
     return float(anomaly), reasons
 
 
 def _score_neighbor(seg_idx: int, all_descriptors: List[np.ndarray]) -> Tuple[float, List[str]]:
     """
-    Anomalía vecinal [0,1]: delta con segmentos adyacentes.
+    Anomalía vecinal [0,1]: distancia ABSOLUTA a los segmentos adyacentes.
     """
     reasons = []
     desc = all_descriptors[seg_idx]
-    n    = len(all_descriptors)
-
-    neighbor_dists = []
+    ref = np.mean(np.array(all_descriptors), axis=0)
+    nd = []
     if seg_idx > 0:
-        d = _cosine_distance(desc, all_descriptors[seg_idx - 1])
-        neighbor_dists.append(d)
-    if seg_idx < n - 1:
-        d = _cosine_distance(desc, all_descriptors[seg_idx + 1])
-        neighbor_dists.append(d)
-
-    if not neighbor_dists:
+        nd.append(_desc_dist(desc, all_descriptors[seg_idx - 1], ref))
+    if seg_idx < len(all_descriptors) - 1:
+        nd.append(_desc_dist(desc, all_descriptors[seg_idx + 1], ref))
+    if not nd:
         return 0.0, reasons
-
-    # Comparar con la media de distancias globales entre vecinos consecutivos
-    all_consec_dists = []
-    for i in range(n - 1):
-        all_consec_dists.append(_cosine_distance(all_descriptors[i], all_descriptors[i+1]))
-
-    mean_consec = np.mean(all_consec_dists) if all_consec_dists else 0.3
-    std_consec  = np.std(all_consec_dists) if all_consec_dists else 0.1
-
-    seg_mean_dist = float(np.mean(neighbor_dists))
-
-    if std_consec > 0:
-        z = (seg_mean_dist - mean_consec) / std_consec
-        anomaly = min(1.0, max(0.0, (z + 2) / 4))
-    else:
-        anomaly = min(1.0, seg_mean_dist / 0.5)
-
+    d = float(np.mean(nd))
+    anomaly = min(1.0, d / _DESC_FULL)
     if anomaly > 0.65:
-        reasons.append(f"ruptura con segmentos adyacentes (dist_vecinos={seg_mean_dist:.3f})")
-
+        reasons.append(f"ruptura con segmentos adyacentes (d={d:.2f})")
     return float(anomaly), reasons
 
 
@@ -945,7 +964,10 @@ def score_segments(mid: MidiFile, midi_path: str,
     all_descs = []
     for start_t, end_t in segments:
         seg_notes = [n for n in all_notes if start_t <= n[0] < end_t]
-        all_descs.append(_descriptor_for_notes(seg_notes, bar_ticks))
+        all_descs.append(_descriptor_for_notes(seg_notes, bar_ticks,
+                                               max((end_t - start_t) / max(bar_ticks, 1), 1e-9)))
+    if all_descs:
+        global_desc = np.mean(np.array(all_descs), axis=0)   # mismo criterio que los segmentos
 
     results = []
 

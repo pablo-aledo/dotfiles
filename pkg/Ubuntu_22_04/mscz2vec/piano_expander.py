@@ -2,7 +2,17 @@
 """
 piano_expander.py — Piano Expander: expansión orquestal de bocetos pianísticos
 / reducciones MIDI
-(versión 2.0).
+(versión 2.1).
+
+v2.1 — correcciones en el análisis armónico y las voces:
+  · extract_chords ya no toma «acorde = clases de altura de una ventana de ataque»:
+    ahora segmenta por pulso con las notas que SUENAN (incluye sostenidas),
+    detecta fundamental y calidad por plantillas (M, m, dim, 7) y fusiona pulsos
+    iguales. Cada acorde lleva root_pc, quality y guide_pcs (3ª/7ª).
+  · gen_bass_root usa la FUNDAMENTAL detectada (antes min(pitches): daba la
+    inversión o una nota de paso como «raíz»).
+  · gen_harmony hace CONDUCCIÓN DE VOCES: elige la nota del acorde más cercana a
+    la anterior (prefiere 3ª/7ª) en lugar de repetir la nota central del piano.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -371,19 +381,59 @@ def extract_bass_line(notes,tpb):
         bass.append(min(g,key=lambda n:n['pitch'])); i=j
     return bass
 
+_CH_TEMPLATES=[('M',(0,4,7),(3,)),('m',(0,3,7),(3,)),('dim',(0,3,6),(3,)),
+               ('7',(0,4,7,10),(3,10)),('m7',(0,3,7,10),(3,10))]
+
+def _detect_chord(weights, bass_pc):
+    """weights: dict pc->peso. Devuelve (root,quality,pcs,guide_pcs) por plantillas."""
+    total=sum(weights.values()) or 1.0
+    best=None; best_sc=-1e9
+    for r in range(12):
+        for q,iv,guide in _CH_TEMPLATES:
+            tpcs={(r+i)%12 for i in iv}
+            inside=sum(weights.get(x,0) for x in tpcs)/total
+            outside=1.0-inside
+            missing=sum(1 for x in tpcs if weights.get(x,0)<=0)
+            sc=inside-0.8*outside-0.12*missing-(0.08 if len(iv)==4 else 0)
+            if bass_pc==r: sc+=0.15
+            if (r+iv[1])%12 not in weights: sc-=0.15      # sin 3ª no hay calidad
+            if sc>best_sc: best_sc=sc; best=(r,q,iv,guide)
+    r,q,iv,guide=best
+    return r,q,sorted({(r+i)%12 for i in iv}),sorted({(r+g)%12 for g in guide})
+
 def extract_chords(notes,tpb):
-    SLACK=tpb//4; sn=sorted(notes,key=lambda n:n['tick'])
-    chords=[]; i=0
-    while i<len(sn):
-        g=[sn[i]]; j=i+1
-        while j<len(sn) and sn[j]['tick']-sn[i]['tick']<=SLACK:
-            g.append(sn[j]); j+=1
-        dur=max(n['duration'] for n in g)
-        pitches=sorted(set(n['pitch'] for n in g))
-        chords.append({'tick':sn[i]['tick'],'duration':dur,'pitches':pitches,
-                       'chord_pcs':infer_chord(g),
-                       'mean_vel':float(np.mean([n['velocity'] for n in g]))})
-        i=j
+    """Acordes por segmentación en pulsos con las notas que suenan."""
+    if not notes: return []
+    sn=sorted(notes,key=lambda n:n['tick'])
+    end=max(n['tick']+n['duration'] for n in sn)
+    WIN=2*tpb                        # ventana armónica de 2 pulsos
+    n_beats=int(math.ceil(end/WIN))
+    segs=[]
+    for b in range(n_beats):
+        t0=b*WIN; t1=t0+WIN
+        w={}; pit=set(); vels=[]; low=None
+        for n in sn:
+            if n['tick']>=t1: break
+            ov=min(t1,n['tick']+n['duration'])-max(t0,n['tick'])
+            if ov<=0: continue
+            w[n['pitch']%12]=w.get(n['pitch']%12,0)+ov*(1.0+n['velocity']/127.0)
+            pit.add(n['pitch']); vels.append(n['velocity'])
+            if low is None or n['pitch']<low: low=n['pitch']
+        if not w: continue
+        r,q,pcs,guide=_detect_chord(w,None if low is None else low%12)
+        segs.append({'tick':t0,'duration':WIN,'pitches':set(pit),'vels':list(vels),
+                     'root_pc':r,'quality':q,'chord_pcs':pcs,'guide_pcs':guide})
+    chords=[]
+    for sg in segs:
+        if chords and chords[-1]['root_pc']==sg['root_pc'] and chords[-1]['quality']==sg['quality'] \
+           and chords[-1]['tick']+chords[-1]['duration']==sg['tick']:
+            c=chords[-1]; c['duration']+=sg['duration']; c['pitches']|=sg['pitches']; c['vels']+=sg['vels']
+        else:
+            chords.append(sg)
+    for c in chords:
+        c['pitches']=sorted(c['pitches'])
+        c['mean_vel']=float(np.mean(c['vels'])) if c['vels'] else 64.0
+        del c['vels']
     return chords
 
 def chord_at(tick,chords):
@@ -541,13 +591,38 @@ def gen_bass_root(bass_line,chords,instr_name,tpb):
         on_beat1=beat_in_bar<=tpb//4
         on_beat3=abs(beat_in_bar-tpb*2)<=tpb//4
         if not (on_beat1 or on_beat3): continue
-        root=min(chord['pitches'])
+        rpc=chord.get('root_pc')
+        if rpc is None: root=min(chord['pitches'])
+        else:
+            ref=min(chord['pitches'])
+            cand=[q for q in range(lo,hi+1) if q%12==rpc]
+            root=min(cand,key=lambda q:abs(q-ref)) if cand else min(chord['pitches'])
         p=fit_range(root,lo,hi)
         if p is None: continue
         dur=min(chord['duration'],tpb*2)
         n=make_note(p,chord['tick'],dur,int(chord['mean_vel']*0.85),instr_name)
         if n: notes.append(n)
     return notes
+
+_VL_PREV={}
+_VL_USED={}
+
+def _vl_pick(instr,chord,lo,hi):
+    """Conducción de voces: nota del acorde más próxima a la anterior de este
+    instrumento (prefiere 3ª/7ª). La primera parte de la mediana del piano."""
+    pcs=set(chord['chord_pcs']); guide=set(chord.get('guide_pcs',[]))
+    cands=[q for q in range(lo,hi+1) if q%12 in pcs]
+    if not cands: return None
+    used=_VL_USED.setdefault(chord['tick'],set())      # otra voz interior ya tomó estas clases
+    free=[q for q in cands if q%12 not in used]
+    if free: cands=free
+    prev=_VL_PREV.get(instr)
+    if prev is None:
+        pit=chord['pitches']; prev=clamp(pit[len(pit)//2] if pit else (lo+hi)//2,lo,hi)
+    p=min(cands,key=lambda q:abs(q-prev)-(1.5 if q%12 in guide else 0))
+    _VL_PREV[instr]=p
+    used.add(p%12)
+    return p
 
 def gen_harmony(chords,instr_name,scale,archetype,tension,tpb):
     """
@@ -564,12 +639,7 @@ def gen_harmony(chords,instr_name,scale,archetype,tension,tpb):
     for chord in chords:
         pcs=chord['chord_pcs']; pitches=chord['pitches']
         if not pitches: continue
-        mid_idx=len(pitches)//2
-        base=pitches[mid_idx] if len(pitches)>1 else pitches[0]
-        p=fit_range(base,lo,hi)
-        if p is None: continue
-        p=nearest_chord_tone(p,pcs)
-        p=fit_range(p,lo,hi)
+        p=_vl_pick(instr_name,chord,lo,hi)
         if p is None: continue
         vel=clamp(int(chord['mean_vel']*FAMILY_VEL_BASE.get(fam,0.9)),30,110)
 
@@ -739,6 +809,7 @@ def generate_line(instr_name,melody,bass_line,chords,sections,
     Cada rol usa su propio generador — no hay copia genérica.
     """
     role=INSTR_ROLE.get(instr_name,'harmony')
+    _VL_PREV.pop(instr_name,None)
 
     def tfn(tick): return tension_at(tick,sections,tension_curve)
 
@@ -941,6 +1012,7 @@ def build_midi(instr_notes,instr_cc,instruments,tempo,tpb,output_path,meta=None)
 def expand(rh,lh,tpb,tempo,instruments,style,args):
     all_piano=sorted(rh+lh,key=lambda n:n['tick'])
     report={'sections':[],'steps':[],'instruments':{}}
+    _VL_USED.clear()
 
     # ── Análisis ──────────────────────────────────────────────────────────────
     tonic,mode=detect_key(all_piano)

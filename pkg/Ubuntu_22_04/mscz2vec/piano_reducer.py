@@ -2,7 +2,18 @@
 """
 piano_reducer.py — Piano Reducer: reducción para piano de obras orquestales /
 multitracks MIDI
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — correcciones:
+  · compress_chords elige por FUNCIÓN armónica (más grave + más aguda + 3ª/7ª +
+    fundamental + 5ª, sin repetir clases de altura) en vez de por posición
+    ordinal (len//3), que podía dejar acordes sin 3ª.
+  · limit_polyphony cuenta las notas SOSTENIDAS que suenan a la vez (barrido
+    temporal): al llegar una nota que excede el límite se descarta la menos
+    preferida o se recorta la sostenida menos preferida. Antes solo miraba
+    ataques casi simultáneos y la polifonía real superaba el límite.
+  · add_passing_notes inserta notas de paso DIATÓNICAS (escala estimada de la
+    obra) en lugar de pitch±1 (semitono), que solía ser cromático y erróneo.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -599,32 +610,40 @@ def detect_single_track_situation(tracks: Dict[str, List[dict]]) -> bool:
 
 def limit_polyphony(notes: List[dict], max_voices: int, prefer='top') -> List[dict]:
     """
-    [P1] Limita el número de notas simultáneas.
+    [P1] Limita el número de notas que SUENAN a la vez (incluye sostenidas).
     prefer='top'    → conserva las notas más agudas (MD)
     prefer='bottom' → conserva las más graves (MI)
+    Barrido por ataque: si al entrar una nota hay más de max_voices sonando,
+    se elimina la menos preferida (si es la nueva, se descarta; si es una
+    sostenida, se recorta para que acabe en el ataque nuevo).
     """
     if not notes:
         return notes
-
-    # Agrupar por ventanas de simultaneidad (tick idéntico o muy cercano)
-    SLACK = TICKS // 16   # 1/64 de negra — notas "casi simultáneas"
-    result = []
-    i = 0
-    while i < len(notes):
-        group = [notes[i]]
-        j = i + 1
-        while j < len(notes) and notes[j]['tick'] - notes[i]['tick'] <= SLACK:
-            group.append(notes[j])
-            j += 1
-
-        if len(group) > max_voices:
-            group.sort(key=lambda n: n['pitch'], reverse=(prefer == 'top'))
-            group = group[:max_voices]
-
-        result.extend(group)
-        i = j
-
-    return sorted(result, key=lambda n: (n['tick'], n['pitch']))
+    sign = 1 if prefer == 'top' else -1          # mayor valor = más preferida
+    pref = lambda n: sign * n['pitch']
+    ordered = sorted(notes, key=lambda n: (n['tick'], -pref(n)))
+    kept: List[dict] = []
+    sounding: List[dict] = []
+    for n in ordered:
+        sounding = [k for k in sounding if k['tick'] + k['duration'] > n['tick']]
+        if len(sounding) < max_voices:
+            nn = dict(n)
+            kept.append(nn)
+            sounding.append(nn)
+            continue
+        worst = min(sounding, key=pref)
+        if pref(n) <= pref(worst):
+            continue                              # la nueva es la menos preferida
+        # recortar la sostenida menos preferida (si ataca en el mismo tick se elimina)
+        if worst['tick'] >= n['tick']:
+            kept.remove(worst)
+        else:
+            worst['duration'] = max(1, n['tick'] - worst['tick'])
+        sounding.remove(worst)
+        nn = dict(n)
+        kept.append(nn)
+        sounding.append(nn)
+    return sorted(kept, key=lambda n: (n['tick'], n['pitch']))
 
 
 def fix_octaves(notes: List[dict], is_rh: bool, force: bool = True) -> List[dict]:
@@ -648,10 +667,27 @@ def fix_octaves(notes: List[dict], is_rh: bool, force: bool = True) -> List[dict
     return result
 
 
+def _chord_role_pcs(pcs: Set[int]):
+    """Estima fundamental por plantillas y devuelve (root, third_pcs, seventh_pcs, fifth)."""
+    best, best_sc = None, -1.0
+    for r in range(12):
+        sc = 0.0
+        sc += 1.0 if r in pcs else 0.0
+        sc += 1.0 if ((r + 3) % 12 in pcs or (r + 4) % 12 in pcs) else 0.0
+        sc += 0.6 if (r + 7) % 12 in pcs else 0.0
+        sc += 0.4 if ((r + 10) % 12 in pcs or (r + 11) % 12 in pcs) else 0.0
+        sc -= 0.3 * sum(1 for q in pcs if (q - r) % 12 in (1, 2, 5, 6, 8, 9))
+        if sc > best_sc:
+            best, best_sc = r, sc
+    r = best
+    return r, {(r + 3) % 12, (r + 4) % 12}, {(r + 10) % 12, (r + 11) % 12}, (r + 7) % 12
+
+
 def compress_chords(notes: List[dict], max_notes: int = 4) -> List[dict]:
     """
-    [P4] Acortes de > max_notes notas simultáneas → selección representativa.
-    Conserva: raíz (más grave), 3ª, 5ª/7ª, y nota más aguda (melodía).
+    [P4] Acordes de > max_notes notas simultáneas → selección por función:
+    más grave (bajo) + más aguda (melodía) + 3ª/7ª (notas guía) + fundamental
+    + 5ª, evitando repetir clases de altura mientras haya alternativas.
     """
     SLACK = TICKS // 16
     result = []
@@ -666,15 +702,33 @@ def compress_chords(notes: List[dict], max_notes: int = 4) -> List[dict]:
             j += 1
 
         if len(group) > max_notes:
-            group_by_pitch = sorted(group, key=lambda n: n['pitch'])
-            kept = [group_by_pitch[0]]                    # raíz
-            kept.append(group_by_pitch[-1])               # nota más aguda
-            # rellenar con notas intermedias si caben
-            for idx in [len(group_by_pitch)//3, 2*len(group_by_pitch)//3]:
-                if len(kept) < max_notes:
-                    candidate = group_by_pitch[idx]
-                    if candidate not in kept:
-                        kept.append(candidate)
+            by_pitch = sorted(group, key=lambda n: n['pitch'])
+            kept = [by_pitch[0]]
+            if max_notes > 1:
+                kept.append(by_pitch[-1])
+            root, thirds, sevenths, fifth = _chord_role_pcs({n['pitch'] % 12 for n in group})
+            def prio(n):
+                pc = n['pitch'] % 12
+                if pc in thirds or pc in sevenths:
+                    return 0
+                if pc == root:
+                    return 1
+                if pc == fifth:
+                    return 2
+                return 3
+            rest = sorted((n for n in by_pitch if n not in kept), key=lambda n: (prio(n), n['pitch']))
+            used_pcs = {n['pitch'] % 12 for n in kept}
+            for n in rest:                       # primero clases de altura nuevas
+                if len(kept) >= max_notes:
+                    break
+                if n['pitch'] % 12 not in used_pcs:
+                    kept.append(n)
+                    used_pcs.add(n['pitch'] % 12)
+            for n in rest:                       # luego duplicaciones si faltan
+                if len(kept) >= max_notes:
+                    break
+                if n not in kept:
+                    kept.append(n)
             group = sorted(kept, key=lambda n: n['pitch'])
 
         result.extend(group)
@@ -683,7 +737,7 @@ def compress_chords(notes: List[dict], max_notes: int = 4) -> List[dict]:
     return sorted(result, key=lambda n: (n['tick'], n['pitch']))
 
 
-def resolve_hand_crossing(rh_notes: List[dict], lh_notes: List[dict]) -> Tuple[List[dict], List[dict]]:
+def resolve_hand_crossing(rh_notes: List[dict], lh_notes: List[dict]) -> Tuple[List[dict], List[dict], int]:
     """
     [P6] Detecta y resuelve cruce de manos:
     Si hay nota en MI > nota más baja de MD en el mismo tick, la sube una octava.
@@ -785,27 +839,56 @@ def apply_alberti(lh_notes: List[dict], tpb: int) -> List[dict]:
     return result
 
 
-def add_passing_notes(notes: List[dict], tpb: int) -> List[dict]:
+_KS_MAJ = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+_KS_MIN = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+
+
+def estimate_scale_pcs(notes: List[dict]) -> Set[int]:
+    """Escala (clases de altura) de la tonalidad estimada por Krumhansl,
+    ponderada por duración. Menor natural si el mejor ajuste es menor."""
+    hist = [0.0] * 12
+    for n in notes:
+        hist[n['pitch'] % 12] += n.get('duration', 1)
+    if sum(hist) == 0:
+        return {0, 2, 4, 5, 7, 9, 11}
+    best, best_r = (0, 0), -2.0
+    mh = sum(hist) / 12
+    for mode, prof in ((0, _KS_MAJ), (1, _KS_MIN)):
+        mp = sum(prof) / 12
+        for k in range(12):
+            rot = [prof[(i - k) % 12] for i in range(12)]
+            num = sum((h - mh) * (r - mp) for h, r in zip(hist, rot))
+            den = (sum((h - mh) ** 2 for h in hist) * sum((r - mp) ** 2 for r in rot)) ** 0.5
+            r = num / den if den else 0.0
+            if r > best_r:
+                best_r, best = r, (k, mode)
+    k, mode = best
+    steps = [0, 2, 3, 5, 7, 8, 10] if mode == 1 else [0, 2, 4, 5, 7, 9, 11]
+    return {(k + s_) % 12 for s_ in steps}
+
+
+def add_passing_notes(notes: List[dict], tpb: int, scale_pcs: Optional[Set[int]] = None) -> List[dict]:
     """
-    [P5] Infiere notas de paso entre saltos melódicos de 3ª o 4ª
+    [P5] Infiere notas de paso DIATÓNICAS entre saltos melódicos de 3ª o 4ª
     cuando hay espacio rítmico disponible (duración > corchea).
-    Solo en la melodía / línea superior de cada mano.
+    Solo en la melodía / línea superior de cada mano. El paso es el primer
+    grado de la escala estimada situado entre las dos notas (antes: ±1 semitono,
+    normalmente cromático). Si no hay grado intermedio, no se inserta nada.
     """
     if len(notes) < 2:
         return notes
+    if scale_pcs is None:
+        scale_pcs = estimate_scale_pcs(notes)
 
     CORCHEA = tpb // 2
-    result = list(notes)
     extras = []
 
-    # Trabajar solo con la nota más aguda en cada tick
     melody_line = []
     by_tick: Dict[int, List[dict]] = defaultdict(list)
     for n in notes:
         by_tick[n['tick']].append(n)
     for tick in sorted(by_tick):
-        top = max(by_tick[tick], key=lambda n: n['pitch'])
-        melody_line.append(top)
+        melody_line.append(max(by_tick[tick], key=lambda n: n['pitch']))
 
     for i in range(len(melody_line) - 1):
         curr = melody_line[i]
@@ -814,21 +897,20 @@ def add_passing_notes(notes: List[dict], tpb: int) -> List[dict]:
         time_gap = nxt['tick'] - curr['tick']
 
         if 2 < abs(interval) <= 5 and time_gap >= CORCHEA * 2:
-            # Hay espacio para insertar una nota de paso
             step = 1 if interval > 0 else -1
-            pass_pitch = curr['pitch'] + step
-            pass_tick  = curr['tick'] + time_gap // 2
-            pass_dur   = time_gap // 4
+            cand = [p for p in range(curr['pitch'] + step, nxt['pitch'], step)
+                    if p % 12 in scale_pcs]
+            if not cand or curr['pitch'] % 12 not in scale_pcs:
+                continue
             extras.append({
-                'tick':     pass_tick,
-                'pitch':    pass_pitch,
+                'tick':     curr['tick'] + time_gap // 2,
+                'pitch':    cand[0],
                 'velocity': max(curr['velocity'] - 15, 40),
-                'duration': pass_dur,
+                'duration': time_gap // 4,
                 'channel':  curr['channel']
             })
 
-    combined = sorted(result + extras, key=lambda n: (n['tick'], n['pitch']))
-    return combined
+    return sorted(list(notes) + extras, key=lambda n: (n['tick'], n['pitch']))
 
 
 def humanize_dynamics(rh_notes: List[dict], lh_notes: List[dict]) -> Tuple[List[dict], List[dict]]:
@@ -939,7 +1021,7 @@ def reduce(tracks: Dict[str, List[dict]], tpb: int, args) -> Tuple[List[dict], L
     # ── 7. Notas de paso ────────────────────────────────────────────────────
     if not args.no_passing:
         rh_before = len(rh)
-        rh = add_passing_notes(rh, tpb)
+        rh = add_passing_notes(rh, tpb, estimate_scale_pcs(rh + lh))
         added = len(rh) - rh_before
         if added > 0:
             report['steps'].append(f"Notas de paso: +{added} en MD")
