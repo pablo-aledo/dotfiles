@@ -2,7 +2,7 @@
 """
 completer.py — Completer: continuación inteligente de obras musicales
 incompletas
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -401,7 +401,9 @@ def extract_dna_from_midi(midi_path: str, verbose: bool = False) -> SourceDNA:
 
             # Trasvasar datos al SourceDNA
             dna.tempo_bpm = udna.tempo_bpm or 120.0
-            dna.beats_per_bar = udna.beats_per_bar or 4
+            _ts = getattr(udna, 'time_sig', (4, 4)) or (4, 4)
+            dna.beats_per_bar = getattr(udna, 'beats_per_bar', None) or \
+                max(1, int(round(_ts[0] * 4 / _ts[1])))
             dna.n_bars = udna.n_bars or 8
             dna.total_beats = dna.n_bars * dna.beats_per_bar
 
@@ -451,6 +453,33 @@ def extract_dna_from_midi(midi_path: str, verbose: bool = False) -> SourceDNA:
     return dna
 
 
+def _skyline_notes(notes: list, tol_beats: float = 0.125) -> list:
+    """
+    v1.1: línea melódica por skyline. Antes TODAS las notas (acordes, bajo,
+    melodía) se aplanaban en una secuencia, de modo que los 'intervalos' eran
+    ruido en obras polifónicas y la continuación salía monofónica sobre ese
+    ruido. Aquí: por cada ataque (±tol) se conserva la nota más aguda y se
+    descartan las que empiezan bajo una nota más aguda aún sonando.
+    """
+    out = []
+    ns = sorted(notes, key=lambda n: (n.start, -n.pitch))
+    i = 0
+    while i < len(ns):
+        j = i
+        grp = [ns[i]]
+        while j + 1 < len(ns) and ns[j + 1].start - ns[i].start <= tol_beats:
+            j += 1
+            grp.append(ns[j])
+        top = max(grp, key=lambda n: n.pitch)
+        covered = any(o.pitch > top.pitch and o.start < top.start
+                      and o.start + o.duration > top.start + tol_beats
+                      for o in out[-4:])
+        if not covered:
+            out.append(top)
+        i = j + 1
+    return out
+
+
 def _extract_dna_own(midi_path: str, dna: SourceDNA, verbose: bool = False):
     """Extracción propia de ADN usando mido."""
     if not MIDO_OK:
@@ -497,6 +526,19 @@ def _extract_dna_own(midi_path: str, dna: SourceDNA, verbose: bool = False):
                         ))
 
     all_notes.sort(key=lambda n: n.start)
+    # compás ANTES de calcular n_bars (antes se leía después y n_bars salía mal
+    # en compases distintos de 4/4)
+    for track in mid.tracks:
+        found_ts = False
+        for msg in track:
+            if msg.type == 'time_signature':
+                dna.beats_per_bar = max(1, int(round(msg.numerator * 4 / msg.denominator)))
+                found_ts = True
+                break
+        if found_ts:
+            break
+    dna.all_notes = all_notes                 # textura completa (armonía/tensión)
+    all_notes = _skyline_notes(all_notes)     # línea melódica para el ADN
     dna.notes = all_notes
 
     if all_notes:
@@ -510,17 +552,12 @@ def _extract_dna_own(midi_path: str, dna: SourceDNA, verbose: bool = False):
 
     # Detectar tonalidad
     if dna.pitches:
-        dna.key_root, dna.key_mode = _detect_key_simple(dna.pitches)
-
-    # Detectar compás (simplificado 4/4)
-    for track in mid.tracks:
-        for msg in track:
-            if msg.type == 'time_signature':
-                dna.beats_per_bar = msg.numerator
-                break
+        dna.key_root, dna.key_mode = _detect_key_simple(
+            [n.pitch for n in getattr(dna, 'all_notes', dna.notes)] or dna.pitches)
 
     if verbose:
-        print(f"  [DNA] Extracción propia: {len(all_notes)} notas, "
+        print(f"  [DNA] Extracción propia (skyline): {len(all_notes)} notas de "
+              f"{len(dna.all_notes)}, "
               f"tonalidad {CHROMATIC_SCALE[dna.key_root%12]} {dna.key_mode}, "
               f"{dna.n_bars} compases, {dna.tempo_bpm:.0f} BPM")
 
@@ -595,7 +632,7 @@ def _estimate_tension_curve(dna: SourceDNA) -> List[float]:
     for bar in range(dna.n_bars):
         bar_start = bar * bpb
         bar_end = bar_start + bpb
-        bar_notes = [n for n in dna.notes if bar_start <= n.start < bar_end]
+        bar_notes = [n for n in getattr(dna, 'all_notes', dna.notes) if bar_start <= n.start < bar_end]
         if bar_notes:
             mean_p = sum(n.pitch for n in bar_notes) / len(bar_notes)
             normalized_p = (mean_p - dna.pitch_min) / max(dna.pitch_range, 1)
@@ -2291,7 +2328,7 @@ def complete_fill(source_a: str, source_b: str,
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description='Completer v1.0 — Continuación inteligente de obras MIDI',
+        description='Completer v1.1 — Continuación inteligente de obras MIDI',
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog='Códigos de salida (contrato de la suite): 0 = ejecución correcta, aunque haya hallazgos; 1 = error de ejecución o de entrada; 2 = uso incorrecto o entrada ilegible; 3 = hallazgos o puerta no superada (con --strict, o en los modos cuyo fin es validar).')
 
     p.add_argument('source', help='MIDI de entrada (fragmento a completar)')

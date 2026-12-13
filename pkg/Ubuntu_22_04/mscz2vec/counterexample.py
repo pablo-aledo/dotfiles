@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""
 counterexample.py — Counterexample: composición paramétrica por contraejemplo
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -44,8 +44,8 @@ DIMENSIONES VECTORIALES (17D):
   [11] tension_peak      — pico de tensión
   [12] contour_asc       — proporción de intervalos ascendentes
   [13] large_leaps       — proporción de saltos > 5 semitonos
-  [14] n_tracks          — número de pistas (textura)
-  [15] n_instruments     — riqueza instrumental
+  [14] pc_entropy        — entropía de clases de altura (v1.1; antes n_tracks)
+  [15] tonal_clarity     — claridad tonal: máx. correlación con perfiles mayor/menor (v1.1; antes n_instruments)
   [16] climax_position   — posición relativa del clímax dinámico
 
 ────────────────────────────────────────────────────────────────────────────
@@ -198,12 +198,13 @@ DIM_NAMES = [
     "tension_peak",     # 11
     "contour_asc",      # 12
     "large_leaps",      # 13
-    "n_tracks",         # 14
-    "n_instruments",    # 15
+    "pc_entropy",       # 14  (v1.1: antes n_tracks, trivial de mover)
+    "tonal_clarity",    # 15  (v1.1: antes n_instruments)
     "climax_position",  # 16
 ]
 
 N_DIMS = len(DIM_NAMES)
+IGNORED_DIMS = (8, 9, 16)   # velocity_mean, velocity_std, climax_position
 
 
 def _ensure_parent(path):
@@ -313,10 +314,22 @@ def vectorize_midi(file_path):
     contour_asc = float(np.sum(diffs > 0) / len(diffs)) if len(diffs) > 0 else 0.5
     # [13] large_leaps
     large_leaps = float(np.sum(abs_diffs > 5) / len(diffs)) if len(diffs) > 0 else 0.0
-    # [14] n_tracks normalizado
-    n_tracks_norm = min(1.0, n_tracks / 8.0)
-    # [15] n_instruments normalizado
-    n_instr_norm = min(1.0, len(instruments) / 8.0)
+    # [14] entropía de clases de altura (ponderada por duración), 0-1
+    pc_hist = np.zeros(12)
+    for pi_, di_ in zip(pitches, durs):
+        pc_hist[int(pi_) % 12] += di_
+    pc_p = pc_hist / max(pc_hist.sum(), 1e-9)
+    nz = pc_p[pc_p > 0]
+    pc_entropy = float(-(nz * np.log2(nz)).sum() / np.log2(12))
+    # [15] claridad tonal: mejor correlación con los perfiles de Krumhansl
+    _MAJ = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+    _MIN = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+    best_r = 0.0
+    if pc_hist.std() > 1e-9:
+        for prof in (_MAJ, _MIN):
+            for k in range(12):
+                best_r = max(best_r, float(np.corrcoef(pc_hist, np.roll(prof, k))[0, 1]))
+    tonal_clarity = float(np.clip(best_r, 0.0, 1.0))
     # [16] climax_position: posición relativa del beat con mayor velocidad
     if len(vels) > 1:
         climax_idx = int(np.argmax(vels))
@@ -339,10 +352,15 @@ def vectorize_midi(file_path):
         tension_peak,         # [11]
         contour_asc,          # [12]
         large_leaps,          # [13]
-        n_tracks_norm,        # [14]
-        n_instr_norm,         # [15]
+        pc_entropy,           # [14]
+        tonal_clarity,        # [15]
         climax_position,      # [16]
     ], dtype=float)
+    # v1.1: velocity_mean/std y climax_position (argmax de velocidad) son
+    # artefactos fáciles de mover sin cambiar la música: se anulan para que
+    # ni el eje de gusto ni el GA los optimicen.
+    for _i in IGNORED_DIMS:
+        vector[_i] = 0.0
 
     metadata = {
         'n_notes': len(notes),

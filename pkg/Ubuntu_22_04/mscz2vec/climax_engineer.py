@@ -2,7 +2,7 @@
 """
 climax_engineer.py — Climax Engineer: ingeniería deliberada del punto
 culminante de una obra MIDI
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -24,7 +24,9 @@ OPERACIONES:
 FLUJO:
 [1] CURVA      — energía por compás, suavizada
 [2] OBJETIVO   — curva diana con pico en --position y anchura --width
-[3] ESCALADO   — velocidades por compás hacia la diana (limitado)
+[3] ESCALADO   — BUCLE de control medir→actuar→medir (v1.1): velocidad
+                 (actuador continuo) + adelgazamiento de textura donde sobra
+                 energía, hasta converger o agotar --iterations
 [4] VACIADO    — hueco dramático en los --hollow-bars previos
 [5] REFUERZO   — octavas de melodía en ±width/2 compases del pico
 [6] INFORME    — sparkline antes/después + escritura
@@ -48,6 +50,9 @@ Opciones
   --no-hollow        Sin vaciado previo
   --no-antifalse     No atenuar falsos clímax
   --dry-run          Solo informe y curvas, sin escribir MIDI
+  --iterations N     Iteraciones del bucle de control (default: 6)
+  --keep-peak        Conserva la posición del máximo de energía de la obra
+                     (si cae entre 35 % y 90 %) en vez de forzar --position
   --no-color         Desactivar colores ANSI
 
 ────────────────────────────────────────────────────────────────────────────
@@ -72,6 +77,8 @@ midi           file  io=in ext=mid required
 --no-hollow    bool  default=false
 --no-antifalse bool  default=false
 --dry-run      bool  default=false
+--iterations   int   default=6 min=1
+--keep-peak    bool  default=false
 --no-color     bool  default=false
 @end
 
@@ -99,7 +106,7 @@ except ImportError:
     print("ERROR: requiere playability_auditor.py en el mismo directorio (E/S MIDI)")
     sys.exit(1)
 
-VERSION = "1.0"
+VERSION = "1.1"
 _COLORS = {"R": "\033[0m", "B": "\033[1m", "G": "\033[90m",
            "GRN": "\033[92m", "YEL": "\033[93m"}
 _USE_COLOR = sys.stdout.isatty()
@@ -153,12 +160,17 @@ def energy_curve(tracks_notes, bar_ticks, n_bars) -> np.ndarray:
 def target_curve(n_bars: int, position: float, width: int) -> np.ndarray:
     """Pico asimétrico: subida progresiva, caída más rápida."""
     peak = max(1, min(n_bars - 2, int(round(position * (n_bars - 1)))))
+    half = max(0, width // 2)          # v1.1: --width = meseta de pico
     t = np.zeros(n_bars)
     for b in range(n_bars):
-        if b <= peak:
-            t[b] = (b / peak) ** 1.6 if peak else 1.0
+        if b <= peak - half:
+            q = max(1, peak - half)
+            t[b] = (b / q) ** 1.6
+        elif b <= peak + half:
+            t[b] = 1.0
         else:
-            t[b] = max(0.0, 1 - ((b - peak) / max(1, (n_bars - 1 - peak))) ** 0.8)
+            span = max(1, (n_bars - 1 - (peak + half)))
+            t[b] = max(0.0, 1 - ((b - (peak + half)) / span) ** 0.8)
     lo = 0.18                                          # suelo de energía
     return lo + (1 - lo) * t
 
@@ -183,7 +195,8 @@ def engineer_climax(path: str, out_path: Optional[str] = None,
                     hollow_bars: int = 2, intensity: float = 0.7,
                     melody_track: Optional[int] = None,
                     double_octaves: bool = True, hollow: bool = True,
-                    antifalse: bool = True, dry_run: bool = False) -> dict:
+                    antifalse: bool = True, dry_run: bool = False,
+                    iterations: int = 6, keep_peak: bool = False) -> dict:
     """API pública. Devuelve curvas y estadísticas."""
     mid = read_midi(path)
     tpb = mid.tpb
@@ -198,24 +211,56 @@ def engineer_climax(path: str, out_path: Optional[str] = None,
         // bar_ticks + 1
 
     before = energy_curve(tracks_notes, bar_ticks, n_bars)
+    if keep_peak:
+        own = int(np.argmax(before)) / max(1, n_bars - 1)
+        if 0.35 <= own <= 0.90:
+            position = own
     target = target_curve(n_bars, position, width)
     peak_bar = int(np.argmax(target))
     mel_idx = melody_track if melody_track is not None else \
         max(tracks_notes, key=lambda i: sum(n.pitch for n in tracks_notes[i])
             / len(tracks_notes[i]))
 
-    # [3] escalado de velocidades por compás hacia la diana
+    # [3] BUCLE de control: medir energía → actuar → volver a medir.
+    # Actuadores: velocidad (continuo, ratio amortiguado por iteración) y, donde
+    # la energía excede la diana, adelgazamiento de acompañamiento (densidad).
+    # La energía se normaliza min-max, así que se compara FORMA, no nivel.
     eps = 0.05
-    ratios = np.clip(target / np.maximum(before, eps), 0.55, 1.6)
-    ratios = 1 + (ratios - 1) * intensity
     scaled = 0
-    for ns in tracks_notes.values():
-        for n in ns:
-            b = min(n.start // bar_ticks, n_bars - 1)
-            nv = int(round(n.vel * ratios[b]))
-            if nv != n.vel:
-                scaled += 1
-            n.vel = max(1, min(127, nv))
+    thinned = 0
+    err_hist = []
+    for it in range(max(1, iterations)):
+        cur = energy_curve(tracks_notes, bar_ticks, n_bars)
+        rmse = float(np.sqrt(np.mean((cur - target) ** 2)))
+        err_hist.append(rmse)
+        if rmse < 0.05 or (len(err_hist) > 1 and err_hist[-2] - rmse < 1e-3):
+            break
+        ratios = np.clip(target / np.maximum(cur, eps), 0.8, 1.25)
+        ratios = 1 + (ratios - 1) * intensity
+        for ns in tracks_notes.values():
+            for n in ns:
+                bb = min(n.start // bar_ticks, n_bars - 1)
+                nv = int(round(n.vel * ratios[bb]))
+                if nv != n.vel:
+                    scaled += 1
+                n.vel = max(1, min(127, nv))
+        # densidad: donde sobra energía, quitar las notas de acompañamiento
+        # más suaves (máx. 15 % de las notas de ese compás por iteración)
+        for bb in np.where(cur - target > 0.15)[0]:
+            if intensity <= 0:
+                break
+            for idx, ns in list(tracks_notes.items()):
+                if idx == mel_idx:
+                    continue
+                in_bar = [n for n in ns if min(n.start // bar_ticks, n_bars - 1) == bb]
+                k = int(len(in_bar) * 0.15)
+                if k < 1 or len(in_bar) - k < 1:
+                    continue
+                drop = {id(n) for n in sorted(in_bar, key=lambda n: n.vel)[:k]}
+                tracks_notes[idx] = [n for n in ns if id(n) not in drop]
+                thinned += k
+    err_hist.append(float(np.sqrt(np.mean(
+        (energy_curve(tracks_notes, bar_ticks, n_bars) - target) ** 2))))
 
     # [4] vaciado previo al pico (dinámica + adelgazamiento de textura)
     removed = 0
@@ -266,7 +311,10 @@ def engineer_climax(path: str, out_path: Optional[str] = None,
     after = energy_curve(tracks_notes, bar_ticks, n_bars)
     stats = {"n_bars": n_bars, "peak_bar": peak_bar + 1,
              "before": before, "target": target, "after": after,
-             "vel_scaled": scaled, "notes_removed": removed,
+             "vel_scaled": scaled, "notes_removed": removed + thinned,
+             "rmse_before": float(np.sqrt(np.mean((before - target) ** 2))),
+             "rmse_after": float(np.sqrt(np.mean((after - target) ** 2))),
+             "loop_iterations": len(err_hist) - 1,
              "octaves_doubled": doubled, "false_attenuated": attenuated,
              "peak_before_bar": int(np.argmax(before)) + 1,
              "peak_after_bar": int(np.argmax(after)) + 1}
@@ -299,6 +347,8 @@ def main():
     ap.add_argument("--no-hollow", action="store_true")
     ap.add_argument("--no-antifalse", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--iterations", type=int, default=6)
+    ap.add_argument("--keep-peak", action="store_true")
     ap.add_argument("--no-color", action="store_true")
     args = ap.parse_args()
     if args.no_color:
@@ -316,7 +366,8 @@ def main():
             hollow_bars=args.hollow_bars, intensity=args.intensity,
             melody_track=args.melody_track, double_octaves=not args.no_double,
             hollow=not args.no_hollow, antifalse=not args.no_antifalse,
-            dry_run=args.dry_run)
+            dry_run=args.dry_run, iterations=args.iterations,
+            keep_peak=args.keep_peak)
     except Exception as e:
         print(f"[ERROR] {e}", file=sys.stderr)
         return 1
@@ -327,6 +378,8 @@ def main():
     print(f"  diana          : {sparkline(st['target'])}")
     print(f"  energía después: {sparkline(st['after'])}  (pico en c."
           f"{st['peak_after_bar']})")
+    print(f"  Error de forma vs diana (RMSE): {st['rmse_before']:.3f} → "
+          f"{st['rmse_after']:.3f}   ({st['loop_iterations']} iteraciones)")
     print(f"  Velocidades reescaladas: {st['vel_scaled']}   "
           f"notas retiradas (vaciado): {st['notes_removed']}")
     print(f"  Octavas añadidas: {st['octaves_doubled']}   "

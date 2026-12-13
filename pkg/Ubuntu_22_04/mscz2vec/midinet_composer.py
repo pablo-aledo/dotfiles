@@ -2,7 +2,21 @@
 r"""
 midinet_composer.py — Midinet Composer: generación de melodías condicionada en
 acordes (GAN bar-a-bar)
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — DATOS DE ENTRENAMIENTO CORREGIDOS (la arquitectura no cambia):
+  · 'prepare' aísla la MELODÍA (skyline monofónico) en vez de fundir todas las
+    pistas en un roll binario; --keep-polyphony restaura el comportamiento previo.
+  · Transpone cada obra a Do mayor / La menor (relativa) para que las 12
+    tonalidades no diluyan los 24 acordes; --no-transpose lo desactiva.
+    'generate --key' (p. ej. G, Am) interpreta los acordes en esa tonalidad y
+    transpone la salida.
+  · Acordes por compás por plantillas de tríada sobre el histograma de clases
+    de altura ponderado por duración (antes: nota más grave + 3ª).
+  · Bug corregido: los compases vacíos se descartaban del roll pero no de la
+    lista de acordes, desalineando melodía y acorde en el resto de la obra.
+  · Notas repetidas contiguas se rearticulan (se acorta un paso) para que el roll
+    binario distinga repetición de sostenido.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -103,6 +117,8 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --pitch-lo   int   default=0 min=0 max=127 unit="nota MIDI"  # MIDI pitch mínimo incluido
 --pitch-hi   int   default=128
 --report     bool  default=false  # Mostrar muestra de los ficheros generados
+--keep-polyphony bool default=false  # No aislar la melodía (funde todas las pistas)
+--no-transpose   bool default=false  # No transponer a Do mayor / La menor
 [train]
 --data-dir   dir   io=in required  # Carpeta con .npz generados por prepare
 --model-dir  dir   io=out required  # Carpeta donde guardar el modelo
@@ -120,6 +136,7 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --bars        int   default=8 min=0 unit=compases  # Número de compases a generar
 --chords      str    # Progresión de acordes: "C:maj,F:maj,G:maj,C:maj" o nombre de preset…
 --chord-ref   file  io=in ext=mid  # MIDI de referencia del que extraer la progresión de acordes
+--key         str    # Tonalidad de los acordes dados (p. ej. G, Am); transpone la salida
 --bpm         float default=120.0 unit=BPM  # Tempo BPM del MIDI de salida
 --temperature float default=1.0 typical=0..1  # Temperatura del muestreo
 --program     int   default=0 min=0 max=127  # Programa MIDI General (instrumento, 0-127; default…
@@ -259,65 +276,121 @@ def _load_midi(path, fatal=True):
         raise
 
 
-def _midi_to_pianoroll(mid, pitch_lo=0, pitch_hi=128, steps_per_bar=STEPS_PER_BAR):
+_KS_MAJ = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+_KS_MIN = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+
+
+def _collect_notes(mid):
+    """Notas (onset_tick, off_tick, pitch) sin percusión, de todas las pistas."""
+    notes = []
+    for track in mid.tracks:
+        abs_t, pend = 0, {}
+        for msg in track:
+            abs_t += msg.time
+            if msg.type == 'note_on' and msg.velocity > 0 and msg.channel != 9:
+                pend[(msg.channel, msg.note)] = abs_t
+            elif msg.type in ('note_off', 'note_on') and msg.channel != 9:
+                k = (msg.channel, msg.note)
+                if k in pend:
+                    on = pend.pop(k)
+                    if abs_t > on:
+                        notes.append((on, abs_t, msg.note))
+    notes.sort()
+    return notes
+
+
+def _estimate_shift(notes) -> int:
+    """
+    Semitonos a BAJAR para llevar la obra a Do mayor / La menor (Krumhansl,
+    duración ponderada). Rango [-6, 5] para mover lo mínimo.
+    """
+    hist = np.zeros(12)
+    for on, off, n in notes:
+        hist[n % 12] += off - on
+    if hist.std() < 1e-9:
+        return 0
+    best, best_r = (0, 0), -2.0
+    for mode, prof in ((0, _KS_MAJ), (1, _KS_MIN)):
+        for k in range(12):
+            r = float(np.corrcoef(hist, np.roll(prof, k))[0, 1])
+            if r > best_r:
+                best_r, best = r, (k, mode)
+    tonic, mode = best
+    shift = (tonic + (3 if mode == 1 else 0)) % 12      # tónica de la relativa mayor
+    return shift - 12 if shift > 6 else shift
+
+
+def _skyline(notes, tol):
+    """Línea superior: por ataque (±tol ticks) la nota más aguda; se descartan
+    las que empiezan bajo una más aguda que sigue sonando."""
+    out, i = [], 0
+    ns = sorted(notes, key=lambda x: (x[0], -x[2]))
+    while i < len(ns):
+        j, grp = i, [ns[i]]
+        while j + 1 < len(ns) and ns[j + 1][0] - ns[i][0] <= tol:
+            j += 1
+            grp.append(ns[j])
+        top = max(grp, key=lambda x: x[2])
+        if not any(o[2] > top[2] and o[0] < top[0] and o[1] > top[0] + tol
+                   for o in out[-4:]):
+            out.append(top)
+        i = j + 1
+    return out
+
+
+def _midi_to_pianoroll(mid, pitch_lo=0, pitch_hi=128, steps_per_bar=STEPS_PER_BAR,
+                       melody=False, transpose=False, return_meta=False):
     """
     Convierte un MidiFile a una lista de compases en formato piano roll.
     Retorna: list de arrays (1, steps_per_bar, n_pitch)  —  n_pitch = pitch_hi - pitch_lo
+    v1.1: melody=True aísla la línea superior; transpose=True lleva la obra a
+    Do/La menor. Con return_meta=True devuelve (bars, bar_indices, shift) donde
+    bar_indices son los compases ORIGINALES conservados (para alinear acordes).
     """
     tpb       = mid.ticks_per_beat or 480
-    tempo_us  = 500_000   # 120 BPM por defecto
-    ticks_per_step = tpb // (steps_per_bar // 4)   # asume 4/4
+    ticks_per_step = max(1, tpb // (steps_per_bar // 4))   # asume 4/4
     n_pitch   = pitch_hi - pitch_lo
+    notes = _collect_notes(mid)
+    if not notes:
+        return ([], [], 0) if return_meta else []
 
-    # Acumulamos ticks absolutos
-    events = []  # (abs_tick, type, channel, note, velocity)
-    for track in mid.tracks:
-        abs_t = 0
-        for msg in track:
-            abs_t += msg.time
-            if msg.type == 'set_tempo':
-                tempo_us = msg.tempo
-            elif msg.type in ('note_on', 'note_off'):
-                vel = msg.velocity if msg.type == 'note_on' else 0
-                events.append((abs_t, msg.type, msg.channel, msg.note, vel))
+    shift = _estimate_shift(notes) if transpose else 0
+    if shift:
+        notes = [(on, off, n - shift) for on, off, n in notes if 0 <= n - shift <= 127]
+    if melody:
+        notes = _skyline(notes, tol=max(1, ticks_per_step // 2))
 
-    if not events:
-        return []
-
-    events.sort(key=lambda x: x[0])
-    total_ticks = events[-1][0] + 1
+    total_ticks = max(off for _, off, _ in notes) + 1
     ticks_per_bar = tpb * 4
     n_bars = max(1, total_ticks // ticks_per_bar)
+    roll = np.zeros((n_bars * steps_per_bar, 128), dtype=np.float32)
 
-    roll = np.zeros((n_bars * steps_per_bar, PITCH_CLASSES), dtype=np.float32)
-    pending = {}
+    by_pitch_next = {}
+    if melody:
+        # rearticulación: si la siguiente nota empieza justo al acabar esta y es
+        # el mismo pitch, se acorta un paso (el roll binario no distingue
+        # repetición de sostenido)
+        starts = sorted(notes)
+        for k, (on, off, n) in enumerate(starts[:-1]):
+            by_pitch_next[(on, n)] = starts[k + 1]
+    for on, off, n in notes:
+        step_on  = min(on // ticks_per_step, roll.shape[0] - 1)
+        step_off = min(off // ticks_per_step, roll.shape[0])
+        nxt = by_pitch_next.get((on, n))
+        if nxt and nxt[2] == n and nxt[0] // ticks_per_step <= step_off \
+                and step_off - step_on > 1:
+            step_off -= 1
+        if step_off > step_on:
+            roll[step_on:step_off, n] = 1.0
 
-    for abs_t, etype, ch, note, vel in events:
-        if ch == 9:
-            continue   # ignorar percusión
-        if etype == 'note_on' and vel > 0:
-            pending[(ch, note)] = abs_t
-        else:
-            if (ch, note) in pending:
-                onset = pending.pop((ch, note))
-                step_on  = onset    // ticks_per_step
-                step_off = abs_t    // ticks_per_step
-                step_on  = min(step_on,  roll.shape[0] - 1)
-                step_off = min(step_off, roll.shape[0])
-                if step_off > step_on:
-                    roll[step_on:step_off, note] = 1.0
-
-    # Recortar rango de pitch
     roll = roll[:, pitch_lo:pitch_hi]
-
-    # Dividir en compases de steps_per_bar pasos
-    bars = []
-    for b in range(n_bars):
-        sl = roll[b * steps_per_bar:(b + 1) * steps_per_bar, :]
+    bars, idx = [], []
+    for bi in range(n_bars):
+        sl = roll[bi * steps_per_bar:(bi + 1) * steps_per_bar, :]
         if sl.shape[0] == steps_per_bar and sl.sum() > 0:
             bars.append(sl.reshape(1, steps_per_bar, n_pitch))
-
-    return bars
+            idx.append(bi)
+    return (bars, idx, shift) if return_meta else bars
 
 
 def _pianoroll_bar_to_midi(bar, bpm=120.0, pitch_lo=0,
@@ -459,38 +532,39 @@ def _parse_chord_string(chord_str: str) -> list:
     return vectors
 
 
-def _extract_chords_from_midi(mid, n_bars: int) -> list:
+def _extract_chords_from_midi(mid, n_bars, shift: int = 0) -> list:
     """
-    Estima acordes buscando la nota más grave activa en cada compás
-    (proxy sencillo: root = lowest note mod 12).
-    Devuelve lista de n_bars vectores (13,).
+    v1.1: acorde por compás con plantillas de tríada (mayor/menor) sobre el
+    histograma de clases de altura ponderado por duración (todas las pistas),
+    tras transponer -shift. n_bars puede ser un int (0..n-1) o la lista de
+    índices de compás conservados por _midi_to_pianoroll(return_meta=True).
+    Devuelve una lista de vectores (13,).
     """
     tpb = mid.ticks_per_beat or 480
     ticks_per_bar = tpb * 4
-
-    # Acumular notas con sus ticks absolutos
-    note_events = []
-    for track in mid.tracks:
-        abs_t = 0
-        for msg in track:
-            abs_t += msg.time
-            if msg.type == 'note_on' and msg.velocity > 0 and msg.channel != 9:
-                note_events.append((abs_t, msg.note))
-
+    indices = list(range(n_bars)) if isinstance(n_bars, int) else list(n_bars)
+    notes = _collect_notes(mid)
+    tmpl = {}
+    for root in range(12):
+        for is_min in (False, True):
+            t = np.zeros(12)
+            for iv, w in ((0, 1.0), (7, 0.8), (3 if is_min else 4, 0.9)):
+                t[(root + iv) % 12] = w
+            tmpl[(root, is_min)] = t
     vectors = []
-    for b in range(n_bars):
-        bar_start = b * ticks_per_bar
-        bar_end   = bar_start + ticks_per_bar
-        notes_in  = [n for t, n in note_events if bar_start <= t < bar_end]
-        if notes_in:
-            root_pc = min(notes_in) % 12
-            # Heurística mayor/menor: si hay una 3ª menor (3 semitonos encima) → menor
-            pcs     = set(n % 12 for n in notes_in)
-            is_min  = ((root_pc + 3) % 12) in pcs and ((root_pc + 4) % 12) not in pcs
+    for b in indices:
+        bs, be = b * ticks_per_bar, (b + 1) * ticks_per_bar
+        hist = np.zeros(12)
+        for on, off, n in notes:
+            ov = min(off, be) - max(on, bs)
+            if ov > 0:
+                hist[(n - shift) % 12] += ov
+        if hist.sum() > 0:
+            hist /= hist.sum()
+            (root_pc, is_min) = max(tmpl, key=lambda k: float(hist @ tmpl[k]))
         else:
-            root_pc, is_min = 0, False   # C mayor por defecto
+            root_pc, is_min = 0, False
         vectors.append(_chord_vector(root_pc, is_min))
-
     return vectors
 
 
@@ -727,7 +801,9 @@ def cmd_prepare(args):
           f"pitch [{pitch_lo}, {pitch_hi})  →  {n_pitch} clases")
     # Persistir el rango para que 'train' no tenga que inferirlo
     (output_dir / 'prepare_meta.json').write_text(
-        json.dumps({'pitch_lo': pitch_lo, 'pitch_hi': pitch_hi}, indent=2))
+        json.dumps({'pitch_lo': pitch_lo, 'pitch_hi': pitch_hi,
+                    'melody': not args.keep_polyphony,
+                    'transposed_to_C': not args.no_transpose}, indent=2))
 
     saved = skipped = corrupt = total_bars = 0
     for midi_path in midi_files:
@@ -738,8 +814,11 @@ def cmd_prepare(args):
             continue
 
         try:
-            bars = _midi_to_pianoroll(mid, pitch_lo=pitch_lo, pitch_hi=pitch_hi,
-                                      steps_per_bar=STEPS_PER_BAR)
+            bars, bar_idx, _shift = _midi_to_pianoroll(
+                mid, pitch_lo=pitch_lo, pitch_hi=pitch_hi,
+                steps_per_bar=STEPS_PER_BAR,
+                melody=not args.keep_polyphony,
+                transpose=not args.no_transpose, return_meta=True)
         except Exception:
             corrupt += 1
             continue
@@ -750,7 +829,7 @@ def cmd_prepare(args):
 
         # Extraer acordes para cada compás
         n_bars = len(bars)
-        chord_vecs = _extract_chords_from_midi(mid, n_bars)
+        chord_vecs = _extract_chords_from_midi(mid, bar_idx, _shift)
 
         # Construir tensores: x y prev_x (compás anterior, zero para el primero)
         x_arr     = np.stack(bars, axis=0).astype(np.float32)       # (N, 1, 16, n_pitch)
@@ -982,6 +1061,21 @@ def cmd_generate(args):
         # Fallback: I-IV-V-I ciclado
         chord_vecs = _parse_chord_string(CHORD_PRESETS['I-IV-V-I'])
 
+    # v1.1: --key → los acordes se dan en esa tonalidad; el modelo trabaja en
+    # Do/La menor, así que se transponen -shift y la salida +shift.
+    key_shift = 0
+    if getattr(args, 'key', None):
+        k = args.key.strip()
+        is_min_key = k.endswith('m') and not k.lower().endswith('maj')
+        root_s = k.rstrip('m')
+        try:
+            tonic = CHORD_ROOTS[root_s]
+        except KeyError:
+            sys.exit(f"ERROR: --key '{k}' no reconocida (p. ej. G, F#, Am)")
+        key_shift = (tonic + (3 if is_min_key else 0)) % 12
+        chord_vecs = [np.concatenate([np.roll(v[:12], -key_shift), v[12:]])
+                      for v in chord_vecs]
+
     # Ciclar o recortar según el número de compases pedido
     n_bars = args.bars
     chord_vecs = [chord_vecs[i % len(chord_vecs)] for i in range(n_bars)]
@@ -1006,7 +1100,7 @@ def cmd_generate(args):
 
     # ── Piano roll → MIDI ────────────────────────────────────────────────────
     arrays = [b.reshape(STEPS_PER_BAR, n_pitch) for b in generated_bars]
-    mid    = _bars_to_midi(arrays, bpm=args.bpm, pitch_lo=pitch_lo,
+    mid    = _bars_to_midi(arrays, bpm=args.bpm, pitch_lo=pitch_lo + key_shift,
                            program=args.program, velocity=args.velocity)
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1147,6 +1241,10 @@ def main():
                    help=f'MIDI pitch máximo excluido (default: {PITCH_CLASSES})')
     p.add_argument('--report',     action='store_true',
                    help='Mostrar muestra de los ficheros generados')
+    p.add_argument('--keep-polyphony', action='store_true',
+                   help='No aislar la melodía: funde todas las pistas (comportamiento v1.0)')
+    p.add_argument('--no-transpose', action='store_true',
+                   help='No transponer las obras a Do mayor / La menor')
     p.set_defaults(func=cmd_prepare)
 
     # ── train ─────────────────────────────────────────────────────────────────
@@ -1189,6 +1287,9 @@ def main():
                         'andaluza | 12bar')
     p.add_argument('--chord-ref',  default=None, metavar='FILE',
                    help='MIDI de referencia del que extraer la progresión de acordes')
+    p.add_argument('--key',        default=None, metavar='K',
+                   help='Tonalidad en la que se dan los acordes (p. ej. G, F#, Am); '
+                        'el modelo trabaja en Do/La menor y la salida se transpone')
     p.add_argument('--bpm',        type=float, default=120.0,
                    help='Tempo BPM del MIDI de salida (default: 120)')
     p.add_argument('--temperature', type=float, default=1.0,

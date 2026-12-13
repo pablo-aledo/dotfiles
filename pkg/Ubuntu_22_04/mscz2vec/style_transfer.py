@@ -1,7 +1,20 @@
 r"""
 style_transfer.py — Style Transfer: transferencia de estilo: aplica el ADN de
 un MIDI a otro
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — correcciones de la preservación melódica:
+  · contour: el redondeo a escala ya no se acumula (antes cada paso se
+    ajustaba sobre la nota ya ajustada y la línea derivaba); el contorno se
+    construye sobre la altura ideal y se ajusta nota a nota, plegando por
+    octavas (no recortando) al rango 52-84.
+  · mezcla --blend-melody: se mezcla por COMPASES (elige el compás preservado o
+    el generado en la proporción pedida) en vez de promediar alturas de dos
+    melodías sin relación por posición de índice, lo que daba un punto medio
+    que no era ninguna de las dos.
+  · la melodía de contenido ya no se estira/encoge al nº de compases de salida
+    (alteraba su ritmo sin avisar): se trunca o se repite. --stretch-melody
+    restaura el reescalado.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -35,6 +48,7 @@ Opciones
   --preserve STRATS  Estrategias de preservación melódica (default: todas)
                      contour intervals motif scale
   --blend-melody F   Mezcla melodía original vs generada 0-1 (default: 0.5)
+  --stretch-melody   Estira la melodía de contenido a --bars (por defecto se trunca/repite)
   --bars N           Compases de salida (default: auto desde contenido)
   --candidates N     Candidatos a evaluar (default: 3)
   --output FILE      Fichero de salida (default: transfer_out.mid)
@@ -73,6 +87,7 @@ style                file  io=in ext=mid required  # MIDI de estilo (el ADN a tr
 --no-key             bool  default=false  # No transferir tonalidad
 --preserve           list  of=enum values=contour|intervals|motif|scale  # Estrategias de…
 --blend-melody       float default=0.5 min=0 max=1  # Mezcla melodía original vs generada 0-1
+--stretch-melody     bool  default=false  # Reescala la melodía de contenido al nº de compases (altera su ritmo)
 --bars               int   min=0 unit=compases  # Compases de salida
 --candidates         int   default=3 min=0  # Candidatos a evaluar
 --output             file  default=transfer_out.mid io=out ext=mid
@@ -211,6 +226,10 @@ def preserve_contour(original_melody, style_key, register_offset=0):
     """
     [P1] Reconstruye la melodía con el contorno original pero en la
     tonalidad y registro del estilo.
+    v1.1: se construye la línea IDEAL (suma de intervalos, sin redondear) y
+    cada nota se ajusta a la escala por separado: el error de ajuste ya no se
+    acumula. El rango 52-84 se respeta plegando la línea entera por octavas
+    (antes se recortaba nota a nota, aplastando el contorno).
     """
     if not original_melody:
         return original_melody
@@ -218,26 +237,27 @@ def preserve_contour(original_melody, style_key, register_offset=0):
     if not contour:
         return original_melody
 
-    # Punto de partida: tónica del estilo en registro medio
     tonic_pc = m21pitch.Pitch(style_key.tonic.name).pitchClass
     start = tonic_pc + 60 + register_offset
-    start = _snap_to_scale(start, style_key)
 
-    result = []
-    current = start
+    ideal = [start]
+    for step in contour:
+        ideal.append(ideal[-1] + step)
+    # centrar por octavas: la media de la línea cerca de 68 (centro de 52-84)
+    shift = 12 * round((68 - sum(ideal) / len(ideal)) / 12)
+    ideal = [x + shift for x in ideal]
+    # si aún excede el rango, se desplaza la línea completa por octavas
+    while max(ideal) > 84 and min(ideal) - 12 >= 52:
+        ideal = [x - 12 for x in ideal]
+    while min(ideal) < 52 and max(ideal) + 12 <= 84:
+        ideal = [x + 12 for x in ideal]
+
     offsets = [o for o, _, _, _ in original_melody]
     durs    = [d for _, _, d, _ in original_melody]
     vels    = [v for _, _, _, v in original_melody]
-
-    result.append((offsets[0], current, durs[0], vels[0]))
-    for i, step in enumerate(contour):
-        current = _snap_to_scale(current + step, style_key)
-        current = max(52, min(84, current))
-        idx = i + 1
-        if idx < len(offsets):
-            result.append((offsets[idx], current, durs[idx], vels[idx]))
-
-    return result
+    return [(offsets[i], max(40, min(96, _snap_to_scale(int(round(ideal[i])), style_key))),
+             durs[i], vels[i])
+            for i in range(min(len(ideal), len(offsets)))]
 
 
 def preserve_intervals(original_melody, style_key):
@@ -428,6 +448,7 @@ def run_style_transfer(
     candidates=3,
     seed=42,
     verbose=False,
+    stretch_melody=False,
 ):
     """
     Motor principal de transferencia de estilo.
@@ -514,16 +535,24 @@ def run_style_transfer(
     # Adaptar la melodía al número de compases de salida
     total_beats_out = n_bars * bpb
     if original_melody:
-        # Escalar temporalmente la melodía al número de compases de salida
         total_beats_in = max(o + d for o, _, d, _ in original_melody)
-        if total_beats_in > 0:
+        if stretch_melody and total_beats_in > 0:
+            # comportamiento v1.0: estira/encoge (altera el ritmo)
             time_scale = total_beats_out / total_beats_in
+            scaled_melody = [(o * time_scale, p, d * time_scale, v)
+                             for o, p, d, v in original_melody]
+        elif total_beats_in > 0:
+            # v1.1: se conserva el ritmo; si falta duración se repite la
+            # melodía (alineada a compás), si sobra se trunca
+            period = max(bpb, bpb * int(np.ceil(total_beats_in / bpb)))
+            scaled_melody, k = [], 0
+            while k * period < total_beats_out:
+                for o, p, d, v in original_melody:
+                    if k * period + o < total_beats_out:
+                        scaled_melody.append((k * period + o, p, d, v))
+                k += 1
         else:
-            time_scale = 1.0
-        scaled_melody = [
-            (o * time_scale, p, d * time_scale, v)
-            for o, p, d, v in original_melody
-        ]
+            scaled_melody = []
     else:
         scaled_melody = []
 
@@ -572,7 +601,7 @@ def run_style_transfer(
 
         # Mezclar melodía preservada y generada según blend_melody
         if preserved_melody and generated:
-            final_mel = _blend_melodies(preserved_melody, generated, blend_melody, target_key)
+            final_mel = _blend_melodies(preserved_melody, generated, blend_melody, target_key, bpb)
         elif preserved_melody:
             final_mel = preserved_melody
         else:
@@ -626,35 +655,31 @@ def run_style_transfer(
     return mel, acc, bass, cp, perc, target_key, tempo_bpm, time_sig, fg
 
 
-def _blend_melodies(mel_a, mel_b, alpha, key_obj):
+def _blend_melodies(mel_a, mel_b, alpha, key_obj, bpb=4):
     """
-    Mezcla dos melodías nota a nota interpolando los pitches.
+    Mezcla dos melodías POR COMPASES: cada compás sale de mel_a (preservada) o
+    de mel_b (generada) de forma que la proporción de compases de mel_a sea
+    ≈ alpha (reparto determinista, el primero a mel_a si alpha ≥ 0.5).
+    v1.1: antes se promediaban alturas por posición de índice entre dos
+    melodías sin relación, produciendo un punto medio que no era ninguna.
     alpha=1.0 → todo mel_a, alpha=0.0 → todo mel_b.
-    Se alinean por offset temporal.
     """
     if alpha >= 0.99:
         return mel_a
     if alpha <= 0.01:
         return mel_b
-
-    # Construir lookup de mel_b por offset
-    n = min(len(mel_a), len(mel_b))
+    bpb = max(1, bpb)
+    n_bars = int(max((o for o, _, _, _ in list(mel_a) + list(mel_b)), default=0) // bpb) + 1
     result = []
-    mel_b_sorted = sorted(mel_b, key=lambda x: x[0])
-
-    for i, (oa, pa, da, va) in enumerate(sorted(mel_a, key=lambda x: x[0])[:n]):
-        if i < len(mel_b_sorted):
-            ob, pb, db, vb = mel_b_sorted[i]
-            # Interpolar pitch (redondeado al semitono) y velocidad
-            blended_pitch = int(round(pa * alpha + pb * (1 - alpha)))
-            blended_pitch = _snap_to_scale(blended_pitch, key_obj)
-            blended_vel   = int(va * alpha + vb * (1 - alpha))
-            blended_dur   = da * alpha + db * (1 - alpha)
-            result.append((oa, blended_pitch, blended_dur, blended_vel))
-        else:
-            result.append((oa, pa, da, va))
-
-    return result
+    for b in range(n_bars):
+        use_a = int((b + 1) * alpha + 0.5) > int(b * alpha + 0.5)
+        src = mel_a if use_a else mel_b
+        alt = mel_b if use_a else mel_a
+        seg = [n for n in src if b * bpb <= n[0] < (b + 1) * bpb]
+        if not seg:           # compás vacío en la fuente elegida → usa la otra
+            seg = [n for n in alt if b * bpb <= n[0] < (b + 1) * bpb]
+        result.extend(seg)
+    return sorted(result, key=lambda x: x[0])
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -685,6 +710,8 @@ def main():
                         choices=['contour','intervals','motif','scale'],
                         default=None,
                         help='Estrategias de preservación melódica (default: todas)')
+    parser.add_argument('--stretch-melody', action='store_true',
+                        help='Estira la melodía de contenido a --bars (altera su ritmo)')
     parser.add_argument('--blend-melody', type=float, default=0.5,
                         help='Mezcla melodía original vs generada 0-1 (default: 0.5)')
     parser.add_argument('--bars',         type=int,   default=None,
@@ -773,6 +800,7 @@ def main():
         candidates       = args.candidates,
         seed             = args.seed,
         verbose          = args.verbose,
+        stretch_melody   = args.stretch_melody,
     )
 
     print(f"    → Melodía        : {len(mel)} notas")
