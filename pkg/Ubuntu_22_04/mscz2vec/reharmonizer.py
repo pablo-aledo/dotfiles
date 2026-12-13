@@ -2,7 +2,15 @@
 """
 reharmonizer.py — Reharmonizer: reharmonización guiada de melodías con
 progresiones alternativas
-(versión 1.1).
+(versión 1.2).
+
+v1.2 — la elección de la progresión ya no se limita a puntuar plantillas fijas
+repetidas cíclicamente: pick_best_progressions añade como PRIMER candidato el
+camino óptimo por VITERBI sobre los acordes de la estrategia (emisión =
+compatibilidad con la melodía de cada tramo; transición = función armónica:
+dominante→resolución, movimientos por quintas, penalización de dominantes sin
+resolver; bonus de tónica al inicio y de cadencia final). Las plantillas de la
+librería siguen disponibles como candidatos idiomáticos adicionales.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -759,6 +767,84 @@ def score_progression(progression_expanded, melody, key_pc, mode):
 # SELECCIÓN ÓPTIMA DE PROGRESIÓN DENTRO DE UNA ESTRATEGIA
 # ═══════════════════════════════════════════════════════════
 
+def _is_dominant_figure(fig, quality):
+    return quality in ('Mm7',) or (quality == 'M' and fig.startswith('V'))
+
+
+def _transition_score(prev_fig, cur_fig, key_pc, mode):
+    pr = figure_to_root_pc(prev_fig, key_pc, mode)
+    cr = figure_to_root_pc(cur_fig, key_pc, mode)
+    pq = figure_to_quality(prev_fig, mode)
+    d = (cr - pr) % 12
+    if _is_dominant_figure(prev_fig, pq):
+        if d == 5:   return 0.35      # V→I (quinta descendente)
+        if d == 11:  return 0.35      # sustitución de tritono → resolución cromática
+        if d == 0:   return -0.05
+        return -0.25                  # dominante sin resolver
+    if d == 5:  return 0.12
+    if d == 7:  return 0.05
+    if d == 2:  return 0.08
+    if d == 0:  return -0.08
+    if d in (3, 4, 8, 9): return 0.04
+    return 0.0
+
+
+def viterbi_progression(strategy, mode, melody, key_pc, n_bars, beats_per_bar):
+    """Camino óptimo (Viterbi) entre los acordes de la estrategia. Devuelve
+    (score_melódico_medio, patrón, expandido) o None."""
+    lib = PROGRESSION_LIBRARY.get(strategy, {})
+    figs = []
+    for pat in lib.get(mode, []) + lib.get('major', [] if mode != 'major' else []):
+        for f, _d in pat:
+            if f not in figs:
+                figs.append(f)
+    if not figs:
+        return None
+    slot = max(1.0, beats_per_bar / 2.0)
+    total = n_bars * beats_per_bar
+    n_slots = int(math.ceil(total / slot - 1e-9))
+    roots = {f: figure_to_root_pc(f, key_pc, mode) for f in figs}
+    emis = []
+    for k in range(n_slots):
+        t0, t1 = k * slot, min((k + 1) * slot, total)
+        pcs = melody_pcs_in_window(melody, t0, t1)
+        emis.append({f: score_chord_vs_melody(pcs, roots[f], figure_to_quality(f, mode)) for f in figs})
+    tonic_figs = [f for f in figs if roots[f] == key_pc % 12 and figure_to_quality(f, mode) in ('M', 'm', 'M7', 'm7')]
+    trans = {(a, b): _transition_score(a, b, key_pc, mode) for a in figs for b in figs}
+    dia = set()
+    for pat in PROGRESSION_LIBRARY.get('diatonic', {}).get(mode, []) + PROGRESSION_LIBRARY.get('diatonic', {}).get('major', []):
+        dia.update(f for f, _d in pat)
+    char_bonus = {f: (0.30 if (strategy != 'diatonic' and f not in dia) else 0.0) for f in figs}
+    for k_ in range(n_slots):
+        for f in figs:
+            emis[k_][f] += char_bonus[f]       # identidad de la estrategia (p. ej. bII en tritone)
+    W = 1.0
+    best = [{f: (W * emis[0][f] + (0.6 if f in tonic_figs else 0.0), None) for f in figs}]
+    for k in range(1, n_slots):
+        layer = {}
+        for f in figs:
+            cand = max(figs, key=lambda g: best[-1][g][0] + trans[(g, f)])
+            layer[f] = (best[-1][cand][0] + trans[(cand, f)] + W * emis[k][f], cand)
+        best.append(layer)
+    last = max(figs, key=lambda f: best[-1][f][0] + (0.3 if f in tonic_figs else 0.0))
+    path = [last]
+    for k in range(n_slots - 1, 0, -1):
+        path.append(best[k][path[-1]][1])
+    path.reverse()
+    mel_score = float(np.mean([emis[k][path[k]] - char_bonus[path[k]] for k in range(n_slots)]))
+    expanded, pattern = [], []
+    for k, f in enumerate(path):
+        d = min(slot, total - k * slot)
+        if expanded and expanded[-1][0] == f:
+            fg, st, du = expanded[-1]
+            expanded[-1] = (fg, st, du + d)
+            pattern[-1] = (f, pattern[-1][1] + d)
+        else:
+            expanded.append((f, k * slot, d))
+            pattern.append((f, d))
+    return mel_score, pattern, expanded
+
+
 def pick_best_progressions(strategy, mode, melody, key_pc, n_bars,
                             beats_per_bar, n_candidates=3, min_score=0.25):
     """
@@ -783,7 +869,11 @@ def pick_best_progressions(strategy, mode, melody, key_pc, n_bars,
         scored.append((s, pat, expanded))
 
     scored.sort(key=lambda x: -x[0])
-    return [(s, pat, exp) for s, pat, exp in scored if s >= min_score][:n_candidates]
+    out = [(s, pat, exp) for s, pat, exp in scored if s >= min_score]
+    vit = viterbi_progression(strategy, mode, melody, key_pc, n_bars, beats_per_bar)
+    if vit and vit[0] >= min_score:
+        out = [vit] + [c for c in out if [tuple(x) for x in c[1]] != [tuple(x) for x in vit[1]]]
+    return out[:n_candidates]
 
 
 # ═══════════════════════════════════════════════════════════

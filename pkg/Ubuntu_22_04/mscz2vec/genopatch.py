@@ -2,7 +2,17 @@
 r"""
 genopatch.py — Genopatch: matching de patches de síntesis por búsqueda
 evolutiva — fichero único
-(versión 2.0).
+(versión 2.1).
+
+v2.1 — correcciones del fitness y del GA:
+  · El fitness `spectral` era casi ciego a la ENVOLVENTE temporal (la media+std
+    sobre el tiempo borra ataque/decay/orden) y dependía del nivel. Ahora el
+    audio se normaliza a pico y se añade un descriptor de envolvente de energía
+    (32 puntos en dB, tiempo normalizado) con peso propio: los parámetros ADSR /
+    envolvente de filtro reciben gradiente.
+  · El GA ya no siembra el `random`/`np.random` GLOBALES: usa un generador
+    privado del módulo (_RNG), de modo que run_ga es reentrante y no altera el
+    estado aleatorio del resto del programa.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -1074,6 +1084,9 @@ def _extract_internal_features(audio: np.ndarray, sr: int) -> np.ndarray:
     ponderado para que sea comparable en magnitud al resto del vector pese a
     ser solo 2 dimensiones contra ~2000."""
     signal = _import_scipy_signal()
+    pk = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if pk > 1e-9:
+        audio = audio / pk                     # invariante al nivel
     if audio.size < _FEAT_N_FFT:
         audio = np.pad(audio, (0, _FEAT_N_FFT - audio.size))
     _, _, Zxx = signal.stft(audio, fs=sr, nperseg=_FEAT_N_FFT,
@@ -1098,7 +1111,32 @@ def _extract_internal_features(audio: np.ndarray, sr: int) -> np.ndarray:
     # bit-a-bit idéntico porque solo esta dimensión saturada importaba.
     depth = min(depth, _VIBRATO_DEPTH_CLIP)
     vibrato_feat = np.array([depth * _VIBRATO_DEPTH_WEIGHT, rate_hz * _VIBRATO_RATE_WEIGHT])
-    return np.concatenate([spectral_feat, vibrato_feat])
+    return np.concatenate([spectral_feat, vibrato_feat, _envelope_descriptor(audio)])
+
+
+_ENV_POINTS = 32
+_ENV_WEIGHT = 10.0
+
+
+def _envelope_descriptor(audio: np.ndarray) -> np.ndarray:
+    """Envolvente RMS en dB (relativa al pico, suelo -60 dB) remuestreada a
+    _ENV_POINTS puntos de tiempo normalizado, en [0,1] y ponderada."""
+    audio = np.asarray(audio, dtype=np.float64)
+    if audio.size == 0:
+        return np.zeros(_ENV_POINTS)
+    win = 1024
+    hop = 512
+    if audio.size < win:
+        audio = np.pad(audio, (0, win - audio.size))
+    n_fr = 1 + (audio.size - win) // hop
+    rms = np.array([np.sqrt(np.mean(audio[i * hop:i * hop + win] ** 2)) for i in range(n_fr)])
+    peak = rms.max()
+    if peak <= 1e-9:
+        return np.zeros(_ENV_POINTS)
+    db = np.clip(20.0 * np.log10(rms / peak + 1e-6), -60.0, 0.0)
+    xs = np.linspace(0.0, 1.0, n_fr)
+    env = np.interp(np.linspace(0.0, 1.0, _ENV_POINTS), xs, db)
+    return (env + 60.0) / 60.0 * _ENV_WEIGHT
 
 
 def make_fitness_spectral(target_audio: np.ndarray, sr: int) -> Callable[[np.ndarray], float]:
@@ -1142,6 +1180,9 @@ class Individual:
     fitness: float = field(default=float("inf"))
 
 
+_RNG = random.Random()   # generador privado (no toca el `random` global)
+
+
 def _clip_params(params: Dict[str, float], specs: List[ParamSpec]) -> Dict[str, float]:
     by_name = {p.name: p for p in specs}
     return {k: float(np.clip(v, by_name[k].lo, by_name[k].hi)) for k, v in params.items()}
@@ -1157,17 +1198,17 @@ def _random_params(specs: List[ParamSpec]) -> Dict[str, float]:
     des-aprenderlo incluso cuando el objetivo no tiene vibrato."""
     out = {}
     for p in specs:
-        if random.random() < 0.5:
-            out[p.name] = random.uniform(p.lo, p.hi)
+        if _RNG.random() < 0.5:
+            out[p.name] = _RNG.uniform(p.lo, p.hi)
         else:
             span = p.hi - p.lo
-            out[p.name] = random.gauss(p.default, 0.15 * span)
+            out[p.name] = _RNG.gauss(p.default, 0.15 * span)
     return out
 
 
 
 def _tournament_select(population: List[Individual], k: int = 3) -> Individual:
-    contestants = random.sample(population, min(k, len(population)))
+    contestants = _RNG.sample(population, min(k, len(population)))
     return min(contestants, key=lambda ind: ind.fitness)
 
 
@@ -1176,7 +1217,7 @@ def _crossover(a: Individual, b: Individual, specs: List[ParamSpec]) -> Dict[str
     t fuera de [0,1]) entre cada gen de los dos padres."""
     child = {}
     for p in specs:
-        t = random.uniform(-0.15, 1.15)
+        t = _RNG.uniform(-0.15, 1.15)
         child[p.name] = a.params[p.name] + t * (b.params[p.name] - a.params[p.name])
     return _clip_params(child, specs)
 
@@ -1189,9 +1230,9 @@ def _mutate(params: Dict[str, float], specs: List[ParamSpec],
     cualquier clave ausente, en vez de asumir que ya está en `params`."""
     out = {p.name: params.get(p.name, p.default) for p in specs}
     for p in specs:
-        if random.random() < rate:
+        if _RNG.random() < rate:
             span = p.hi - p.lo
-            out[p.name] = out[p.name] + random.gauss(0.0, amount * span)
+            out[p.name] = out[p.name] + _RNG.gauss(0.0, amount * span)
     return _clip_params(out, specs)
 
 
@@ -1202,8 +1243,7 @@ def run_ga(engine: EngineSpec, fitness_fn: Callable[[np.ndarray], float],
            seed: int, verbose: bool = True) -> List[Individual]:
     """Devuelve la población final, ordenada de mejor (fitness más bajo) a
     peor. population[0] es el ganador de esta tanda ('strand')."""
-    random.seed(seed)
-    np.random.seed(seed)
+    _RNG.seed(seed)
     specs = engine.params
 
     population = [Individual(_clip_params(_random_params(specs), specs))
@@ -1540,7 +1580,7 @@ def cmd_mutate(args):
     engine = ENGINES.get(patch.engine)
     if engine is None:
         sys.exit(f"✗  Motor desconocido en patch: {patch.engine!r}")
-    random.seed(args.seed)
+    _RNG.seed(args.seed)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     sf = _import_soundfile() if args.render else None
@@ -1602,7 +1642,7 @@ def cmd_explore(args):
     engines = [args.engine] if args.engine else list(ENGINES.keys())
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    random.seed(args.seed)
+    _RNG.seed(args.seed)
     sf = _import_soundfile()
     note_midi = _parse_note(args.note) if args.note else 60
     count = 0

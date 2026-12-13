@@ -2,7 +2,19 @@
 r"""
 mosaic_composer.py — Mosaic Composer: collage y ensamblaje dramático de
 fragmentos musicales
-(versión 2.0).
+(versión 2.1).
+
+v2.1 — correcciones en lo que sostiene el emparejamiento fragmento↔slot:
+  · estimate_tension ya no es «nº de clases de altura + notas/s»: combina
+    DISONANCIA real (pares simultáneos de 2ª menor/tritono/7ª mayor), notas
+    fuera de la tonalidad detectada y densidad.
+  · cadence_end se deduce de la SONORIDAD FINAL (bajo y soprano respecto a la
+    tónica: AC, IAC, HC, DC), no de un umbral sobre la tensión.
+  · _rhythmic_graft ya no asigna las alturas cíclicamente (i % n): reparte la
+    línea superior de la melodía a lo largo del ritmo conservando su contorno y
+    sus frases; un onset con varias notas lleva una sola altura.
+  · Un script hermano ausente avisa siempre (antes solo con --verbose) y el
+    pipeline queda degradado a concatenación + injerto.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -693,8 +705,36 @@ def detect_key_simple(mid: MidiFile) -> str:
     return f"{names[best_key]} {best_mode}"
 
 
+def _scale_pcs_for_key(key_str: str):
+    return {p % 12 for p in _get_scale(key_str)}
+
+
+def _window_tension(events, tpb, scale_pcs, span_ticks):
+    """Tensión [0,1] de un tramo: disonancia simultánea + fuera de tonalidad + densidad."""
+    if not events:
+        return 0.0
+    # disonancia: pares simultáneos (misma ventana de 1/4 de pulso) de 1,6,11 semitonos
+    by_slot = {}
+    for t, n in events:
+        by_slot.setdefault(t // max(1, tpb // 4), set()).add(n % 12)
+    pairs = dis = 0
+    for pcs in by_slot.values():
+        l = sorted(pcs)
+        for i in range(len(l)):
+            for j in range(i + 1, len(l)):
+                pairs += 1
+                if (l[j] - l[i]) % 12 in (1, 6, 11) or (l[i] - l[j]) % 12 in (1, 6, 11):
+                    dis += 1
+    dissonance = dis / pairs if pairs else 0.0
+    out_key = sum(1 for _, n in events if n % 12 not in scale_pcs) / len(events)
+    beats = max(span_ticks / max(1, tpb), 1.0)
+    density = min(1.0, len(events) / beats / 6.0)
+    return 0.35 * min(1.0, dissonance * 2.5) + 0.30 * min(1.0, out_key * 3.0) + 0.35 * density
+
+
 def estimate_tension(mid: MidiFile) -> Tuple[float, float]:
-    """Estima tensión media y final a partir de densidad y cromatismo."""
+    """Tensión media y final (armónica real: disonancia, notas fuera de tonalidad, densidad)."""
+    tpb = mid.ticks_per_beat or 480
     events = []
     for track in mid.tracks:
         t = 0
@@ -706,17 +746,37 @@ def estimate_tension(mid: MidiFile) -> Tuple[float, float]:
         return 0.5, 0.5
     events.sort()
     total_time = events[-1][0] + 1
-    window = total_time // 4
-    # Tensión en la última cuarta parte
-    last_events = [n for t, n in events if t >= 3 * window]
-    all_pitches = [n for _, n in events]
-    last_pitches = last_events if last_events else all_pitches[-4:]
-    chromatic_ratio = len(set(p % 12 for p in all_pitches)) / 12.0
-    density = min(1.0, len(events) / max(1, total_time / 480) / 8)
-    tension_mean = 0.4 * chromatic_ratio + 0.6 * density
-    chromatic_end = len(set(p % 12 for p in last_pitches)) / 12.0 if last_pitches else chromatic_ratio
-    tension_end = 0.4 * chromatic_end + 0.6 * density
-    return float(np.clip(tension_mean, 0, 1)), float(np.clip(tension_end, 0, 1))
+    scale_pcs = _scale_pcs_for_key(detect_key_simple(mid))
+    mean = _window_tension(events, tpb, scale_pcs, total_time)
+    last = [(t, n) for t, n in events if t >= 0.75 * total_time] or events[-4:]
+    end = _window_tension(last, tpb, scale_pcs, max(1, total_time * 0.25))
+    return float(np.clip(mean, 0, 1)), float(np.clip(end, 0, 1))
+
+
+def _final_cadence(mid: MidiFile, key_str: str) -> str:
+    """Cadencia a partir de la sonoridad final (bajo + soprano) respecto a la tónica."""
+    notes = _extract_notes(mid)
+    if not notes:
+        return "none"
+    t_last = max(n[0] for n in notes)
+    son = [n for n in notes if n[0] <= t_last < n[0] + n[4] and n[1] != 9]
+    if not son:
+        return "none"
+    tonic = key_to_midi_root(key_str) % 12
+    minor = "minor" in key_str.lower()
+    bass = min(n[2] for n in son) % 12
+    top = max(n[2] for n in son) % 12
+    rel_b, rel_t = (bass - tonic) % 12, (top - tonic) % 12
+    third = 3 if minor else 4
+    if rel_b == 0 and rel_t == 0:
+        return "AC"
+    if rel_b == 0 and rel_t in (third, 7):
+        return "IAC"
+    if rel_b == 7:
+        return "HC"
+    if rel_b in ((8 if minor else 9),):
+        return "DC"
+    return "none"
 
 
 def count_bars(mid: MidiFile) -> int:
@@ -772,15 +832,7 @@ def index_fragment(mid_path: str) -> Fragment:
     role = infer_role(frag_id, tension_mean, tension_end, bars)
 
     # Cadencia final heurística
-    cadence_end = "none"
-    if tension_end < 0.25:
-        cadence_end = "AC"
-    elif tension_end < 0.45:
-        cadence_end = "IAC"
-    elif tension_end < 0.65:
-        cadence_end = "HC"
-    elif tension_end < 0.80:
-        cadence_end = "DC"
+    cadence_end = _final_cadence(mid, key)
 
     # Estilo aproximado por corpus de origen
     style = "unknown"
@@ -1391,14 +1443,28 @@ def _rhythmic_graft(mid_melody: MidiFile, mid_rhythm: MidiFile,
     if not notes_m or not notes_r:
         return mid_melody
 
-    # Snap alturas de la melodía a la escala
-    pitches_m  = [_snap_to_scale(n[2], scale) for n in notes_m]
-    channels_m = [n[1] for n in notes_m]
+    # Línea superior (skyline) de la melodía, ajustada a la escala
+    by_on = {}
+    for n in notes_m:
+        if n[0] not in by_on or n[2] > by_on[n[0]][2]:
+            by_on[n[0]] = n
+    line = [by_on[k] for k in sorted(by_on)]
+    pitches_m  = [_snap_to_scale(n[2], scale) for n in line]
+    channels_m = [n[1] for n in line]
 
-    # Construir nuevas notas: timing del ritmo, alturas de la melodía
+    # Un onset del ritmo (con todas sus notas simultáneas) = una nota de la línea.
+    # Las alturas se reparten PROPORCIONALMENTE en el tiempo: se conserva el
+    # contorno y el orden de frases de la melodía (antes: i % len, cíclico).
+    groups = {}
+    for nr in notes_r:
+        groups.setdefault(nr[0], []).append(nr)
+    onsets = sorted(groups)
     new_notes = []
-    for i, (t_on, ch_r, note_r, vel_r, dur_r) in enumerate(notes_r):
-        idx      = i % len(pitches_m)
+    for gi, t_on in enumerate(onsets):
+        idx = int(round(gi * (len(pitches_m) - 1) / max(1, len(onsets) - 1)))
+        g = groups[t_on]
+        vel_r = max(n[3] for n in g)
+        dur_r = max(n[4] for n in g)
         new_notes.append((t_on, channels_m[idx], pitches_m[idx], vel_r, dur_r))
 
     return _notes_to_midi(new_notes, tpb)
@@ -1825,8 +1891,8 @@ def _run_script(script_name: str, args_list: list,
         os.path.dirname(os.path.abspath(__file__)), script_name
     )
     if not os.path.exists(script):
-        if verbose:
-            print(f"  [WARN] {script_name} no encontrado en {os.path.dirname(script)}")
+        print(f"  [AVISO] {script_name} no encontrado en {os.path.dirname(script)}: "
+              f"etapa omitida (resultado degradado).")
         return False
     cmd = [_sys.executable, script] + args_list
     if verbose:

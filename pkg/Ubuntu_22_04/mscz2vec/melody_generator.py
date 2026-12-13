@@ -2,7 +2,15 @@
 r"""
 melody_generator.py — Melody Generator: generación de melodías originales
 desde cero
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — los ACORDES GUÍA ahora se usan de verdad:
+  · --chords y --chords-json (formato de chord_progression_generator) se leían
+    con argparse pero nunca llegaban al generador. Ahora se cargan.
+  · Con acordes, tras generar con cualquier motor se ajustan al acorde vigente
+    las notas de tiempo fuerte (y de duración ≥ 1 pulso): pasan a la nota de
+    acorde más cercana; la última nota cae en la fundamental del último acorde.
+  · El score incluye el ajuste a acordes (notas fuertes que son de acorde).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -1702,6 +1710,83 @@ def load_from_curves(path: str) -> dict:
     }
 
 
+_CH_NOTE = {'C':0,'D':2,'E':4,'F':5,'G':7,'A':9,'B':11}
+
+def chord_to_pcs(name: str) -> Tuple[int, List[int]]:
+    """'Am7', 'Bb', 'F#m', 'G7', 'Cdim', 'Dsus4'… → (fundamental, pcs del acorde)."""
+    name = name.strip().split('/')[0]
+    if not name or name[0].upper() not in _CH_NOTE:
+        return 0, [0, 4, 7]
+    root = _CH_NOTE[name[0].upper()]
+    i = 1
+    while i < len(name) and name[i] in '#b':
+        root += 1 if name[i] == '#' else -1
+        i += 1
+    qraw = name[i:]
+    q = qraw.lower()
+    if q.startswith('dim') or q.startswith('o') or q.startswith('m7b5'):
+        iv = [0, 3, 6] + ([10] if q.startswith('m7b5') else [])
+    elif q.startswith('aug') or q.startswith('+'):
+        iv = [0, 4, 8]
+    elif q.startswith('sus2'):
+        iv = [0, 2, 7]
+    elif q.startswith('sus'):
+        iv = [0, 5, 7]
+    elif q.startswith('maj') or qraw.startswith('M7') or qraw.startswith('M9') or q.startswith('ma7'):
+        iv = [0, 4, 7, 11]
+    elif q.startswith('m') and not q.startswith('maj'):
+        iv = [0, 3, 7] + ([10] if '7' in q else [])
+    else:
+        iv = [0, 4, 7] + ([10] if q.startswith('7') or q.startswith('9') else [])
+        if q.startswith('6'): iv.append(9)
+    return root % 12, sorted({(root + x) % 12 for x in iv})
+
+
+def chord_at_beat(chords: List[Tuple[str, float]], beat: float):
+    """Acorde vigente en `beat` (se repite cíclicamente si la lista es corta)."""
+    total = sum(d for _, d in chords) or 1.0
+    b = beat % total
+    acc = 0.0
+    for name, d in chords:
+        if b < acc + d - 1e-9:
+            return name
+        acc += d
+    return chords[-1][0]
+
+
+def apply_chord_guidance(notes: List['MelodyNote'], chords: List[Tuple[str, float]],
+                         beats_per_bar: float, pitch_range: Tuple[int, int]) -> List['MelodyNote']:
+    """Ajusta a nota de acorde las notas de tiempo fuerte / largas; la última a la fundamental."""
+    if not chords or not notes:
+        return notes
+    lo, hi = pitch_range
+    out = []
+    for idx, n in enumerate(notes):
+        beat_in_bar = n.offset % beats_per_bar
+        strong = (abs(beat_in_bar) < 1e-6 or abs(beat_in_bar - beats_per_bar / 2) < 1e-6
+                  or (abs(beat_in_bar - round(beat_in_bar)) < 1e-6 and n.duration >= 1.0))
+        last = idx == len(notes) - 1
+        if strong or last:
+            root, pcs = chord_to_pcs(chord_at_beat(chords, n.offset))
+            target_pcs = [root] if last else pcs
+            cands = [q for q in range(lo, hi + 1) if q % 12 in target_pcs]
+            if cands:
+                n = MelodyNote(min(cands, key=lambda q: abs(q - n.pitch)),
+                               n.duration, n.velocity, n.offset)
+        out.append(n)
+    return out
+
+
+def chord_fit_ratio(notes: List['MelodyNote'], chords: List[Tuple[str, float]],
+                    beats_per_bar: float) -> float:
+    strong = [n for n in notes
+              if abs(n.offset % beats_per_bar) < 1e-6 or abs(n.offset % beats_per_bar - beats_per_bar / 2) < 1e-6]
+    if not strong:
+        return 1.0
+    ok = sum(1 for n in strong if n.pitch % 12 in chord_to_pcs(chord_at_beat(chords, n.offset))[1])
+    return ok / len(strong)
+
+
 def parse_chords_text(chords_str: str) -> List[Tuple[str, float]]:
     """
     Parsea 'C Am F G' o 'Cm:2 G7:2 Fm:1 Bb7:1' →
@@ -1861,12 +1946,17 @@ class MelodyGenerator:
 
         if not notes:
             notes = []
+        if self.chords:
+            notes = apply_chord_guidance(notes, self.chords, self.beats_per_bar,
+                                         (self.pitch_low, self.pitch_high))
 
         motif = extract_motif(notes, self.beats_per_bar, motif_bars=2)
 
         score = score_melody(notes, set(self.scale_pitches),
                              self.contour_curve, self.beats_per_bar,
                              self.profile)
+        if self.chords:
+            score = 0.8 * score + 0.2 * chord_fit_ratio(notes, self.chords, self.beats_per_bar)
 
         return MelodyResult(
             notes=notes,
@@ -2191,6 +2281,18 @@ def main():
             params["tension_curve"] = ext["tension_curve"]
         if args.verbose:
             print(f"[curves] Cargado: {args.curves}")
+
+    # ── 4b. Acordes guía (texto o .chords.json) ─────────────────────────────
+    if args.chords_json:
+        if not os.path.exists(args.chords_json):
+            print(f"[ERROR] No se encuentra: {args.chords_json}")
+            sys.exit(1)
+        with open(args.chords_json, encoding="utf-8") as f_:
+            cj = json.load(f_)
+        params["chords"] = [(e["chord"], float(e["duration_beats"]))
+                            for e in cj.get("progression", [])] or None
+    elif args.chords:
+        params["chords"] = parse_chords_text(args.chords)
 
     # ── 5. Contorno personalizado ───────────────────────────────────────────
     if args.contour == "custom" and args.contour_values:

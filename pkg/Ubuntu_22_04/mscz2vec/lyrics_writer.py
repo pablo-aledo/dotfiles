@@ -2,7 +2,18 @@
 r"""
 lyrics_writer.py — Lyrics Writer: generacion automatica de lyrics para
 melodias ABC mediante un modelo de lenguaje (Anthropic API u OpenAI API)
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — correcciones:
+  · count_notes_in_bar cuenta SÍLABAS, no eventos: los silencios no llevan
+    sílaba, la 2ª nota de una ligadura (C-C) tampoco, un acorde [CEG] es una
+    sola, y las notas de adorno {…} no se cuentan (antes se contaban silencios
+    y adornos y los acordes no contaban).
+  · Los compases sin notas cantables (solo silencios) se conservan como compás
+    vacío en la línea w: para no desalinear los siguientes.
+  · syllabify_text_to_w_format aplica la MISMA sinalefa que el contador
+    (une con «~» la última sílaba y la primera de la siguiente palabra), así el
+    número de sílabas de w: coincide con el de notas.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -288,16 +299,30 @@ def count_syllables_text(text):
 def syllabify_text_to_w_format(text):
     """
     Convierte un fragmento de texto en formato w: de ABC: cada palabra se
-    divide en sus silabas (separadas por '-'), y las palabras se separan
-    por espacios. No aplica sinalefa en el formato w: (cada nota recibe su
-    propia silaba/marca, siguiendo la convencion ABC habitual).
+    divide en sus sílabas (separadas por '-'), y las palabras por espacios.
+    Aplica la MISMA sinalefa que count_syllables_text: cuando una palabra
+    acaba en vocal y la siguiente empieza por vocal, ambas sílabas se unen con
+    '~' (en ABC, '~' une dos sílabas bajo una sola nota).
     """
     words = [w for w in re.split(r"\s+", text.strip()) if w]
-    out_words = []
+    out = ""
+    prev_ends_vowel = False
+    first = True
     for w in words:
+        letters = [c for c in w if c.isalpha()]
         syllables = _word_to_syllable_list(w)
-        out_words.append("-".join(syllables) if len(syllables) > 1 else syllables[0])
-    return " ".join(out_words)
+        piece = "-".join(syllables) if len(syllables) > 1 else syllables[0]
+        starts_vowel = bool(letters) and _is_vowel(letters[0])
+        if first:
+            out = piece
+        elif prev_ends_vowel and starts_vowel and count_syllables_word(w) > 0:
+            out += "~" + piece
+        else:
+            out += " " + piece
+        first = False
+        if letters:
+            prev_ends_vowel = _is_vowel(letters[-1])
+    return out
 
 
 def _word_to_syllable_list(word):
@@ -429,31 +454,46 @@ def parse_default_len(l_field):
 
 
 def count_notes_in_bar(bar_text):
-    """Cuenta el numero de notas y silencios (eventos) en un fragmento de
-    compas ABC (texto entre barras '|'), ignorando adornos/anotaciones."""
+    """Cuenta las SÍLABAS cantables de un compás ABC (texto entre barras):
+    notas y acordes (1 por acorde); no cuenta silencios, notas de adorno {..},
+    anotaciones ni la 2ª nota de una ligadura (C-C)."""
     cleaned = re.sub(r'!.*?!', '', bar_text)
     cleaned = re.sub(r'".*?"', '', cleaned)
-    cleaned = re.sub(r'\[.*?\]', '', cleaned)
+    cleaned = re.sub(r'\{.*?\}', '', cleaned)                 # notas de adorno
+    cleaned = re.sub(r'\[[A-Za-z]:[^\]]*\]', '', cleaned)     # campos en línea [K:..]
+    CHORD_RE = re.compile(r"\[[^\]]*\](?:\d+/\d+|\d+|/\d+|/+)?-?")
 
     count = 0
     pos = 0
     n = len(cleaned)
+    tied = False          # la nota anterior estaba ligada a la siguiente
     while pos < n:
         ch = cleaned[pos]
-        if ch in " \t(){}><.~":
+        if ch in " \t()><.~":
             pos += 1
+            continue
+
+        cm = CHORD_RE.match(cleaned, pos)
+        if cm:
+            if not tied:
+                count += 1
+            tied = cm.group(0).endswith("-")
+            pos = cm.end()
             continue
 
         rm = REST_RE.match(cleaned, pos)
         if rm and rm.group("rest"):
-            count += 1
-            pos = rm.end()
+            pos = rm.end()                 # silencio: sin sílaba
             continue
 
         nm = NOTE_RE.match(cleaned, pos)
         if nm and nm.group("note"):
-            count += 1
+            if not tied:
+                count += 1
             pos = nm.end()
+            tied = pos < n and cleaned[pos] == "-"
+            if tied:
+                pos += 1
             continue
 
         pos += 1
@@ -540,10 +580,10 @@ def parse_abc_for_writing(path):
 
         notes_per_bar = [count_notes_in_bar(b) for b in bar_texts]
         # descartar compases sin notas (p.ej. solo anotaciones)
-        kept_bars = [(b, n) for b, n in zip(bar_texts, notes_per_bar) if n > 0]
-        if not kept_bars:
+        # se conservan los compases sin sílabas (silencios) para no desalinear w:
+        if not any(n > 0 for n in notes_per_bar):
             continue
-        bar_texts2, notes_per_bar2 = zip(*kept_bars)
+        bar_texts2, notes_per_bar2 = bar_texts, notes_per_bar
 
         melody_lines.append(AbcLine(line, list(bar_texts2), list(notes_per_bar2)))
 
