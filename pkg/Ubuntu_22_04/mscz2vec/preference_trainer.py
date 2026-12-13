@@ -1050,6 +1050,46 @@ class PreferenceModel(_BaseModel):
             "mean": [0.5] * N_DIMS,
             "std":  [0.3] * N_DIMS,
         }
+        self.examples = []   # [(vector, logit_objetivo)]
+        self.pairs    = []   # [(vec_ganador, vec_perdedor)]
+
+    _LOGIT_SPAN = 3.0   # rating 1→-3, 5→+3 en espacio logit
+    _RIDGE_LAMBDA = 1.0
+
+    def _refit(self):
+        """Ridge cerrado sobre ratings (+ pares como restricciones de margen)."""
+        if not HAS_NUMPY:
+            return
+        n_rows = len(self.examples) + len(self.pairs)
+        if len(self.examples) < 3 or n_rows < 5:
+            return
+        d = len(self.examples[0][0])
+        allv = [np.asarray(v, float) for v, _ in self.examples]
+        allv += [np.asarray(a, float) for a, _ in self.pairs]
+        allv += [np.asarray(b, float) for _, b in self.pairs]
+        allv = [v for v in allv if len(v) == d]
+        X = np.array(allv)
+        mu, sd = X.mean(axis=0), X.std(axis=0)
+        sd[sd < 1e-9] = 1.0
+        rows, tgt = [], []
+        for v, z in self.examples:
+            if len(v) == d:
+                rows.append(np.append((np.asarray(v, float) - mu) / sd, 1.0))
+                tgt.append(z)
+        for a, b in self.pairs:
+            if len(a) == d and len(b) == d:
+                rows.append(np.append((np.asarray(a, float) - np.asarray(b, float)) / sd, 0.0))
+                tgt.append(1.0)
+        A = np.array(rows)
+        reg = self._RIDGE_LAMBDA * np.eye(d + 1)
+        reg[d, d] = 1e-6          # el sesgo apenas se penaliza
+        try:
+            w = np.linalg.solve(A.T @ A + reg, A.T @ np.array(tgt))
+        except Exception:
+            return
+        w_raw = w[:d] / sd
+        self.weights = [float(x) for x in w_raw]
+        self.bias = float(w[d] - float(np.dot(w_raw, mu)))
 
     # ── Predicción ──────────────────────────────────────────────────
 
@@ -1092,6 +1132,10 @@ class PreferenceModel(_BaseModel):
         self._decay_lr()
         if path:
             self.annotated_paths.setdefault(path, []).append(rating)
+        self.examples.append((list(vector),
+                              ((rating - 1) / 4.0 - 0.5) * 2 * self._LOGIT_SPAN))
+        self.examples = self.examples[-500:]
+        self._refit()
 
     # ── Actualización con par (winner/loser) ────────────────────────
 
@@ -1120,6 +1164,9 @@ class PreferenceModel(_BaseModel):
             self.annotated_paths.setdefault(winner_path, []).append("win")
         if loser_path:
             self.annotated_paths.setdefault(loser_path, []).append("lose")
+        self.pairs.append((list(winner_vec), list(loser_vec)))
+        self.pairs = self.pairs[-500:]
+        self._refit()
 
     def _decay_lr(self):
         """Learning rate decay suave."""
@@ -1184,6 +1231,8 @@ class PreferenceModel(_BaseModel):
             "history":          self.history[-200:],
             "annotated_paths":  self.annotated_paths,
             "feature_stats":    self.feature_stats,
+            "examples":         self.examples,
+            "pairs":            self.pairs,
         }
         with open(_ensure_parent(path), "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
@@ -1200,6 +1249,8 @@ class PreferenceModel(_BaseModel):
         m.history          = data.get("history", [])
         m.annotated_paths  = data.get("annotated_paths", {})
         m.feature_stats    = data.get("feature_stats", m.feature_stats)
+        m.examples         = [tuple(e) for e in data.get("examples", [])]
+        m.pairs            = [tuple(e) for e in data.get("pairs", [])]
         return m
 
 
@@ -1963,6 +2014,17 @@ def _model_path(name: str) -> str:
     return f"{name}.prefs.json"
 
 
+def _resolve_model_file(args) -> str:
+    mt = getattr(args, "model_type", None) or "linear"
+    typed = _model_path_typed(args.model, mt)
+    if Path(typed).exists():
+        return typed
+    legacy = _model_path(args.model)
+    if mt == "linear" and Path(legacy).exists():
+        return legacy
+    return typed
+
+
 def _model_type_from_args(args) -> str:
     """Extrae el model_type de args, con default 'linear'."""
     return getattr(args, "model_type", None) or "linear"
@@ -2620,7 +2682,7 @@ def _corpus_histogram(score: float, all_scores: list, width: int = 40) -> str:
 def cmd_eval(args):
     """Evalúa uno o varios MIDIs con el modelo entrenado."""
 
-    model_file = _model_path(args.model)
+    model_file = _resolve_model_file(args)
 
 
     model_type = _model_type_from_args(args)
@@ -2961,9 +3023,14 @@ def cmd_train(args):
     print(green(f"{len(vectors)} MIDIs"))
 
     # Cargar o crear modelo
-    model_file = _model_path(args.model)
+    model_file = _resolve_model_file(args)
 
     model_type = _model_type_from_args(args)
+    if model_type in ("neural", "kernel", "gp", "svm"):
+        print(yellow(f"  Aviso: '{model_type}' necesita muchos más ejemplos que los que "
+                     f"suele aportar una sesión (decenas de etiquetas). Con pocos datos "
+                     f"'linear' (por defecto) generaliza igual o mejor; comprueba con "
+                     f"'validate', que ahora compara con líneas base."))
     typed_path = _model_path_typed(args.model, model_type)
     if Path(typed_path).exists() or (model_type == "linear" and Path(model_file).exists()):
         model = load_model(args.model, model_type)
@@ -3020,7 +3087,7 @@ def cmd_train(args):
 def cmd_set(args):
     """Asigna un score de preferencia directamente a uno o varios MIDIs."""
 
-    model_file = _model_path(args.model)
+    model_file = _resolve_model_file(args)
 
 
     model_type = _model_type_from_args(args)
@@ -3121,7 +3188,7 @@ def cmd_validate(args):
     - Accuracy de ranking (pares ordenados correctamente)
     - Correlación de Spearman entre predicciones y ratings reales
     """
-    model_file = _model_path(args.model)
+    model_file = _resolve_model_file(args)
 
     model_type = _model_type_from_args(args)
     if not Path(model_file).exists():
@@ -3186,6 +3253,20 @@ def cmd_validate(args):
 
     fold_results = []
     all_pred, all_true = [], []
+    base_err, ridge_err = [], []     # v1.1: líneas base (media / ridge)
+    ridge_pred_all = []
+
+    def _ridge_fit_predict(train_items, test_items, lam=1.0):
+        X = np.array([it["vector"] for it in train_items], dtype=float)
+        y = np.array([(it["rating"] - 1) / 4.0 for it in train_items])
+        mu, sd = X.mean(axis=0), X.std(axis=0)
+        sd[sd < 1e-9] = 1.0
+        Xs = (X - mu) / sd
+        ym = y.mean()
+        A = Xs.T @ Xs + lam * np.eye(Xs.shape[1])
+        w = np.linalg.solve(A, Xs.T @ (y - ym))
+        Xt = (np.array([it["vector"] for it in test_items], dtype=float) - mu) / sd
+        return np.clip(Xt @ w + ym, 0.0, 1.0), ym
 
     for fold_i in range(k):
         test  = folds[fold_i]
@@ -3198,11 +3279,22 @@ def cmd_validate(args):
         m = _MODEL_CLASSES.get(model_type, PreferenceModel)()
         if hasattr(m, 'lr'):
             m.lr = 0.3
-        for _ in range(30):
+        for _ in range(1 if hasattr(m, "examples") else 30):
             random.shuffle(train)
             for item in train:
                 m.update_rating(item["vector"], round(item["rating"]))
         m.calibrate([item["vector"] for item in train])
+
+        # Líneas base en este fold: predictor de la media y ridge lineal
+        try:
+            rp, ymean = _ridge_fit_predict(train, test)
+            for it, pr in zip(test, rp):
+                tn = (it["rating"] - 1) / 4.0
+                base_err.append(abs(ymean - tn))
+                ridge_err.append(abs(float(pr) - tn))
+                ridge_pred_all.append(float(pr))
+        except Exception:
+            pass
 
         # Evaluar en test
         maes, corrects, total_pairs = [], [], 0
@@ -3275,6 +3367,25 @@ def cmd_validate(args):
     print()
     _sp_2328 = f"{spearman:.3f}"
     print(f"  Correlación de Spearman (global): {sp_c(_sp_2328)}")
+
+    # v1.1: ¿supera el modelo a las líneas base triviales?
+    verdict_model_worse = False
+    if base_err and len(base_err) == len(all_true):
+        b_mae = sum(base_err) / len(base_err)
+        r_mae = sum(ridge_err) / len(ridge_err)
+        m_mae_all = sum(abs(a - b) for a, b in zip(all_pred, all_true)) / len(all_pred)
+        print(f"\n  Líneas base (mismo k-fold):")
+        print(f"    predecir la media : MAE {b_mae:.3f}")
+        print(f"    ridge lineal      : MAE {r_mae:.3f}")
+        print(f"    este modelo       : MAE {m_mae_all:.3f}")
+        if m_mae_all >= b_mae * 0.98:
+            verdict_model_worse = True
+            print(f"  {red('●')} El modelo NO mejora a predecir la media: no ha aprendido "
+                  f"tu gusto con estos datos.")
+        elif m_mae_all > r_mae * 1.05 and model_ref.MODEL_TYPE != "linear":
+            verdict_model_worse = True
+            print(f"  {yellow('●')} Un ridge lineal simple lo hace mejor; con {n} ejemplos "
+                  f"usa --model-type linear.")
     print()
 
     # ── Interpretación ───────────────────────────────────────────────
@@ -3539,7 +3650,7 @@ def _rank_interactive(args, model, entries, model_file):
 def cmd_rank(args):
     """Escanea el corpus completo y devuelve top/bottom/inciertas."""
 
-    model_file = _model_path(args.model)
+    model_file = _resolve_model_file(args)
 
 
     model_type = _model_type_from_args(args)
@@ -3748,7 +3859,7 @@ def cmd_rank(args):
 
 def cmd_info(args):
     """Muestra información del modelo guardado."""
-    model_file = _model_path(args.model)
+    model_file = _resolve_model_file(args)
 
     model_type = _model_type_from_args(args)
     if not Path(model_file).exists():

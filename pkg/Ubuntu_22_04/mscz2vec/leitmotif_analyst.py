@@ -2,7 +2,7 @@
 """
 leitmotif_analyst.py — Leitmotif Analyst: identificación de leitmotifs y sus
 transformaciones en una obra MIDI
-(versión 1.1).
+(versión 1.2).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -68,6 +68,7 @@ midi              file  io=in ext=mid required  # Archivo MIDI de la obra a anal
 --top             int   default=8 min=0  # Número máximo de leitmotifs en modo automático
 --report          bool  default=false  # Guardar reporte JSON con el análisis completo
 --map-cols        int   default=1  # Compases por columna en el mapa de apariciones
+--voice           enum  values=skyline|all default=skyline  # Voz analizada: línea superior (skyline) o todas las notas
 --save-leitmotifs bool  default=false  # Guardar la forma fundamental de cada leitmotif como MIDI.…
 --save-all        bool  default=false  # Guardar forma fundamental + un MIDI por cada aparición…
 --save-dir        dir   io=out  # Carpeta de destino para los MIDIs exportados
@@ -137,7 +138,7 @@ try:
 except ImportError:
     SCIPY_OK = False
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  NOMBRES DESCRIPTIVOS PARA LAS VARIACIONES
@@ -510,43 +511,118 @@ def notes_to_interval_sequence(notes: list, tpb: int) -> tuple:
     return seq, idxs
 
 
-def repair_find_motifs(seq: list, min_len: int = 3,
-                        max_len: int = 10, min_count: int = 2) -> list:
+def extract_skyline(notes: list, tpb: int) -> list:
     """
-    Algoritmo Re-Pair simplificado: encuentra sub-secuencias repetidas.
-    Devuelve lista de (motif_tuple, count, [start_positions]) ordenada por score.
+    Separación de voz mínima: línea superior (skyline).
+    Agrupa notas con inicio casi simultáneo (≤ tpb/8) y conserva la más aguda;
+    descarta además notas que empiezan mientras suena otra más aguda que aún
+    no ha terminado (acompañamiento interior). Evita mezclar voces en una sola
+    secuencia de intervalos, donde lo repetido era casi siempre figuración.
     """
-    best = {}
-    for length in range(min_len, min(max_len + 1, len(seq) - 1)):
-        counts = defaultdict(list)
-        for i in range(len(seq) - length + 1):
-            key = tuple(seq[i: i + length])
-            counts[key].append(i)
-        for key, positions in counts.items():
-            # Filtrar posiciones solapadas
-            filtered = []
-            prev = -length
-            for pos in sorted(positions):
-                if pos >= prev + length:
-                    filtered.append(pos)
-                    prev = pos
-            if len(filtered) >= min_count:
-                score = length * len(filtered)
-                if key not in best or score > best[key][0]:
-                    best[key] = (score, len(filtered), filtered)
+    if not notes:
+        return []
+    tol = max(1, tpb // 8)
+    ns = sorted(notes, key=lambda n: (n[2], -n[0]))
+    out = []
+    i = 0
+    while i < len(ns):
+        j = i
+        grp = [ns[i]]
+        while j + 1 < len(ns) and ns[j + 1][2] - ns[i][2] <= tol:
+            j += 1
+            grp.append(ns[j])
+        top = max(grp, key=lambda n: n[0])
+        # ¿hay una nota más aguda aún sonando que empezó antes?
+        covered = any(o[0] > top[0] and o[2] < top[2] and o[2] + o[3] > top[2] + tol
+                      for o in out[-4:])
+        if not covered:
+            out.append(top)
+        i = j + 1
+    return out
 
-    motifs_sorted = sorted(best.items(), key=lambda x: -x[1][0])
-    result = []
-    covered = set()
-    for motif_key, (score, count, positions) in motifs_sorted[:30]:
-        clean_pos = []
+
+def repair_find_motifs(seq: list, min_len: int = 3,
+                        max_len: int = 10, min_count: int = 2,
+                        max_rules: int = 400) -> list:
+    """
+    Re-Pair real: sustituye iterativamente el par adyacente más frecuente por
+    un no-terminal (gramática). Los motivos son las expansiones terminales de
+    las reglas con longitud en [min_len, max_len], puntuadas por el ahorro
+    (len-1)*(apariciones-1). Posiciones sin solape sobre la secuencia original.
+    Devuelve lista de (motif_tuple, count, [start_positions]).
+    """
+    n = len(seq)
+    if n < 2 * min_len:
+        return []
+    toks = list(seq)
+    rules = {}
+    nxt = 0
+    for _ in range(max_rules):
+        counts = defaultdict(int)
+        prev_pair, prev_i = None, -2
+        for i in range(len(toks) - 1):
+            pair = (toks[i], toks[i + 1])
+            if pair == prev_pair and prev_i == i - 1 and toks[i] == toks[i + 1]:
+                prev_pair, prev_i = None, -2
+                continue
+            counts[pair] += 1
+            prev_pair, prev_i = pair, i
+        if not counts:
+            break
+        pair, c = max(counts.items(), key=lambda kv: kv[1])
+        if c < min_count:
+            break
+        sym = ("\0R", nxt)
+        nxt += 1
+        rules[sym] = pair
+        out, i = [], 0
+        while i < len(toks):
+            if i < len(toks) - 1 and (toks[i], toks[i + 1]) == pair:
+                out.append(sym)
+                i += 2
+            else:
+                out.append(toks[i])
+                i += 1
+        toks = out
+
+    memo = {}
+    def expand(sym):
+        if sym in memo:
+            return memo[sym]
+        if sym in rules:
+            a_, b_ = rules[sym]
+            r = expand(a_) + expand(b_)
+        else:
+            r = (sym,)
+        memo[sym] = r
+        return r
+
+    cands = {expand(sym): True for sym in rules
+             if min_len <= len(expand(sym)) <= max_len}
+    best = []
+    for e in cands:
+        L = len(e)
+        positions, i = [], 0
+        while i <= n - L:
+            if tuple(seq[i:i + L]) == e:
+                positions.append(i)
+                i += L
+            else:
+                i += 1
+        if len(positions) >= min_count:
+            best.append(((L - 1) * (len(positions) - 1), e, positions))
+    best.sort(key=lambda x: (-x[0], -len(x[1])))
+
+    result, covered = [], set()
+    for score, e, positions in best[:60]:
+        clean = []
         for pos in positions:
-            span = set(range(pos, pos + len(motif_key)))
+            span = set(range(pos, pos + len(e)))
             if not span & covered:
-                clean_pos.append(pos)
+                clean.append(pos)
                 covered |= span
-        if len(clean_pos) >= min_count:
-            result.append((motif_key, len(clean_pos), clean_pos))
+        if len(clean) >= min_count:
+            result.append((e, len(clean), clean))
     return result
 
 
@@ -1261,7 +1337,8 @@ def analyse(midi_path: str,
              save_leitmotifs: bool = False,
              save_all: bool = False,
              save_dir: str = None,
-             verbose: bool = False) -> dict:
+             verbose: bool = False,
+             voice: str = "skyline") -> dict:
     """
     Análisis completo de leitmotifs en un MIDI.
 
@@ -1290,6 +1367,11 @@ def analyse(midi_path: str,
         print("ERROR: No se encontraron notas melódicas en el MIDI.")
         sys.exit(1)
 
+    if voice == "skyline":
+        n_all = len(notes)
+        notes = extract_skyline(notes, tpb)
+        print(f"  Voz: skyline ({len(notes)} de {n_all} notas; usa --voice all "
+              f"para analizar todas)")
     ts_num, ts_den = time_sig
     n_bars = max(1, int(total_ticks / bar_ticks))
     print(f"  ✓ {len(notes)} notas  |  {tempo_bpm} BPM  |  {ts_num}/{ts_den}  "
@@ -1507,6 +1589,8 @@ Ejemplos:
                    help=("MIDI con el leitmotif de referencia. Si se proporciona, "
                          "omite la detección automática y busca solo ese motivo "
                          "(y sus variaciones) en la obra"))
+    p.add_argument("--voice", choices=["skyline", "all"], default="skyline",
+                   help="Voz analizada: línea superior (default) o todas las notas")
     p.add_argument("--min-bars",       type=int,   default=1,
                    help="Longitud mínima de leitmotif en compases (default: 1)")
     p.add_argument("--max-bars",       type=int,   default=8,
@@ -1579,6 +1663,7 @@ def main():
         save_all=args.save_all,
         save_dir=args.save_dir,
         verbose=args.verbose,
+        voice=args.voice,
     )
 
 

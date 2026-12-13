@@ -2,7 +2,7 @@
 r"""
 audio_reference_scorer.py — Audio Reference Scorer: score 0-1 de un WAV
 candidato contra un corpus de referencia — fichero único
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -31,6 +31,9 @@ Fundamento
   BACKENDS DE FEATURES (--backend)
     spectral (default)  mel-espectrograma + descriptores, 100% numpy/scipy,
                          sin modelo entrenado, sensible a timbre/producción
+    structure (v1.1)     spectral + croma (armonía) + ritmo (flujo espectral y su
+                         autocorrelación): 122 dims. Añade lo que la media+std
+                         temporal del mel destruye; sigue sin ser 'calidad musical'.
     latent               tokens semánticos de audiolm.py (requiere codec ya
                          entrenado), reduce (no elimina) el hueco de dominio
 
@@ -107,7 +110,7 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 candidates      list  of=file io=in ext=wav  # WAV(s) candidato(s) a puntuar (modo scoring)
 --build-cache   dir   io=in  # Construye el caché de corpus de referencia desde todos los .wav en…
 --cache         file  io=in ext=npz  # Ruta al caché de corpus de referencia (.npz)
---backend       enum  default=spectral values=spectral|latent  # Backend de features
+--backend       enum  default=spectral values=spectral|structure|latent  # Backend de features
 --audiolm-codec file  io=in ext=wav  # Checkpoint de audiolm.py, requerido solo si --backend latent
 --domain-tag    enum  values=same|cross  # Obligatorio en --build-cache: relación de dominio entre…
 --floor-corpus  dir   io=in  # Directorio de renders propios pasados para calibración por suelo…
@@ -394,6 +397,54 @@ class SpectralBackend:
         return extract_spectral_embedding(wav_path)
 
 
+def _chroma_from_mag(mag: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+    """Croma (12, n_frames) por acumulación de magnitud en clases de altura."""
+    chroma = np.zeros((12, mag.shape[1]))
+    valid = (freqs >= 55.0) & (freqs <= 4000.0)
+    pcs = (np.round(12 * np.log2(freqs[valid] / 440.0)).astype(int) + 9) % 12
+    sub = mag[valid]
+    for pc in range(12):
+        chroma[pc] = sub[pcs == pc].sum(axis=0)
+    chroma /= (chroma.sum(axis=0, keepdims=True) + 1e-12)
+    return chroma
+
+
+def extract_structure_embedding(wav_path: str, target_sr: int = TARGET_SR) -> np.ndarray:
+    """122 dims = embedding espectral (88) + croma media/std (24) + ritmo (10):
+    flujo espectral medio/std y 8 valores de su autocorrelación normalizada
+    (periodicidad rítmica entre ~0.25 s y ~2 s)."""
+    base = extract_spectral_embedding(wav_path, target_sr)
+    audio, sr = _load_wav_mono(wav_path, target_sr)
+    freqs, mag = _stft_magnitude(audio, sr)
+    chroma = _chroma_from_mag(mag, freqs)
+    chroma_feat = np.concatenate([chroma.mean(axis=1), chroma.std(axis=1)])
+    logm = np.log1p(mag)
+    flux = np.maximum(np.diff(logm, axis=1), 0.0).sum(axis=0)
+    if len(flux) < 8:
+        rhythm = np.zeros(10)
+    else:
+        f = flux - flux.mean()
+        denom = float(np.dot(f, f)) + 1e-12
+        fps = sr / HOP_LENGTH
+        lags = np.unique(np.clip(np.geomspace(0.25 * fps, 2.0 * fps, 8).astype(int),
+                                 1, len(f) - 1))
+        ac = [float(np.dot(f[:-l], f[l:]) / denom) for l in lags]
+        ac += [0.0] * (8 - len(ac))
+        rhythm = np.array([flux.mean(), flux.std()] + ac[:8])
+    return np.concatenate([base, chroma_feat, rhythm])
+
+
+class StructureBackend:
+    name = "structure"
+
+    def is_available(self) -> bool:
+        return (importlib.util.find_spec("scipy") is not None
+                and importlib.util.find_spec("soundfile") is not None)
+
+    def extract(self, wav_path: str) -> np.ndarray:
+        return extract_structure_embedding(wav_path)
+
+
 class LatentBackend:
     name = "latent"
 
@@ -451,6 +502,8 @@ def get_backend(name: str, audiolm_codec: Optional[str] = None):
     backends implementan is_available() / extract(wav_path) -> np.ndarray."""
     if name == "spectral":
         return SpectralBackend()
+    if name == "structure":
+        return StructureBackend()
     if name == "latent":
         return LatentBackend(audiolm_codec)
     raise ValueError(f"Backend desconocido: {name!r} (usa 'spectral' o 'latent')")
@@ -466,17 +519,30 @@ def mahalanobis_distance(x: np.ndarray, mean: np.ndarray, cov_inv: np.ndarray) -
 
 
 def compute_reference_stats(embeddings: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """§4.2 — regularización obligatoria. Con n_ref archivos y dimensión d, si
-    n_ref no es sustancialmente mayor que d la covarianza completa es singular o
-    casi singular. Si n < COV_DIAG_THRESHOLD_FACTOR * d, se usa covarianza
-    diagonal (solo varianzas) en vez de covarianza completa."""
+    """§4.2 (v1.1) — covarianza con SHRINKAGE hacia la diagonal (Schäfer-Strimmer):
+    Σ = D^½ [(1-λ)R + λI] D^½, con λ estimado analíticamente de los propios datos.
+    Antes se elegía entre diagonal (n < 10·d, casi siempre) y completa, tirando
+    toda correlación entre bandas aunque los datos la soportaran. Ahora λ→1
+    (diagonal) cuando n es pequeño y baja a medida que hay más datos; siempre
+    es definida positiva."""
     n, d = embeddings.shape
     mean = embeddings.mean(axis=0)
-    if n < COV_DIAG_THRESHOLD_FACTOR * d:
-        var = embeddings.var(axis=0) + COV_SHRINKAGE
-        cov = np.diag(var)
-    else:
-        cov = np.cov(embeddings, rowvar=False) + COV_SHRINKAGE * np.eye(d)
+    var = embeddings.var(axis=0, ddof=1) if n > 1 else np.ones(d)
+    sd = np.sqrt(var) + 1e-12
+    if n < 4:
+        return mean, np.diag(var + COV_SHRINKAGE)
+    Z = (embeddings - mean) / sd                      # estandarizados
+    R = (Z.T @ Z) / (n - 1)
+    # varianza muestral de cada r_ij (Schäfer & Strimmer 2005)
+    W = Z[:, :, None] * Z[:, None, :]                  # (n, d, d)
+    w_bar = W.mean(axis=0)
+    var_r = (n / ((n - 1) ** 3)) * ((W - w_bar) ** 2).sum(axis=0)
+    off = ~np.eye(d, dtype=bool)
+    denom = float((R[off] ** 2).sum())
+    lam = 1.0 if denom < 1e-12 else float(np.clip(var_r[off].sum() / denom, 0.0, 1.0))
+    R_s = (1.0 - lam) * R
+    np.fill_diagonal(R_s, 1.0)
+    cov = R_s * np.outer(sd, sd) + COV_SHRINKAGE * np.eye(d)
     return mean, cov
 
 
@@ -1066,7 +1132,7 @@ def main():
                               ".wav en DIR (modo separado, no requiere candidate)")
     parser.add_argument("--cache", metavar="FILE", default=None,
                          help="Ruta al caché de corpus de referencia (.npz)")
-    parser.add_argument("--backend", choices=["spectral", "latent"], default="spectral",
+    parser.add_argument("--backend", choices=["spectral", "structure", "latent"], default="spectral",
                          help="Backend de features (default: spectral)")
     parser.add_argument("--audiolm-codec", metavar="FILE", default=None,
                          help="Checkpoint de audiolm.py, requerido solo si --backend latent")

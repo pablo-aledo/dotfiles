@@ -2414,6 +2414,59 @@ TONICS = {
 }
 
 
+def _learn_from_fragments(paths_arr, chosen) -> dict:
+    """
+    v1.1: aprende de los fragmentos ELEGIDOS (no solo de su media de 10 números):
+    transiciones de intervalo melódico (bigrama con respaldo unigrama) y
+    distribución de duraciones, sobre la línea superior (skyline) de cada MIDI.
+    Devuelve {} si no hay material suficiente (se usa entonces el generador
+    por perfil, como antes).
+    """
+    from collections import Counter, defaultdict
+    big = defaultdict(Counter)
+    uni = Counter()
+    durs = Counter()
+    n_iv = 0
+    GRID = [120, 240, 360, 480, 720, 960, 1440, 1920]
+    for ci in (chosen or []):
+        try:
+            mid = mido.MidiFile(str(paths_arr[ci]), clip=True)
+        except Exception:
+            continue
+        tpb = mid.ticks_per_beat or 480
+        onsets = {}
+        for tr in mid.tracks:
+            t = 0
+            active = {}
+            for m in tr:
+                t += m.time
+                if getattr(m, "channel", 0) == 9:
+                    continue
+                if m.type == "note_on" and m.velocity > 0:
+                    active[m.note] = t
+                elif m.type in ("note_off", "note_on") and m.note in active:
+                    t0 = active.pop(m.note)
+                    key = int(round(t0 / max(tpb // 8, 1)))
+                    cur = onsets.get(key)
+                    if cur is None or m.note > cur[0]:
+                        onsets[key] = (m.note, t0, t - t0)
+        line = [onsets[k] for k in sorted(onsets)]
+        prev_iv = None
+        for a, b in zip(line, line[1:]):
+            iv = max(-9, min(9, b[0] - a[0]))
+            big[prev_iv][iv] += 1
+            uni[iv] += 1
+            n_iv += 1
+            prev_iv = iv
+            beats = a[2] / tpb
+            ticks = beats * 480
+            durs[min(GRID, key=lambda g: abs(g - ticks))] += 1
+    if n_iv < 20:
+        return {}
+    return {"bigram": {k: dict(v) for k, v in big.items()},
+            "unigram": dict(uni), "durations": dict(durs), "n": n_iv}
+
+
 def _extract_generative_profile(seed_state: dict, vectors, paths_arr) -> dict:
     """
     Extrae el perfil generativo de los fragmentos elegidos.
@@ -2524,6 +2577,7 @@ def _extract_generative_profile(seed_state: dict, vectors, paths_arr) -> dict:
         "vel_mean":        vel_mean,
         "vel_var":         vel_var,
         "polyphony":       float(chosen_mean[6]),
+        "learned":         _learn_from_fragments(paths_arr, chosen),
         "resolución":      resolución,
     }
 
@@ -2568,6 +2622,17 @@ def _detect_scale_from_corpus(paths_arr, chosen_indices: list) -> str | None:
                 best_scale = scale_name
 
     return best_scale if best_score > 0.4 else None
+
+
+def _sample_counter(rng, counter: dict):
+    total = sum(counter.values())
+    r = rng.random() * total
+    acc = 0
+    for k, w in counter.items():
+        acc += w
+        if r <= acc:
+            return k
+    return next(iter(counter))
 
 
 def _generate_voice(profile: dict, voice_idx: int,
@@ -2633,6 +2698,10 @@ def _generate_voice(profile: dict, voice_idx: int,
     # Duraciones base en ticks (negra=480, blanca=960, redonda=1920, corchea=240)
     base_durations = [240, 480, 720, 960, 1440, 1920]
 
+    learned = profile.get("learned") or {}
+    use_learned = bool(learned) and voice_idx == 0
+    prev_iv = None
+
     tick = 0
     while tick < total_ticks:
         remaining = total_ticks - tick
@@ -2650,7 +2719,14 @@ def _generate_voice(profile: dict, voice_idx: int,
         move_up_prob = contour   # 0=siempre baja, 1=siempre sube
 
         # Movimiento por grados o salto
-        if rvar > 0.6 and rng.random() < 0.3:
+        if use_learned:
+            dist = learned["bigram"].get(prev_iv) or learned["unigram"]
+            iv = _sample_counter(rng, dist)
+            prev_iv = iv
+            target = available[current_pitch_idx] + iv
+            new_idx = min(range(len(available)),
+                          key=lambda k: abs(available[k] - target))
+        elif rvar > 0.6 and rng.random() < 0.3:
             # Salto
             jump = rng.choice([-7, -5, -4, 5, 7])
             new_idx = current_pitch_idx + jump
@@ -2692,6 +2768,8 @@ def _generate_voice(profile: dict, voice_idx: int,
                 dur = d
                 break
 
+        if use_learned and learned.get("durations"):
+            dur = _sample_counter(rng, learned["durations"])
         dur = min(dur, remaining)
 
         # ── Velocidad ─────────────────────────────────────────────

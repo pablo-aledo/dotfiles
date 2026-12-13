@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
 harvester.py — Harvester: extracción de fragmentos musicales desde MIDIs
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
 Segmenta MIDIs en fragmentos reutilizables usando criterios musicales:
   · Detección de fronteras por curva de novedad (SSM checkerboard)
-  · Detección de cadencias (auténtica, plagal, semicadencia, engañosa)
-  · Repeticiones de motivos vía algoritmo Re-Pair (Sequitur simplificado)
+  · Detección de cadencias (auténtica, plagal, semicadencia, engañosa); v1.1
+    exige acorde final en tiempo fuerte y con duración (semicadencia: ≥ 2 negras)
+  · Repeticiones de motivos vía Re-Pair real (gramática por pares más frecuentes)
   · Silencio / pausa larga como frontera natural
   · Combinación ponderada de todos los criterios
 
@@ -272,7 +273,7 @@ def descriptor_for_window(notes_in_window, bar_ticks):
     Usado para SSM y novelty detection.
     """
     if not notes_in_window:
-        return np.zeros(8)
+        return np.zeros(20)
 
     pitches = [n[2] for n in notes_in_window]
     velocities = [n[3] for n in notes_in_window]
@@ -288,14 +289,29 @@ def descriptor_for_window(notes_in_window, bar_ticks):
     prop_asc = np.sum(np.array(intervals) > 0) / max(len(intervals), 1)
     prop_jump = np.sum(np.abs(np.array(intervals)) > 5) / max(len(intervals), 1)
 
-    return np.array([density, mean_pitch / 127, pitch_std / 64, mean_vel / 127,
-                     vel_var / (127**2), mean_dur / max(bar_ticks, 1),
-                     prop_asc, prop_jump])
+    # v1.1: croma ponderado por duración (12) → contenido armónico en la SSM
+    chroma = np.zeros(12)
+    for n in notes_in_window:
+        chroma[int(n[2]) % 12] += max(n[1] - n[0], 1)
+    cs = chroma.sum()
+    if cs > 0:
+        chroma /= cs
+
+    return np.concatenate([
+        np.array([density, mean_pitch / 127, pitch_std / 64, mean_vel / 127,
+                  vel_var / (127**2), mean_dur / max(bar_ticks, 1),
+                  prop_asc, prop_jump]),
+        chroma])
 
 
 def compute_ssm(descriptors):
     """Matriz de Auto-Similitud (coseno)."""
     X = np.array(descriptors, dtype=float)
+    # v1.1: estandarizar por dimensión (z-score) y centrar. Con rasgos todos
+    # positivos el coseno crudo apenas discrimina (SSM sin contraste).
+    sd = X.std(axis=0)
+    sd[sd < 1e-9] = 1.0
+    X = (X - X.mean(axis=0)) / sd
     norms = np.linalg.norm(X, axis=1, keepdims=True)
     X_norm = np.divide(X, norms, out=np.zeros_like(X), where=norms > 0)
     return np.dot(X_norm, X_norm.T)
@@ -332,7 +348,7 @@ def detect_form_boundaries(notes, bar_ticks, total_ticks,
         descriptors.append(descriptor_for_window(w_notes, bar_ticks))
 
     if len(descriptors) < kernel_size:
-        return [0, total_ticks]
+        return [0, total_ticks], np.zeros(len(descriptors)), bar_starts
 
     ssm = compute_ssm(descriptors)
     kernel = get_checkerboard_kernel(min(kernel_size, len(descriptors) // 2 * 2))
@@ -400,9 +416,30 @@ def detect_cadences_m21(score_m21):
     if len(chord_list) < 2:
         return cadences
 
+    # v1.1: una cadencia exige (a) acorde final en tiempo fuerte, (b) con
+    # duración ≥ 1 negra, y (c) si es semicadencia (acaba en V), que el acorde
+    # se sostenga ≥ 2 negras o sea el último de la obra. Antes saltaba ante
+    # CUALQUIER par consecutivo (cada I→V era "semicadencia").
+    # Además se fusionan acordes consecutivos idénticos (chordify fragmenta).
+    merged = []
+    for ch in chord_list:
+        if merged and sorted(ch.pitchClasses) == sorted(merged[-1].pitchClasses):
+            continue
+        merged.append(ch)
+    chord_list = merged
+    last_off = chord_list[-1].offset if chord_list else 0
+
+    def _strong(ch):
+        try:
+            return ch.beatStrength >= 0.5
+        except Exception:
+            return True
+
     for i in range(1, len(chord_list)):
         ch_prev = chord_list[i - 1]
         ch_curr = chord_list[i]
+        if not _strong(ch_curr) or ch_curr.quarterLength < 1.0:
+            continue
         try:
             rn_prev = roman.romanNumeralFromChord(ch_prev, key).figure
             rn_curr = roman.romanNumeralFromChord(ch_curr, key).figure
@@ -416,6 +453,9 @@ def detect_cadences_m21(score_m21):
 
             for (pat_p, pat_c), ctype in CADENCE_PATTERNS.items():
                 if bp.upper() == pat_p.upper() and bc.upper() == pat_c.upper():
+                    if ctype == 'half' and ch_curr.quarterLength < 2.0 \
+                            and ch_curr.offset != last_off:
+                        break
                     offset = ch_curr.offset
                     cadences.append((offset, ctype, bp, bc))
                     break
@@ -482,48 +522,91 @@ def notes_to_interval_sequence(notes, quantize=True):
     return seq, idxs
 
 
-def repair_find_motifs(seq, min_len=3, max_len=12, min_count=2):
+def repair_find_motifs(seq, min_len=3, max_len=12, min_count=2, max_rules=400):
     """
-    Algoritmo Re-Pair simplificado: encuentra sub-secuencias repetidas.
+    Re-Pair real (Larsson-Moffat): sustituye iterativamente el par adyacente
+    más frecuente por un no-terminal, construyendo una gramática. Cada regla
+    se expande a su secuencia terminal; las expansiones con longitud en
+    [min_len, max_len] son los motivos candidatos, puntuados por el ahorro de
+    la gramática ((len-1)*(apariciones-1)). Las apariciones se localizan sobre
+    la secuencia original sin solapes.
     Devuelve lista de (motif_tuple, count, [start_positions]).
     """
-    best = {}
+    n = len(seq)
+    if n < 2 * min_len:
+        return []
+    toks = list(seq)
+    rules = {}                       # id -> (a, b)
+    nxt = 0
 
-    for length in range(min_len, min(max_len + 1, len(seq) - 1)):
-        counts = defaultdict(list)
-        for i in range(len(seq) - length + 1):
-            key = tuple(seq[i: i + length])
-            counts[key].append(i)
+    for _ in range(max_rules):
+        counts = defaultdict(int)
+        prev_pair, prev_i = None, -2
+        for i in range(len(toks) - 1):
+            pair = (toks[i], toks[i + 1])
+            # par solapado idéntico (aaa) → contar no solapado
+            if pair == prev_pair and prev_i == i - 1 and toks[i] == toks[i + 1]:
+                prev_pair, prev_i = None, -2
+                continue
+            counts[pair] += 1
+            prev_pair, prev_i = pair, i
+        if not counts:
+            break
+        pair, c = max(counts.items(), key=lambda kv: kv[1])
+        if c < min_count:
+            break
+        sym = ('R', nxt); nxt += 1
+        rules[sym] = pair
+        out, i = [], 0
+        while i < len(toks):
+            if i < len(toks) - 1 and (toks[i], toks[i + 1]) == pair:
+                out.append(sym); i += 2
+            else:
+                out.append(toks[i]); i += 1
+        toks = out
 
-        for key, positions in counts.items():
-            # Filtrar posiciones solapadas
-            filtered = []
-            prev = -length
-            for pos in sorted(positions):
-                if pos >= prev + length:
-                    filtered.append(pos)
-                    prev = pos
-            if len(filtered) >= min_count:
-                # Criterio: longitud * repeticiones
-                score = length * len(filtered)
-                if key not in best or score > best[key][0]:
-                    best[key] = (score, len(filtered), filtered)
+    memo = {}
+    def expand(sym):
+        if sym in memo:
+            return memo[sym]
+        if isinstance(sym, tuple) and len(sym) == 2 and sym[0] == 'R' and sym in rules:
+            a, b = rules[sym]
+            r = expand(a) + expand(b)
+        else:
+            r = (sym,)
+        memo[sym] = r
+        return r
 
-    # Ordenar por score descendente y eliminar solapamientos
-    motifs = sorted(best.items(), key=lambda x: -x[1][0])
+    cands = {}
+    for sym in rules:
+        e = expand(sym)
+        if min_len <= len(e) <= max_len:
+            cands[e] = True
 
-    result = []
-    covered = set()
-    for motif_key, (score, count, positions) in motifs[:20]:  # top 20
-        clean_pos = []
+    best = []
+    for e in cands:
+        L = len(e)
+        positions, i = [], 0
+        while i <= n - L:
+            if tuple(seq[i:i + L]) == e:
+                positions.append(i); i += L
+            else:
+                i += 1
+        if len(positions) >= min_count:
+            best.append(((L - 1) * (len(positions) - 1), e, positions))
+    best.sort(key=lambda x: (-x[0], -len(x[1])))
+
+    result, covered = [], set()
+    for score, e, positions in best[:40]:
+        clean = []
         for pos in positions:
-            span = set(range(pos, pos + len(motif_key)))
+            span = set(range(pos, pos + len(e)))
             if not span & covered:
-                clean_pos.append(pos)
-                covered |= span
-        if len(clean_pos) >= min_count:
-            result.append((motif_key, len(clean_pos), clean_pos))
-
+                clean.append(pos); covered |= span
+        if len(clean) >= min_count:
+            result.append((e, len(clean), clean))
+        if len(result) >= 20:
+            break
     return result
 
 
