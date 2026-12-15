@@ -1273,6 +1273,43 @@ def _load_checkpoint(path: str, verbose: bool = False):
 #  COMANDO: prepare
 # ══════════════════════════════════════════════════════════════════════════════
 
+# Escala mínima razonable por etapa. MusicLM original: ~280 000 h de audio
+# (MuLaN: 44 M clips con texto). Con menos de unas decenas de ejemplos el
+# aprendizaje contrastivo/AR no puede generalizar ni siquiera de forma básica.
+_SCALE_LIMITS = {          # etapa: (mínimo duro, recomendado orientativo)
+    'mulan':    (32, 10_000),
+    'quantize': (32, 10_000),
+    'semantic': (50, 5_000),
+    'coarse':   (50, 5_000),
+    'fine':     (50, 5_000),
+    'codec':    (50, 5_000),
+}
+
+
+def _scale_guard(n_items: int, stage: str, args, unit: str = "clips") -> None:
+    """Falla (salvo --force-small) si el corpus es demasiado pequeño y avisa
+    de la brecha de escala respecto al recomendado. Evita entrenar siete
+    modelos encadenados sobre datos que no pueden producir nada útil."""
+    hard, rec = _SCALE_LIMITS[stage]
+    force = getattr(args, 'force_small', False)
+    if n_items < hard and not force:
+        print(f"  [error] {stage}: {n_items} {unit} < mínimo {hard}. Con tan pocos "
+              f"datos el modelo memoriza y no aprende nada transferible.\n"
+              f"          Alternativa realista: modelo preentrenado "
+              f"(--codec encodec; texto→música con openmusic.py). "
+              f"Usa --force-small para ejecutarlo igualmente (solo pruebas).")
+        sys.exit(1)
+    if n_items < rec:
+        print(f"  [aviso] {stage}: {n_items} {unit} (recomendado ≳ {rec:,}). "
+              f"Espera memorización, no generalización; no encadenes etapas "
+              f"sin validar cada una por separado.")
+
+
+def _count_audio_files(folder: str) -> int:
+    exts = {'.wav', '.mp3', '.flac', '.ogg', '.m4a'}
+    return sum(1 for q in Path(folder).rglob('*') if q.suffix.lower() in exts)
+
+
 def cmd_prepare(args):
     """Construye un manifest CSV a partir de una carpeta de audios y textos."""
     _print_header("prepare — construir manifest de dataset")
@@ -1381,6 +1418,7 @@ def cmd_train_mulan(args):
     if len(dataset) < 2:
         print("  [error] El dataset necesita al menos 2 muestras.")
         sys.exit(1)
+    _scale_guard(len(dataset), 'mulan', args)
 
     # Intentar usar MuLaNTrainer con accelerate; si no, bucle manual
     accel = _require("accelerate", fatal=False)
@@ -1699,6 +1737,7 @@ def cmd_quantize(args):
     if not Path(args.manifest).exists():
         _fail(f"Manifest no encontrado: {args.manifest}")
     dataset = _build_dataset(args.manifest, verbose=args.verbose)
+    _scale_guard(len(dataset), 'quantize', args)
 
     from torch.utils.data import DataLoader
 
@@ -1824,6 +1863,7 @@ def cmd_train_codec(args):
     _print_header("train-codec — SoundStream (códec neuronal)")
     if not Path(args.audio_dir).is_dir():
         _fail(f"Carpeta no encontrada: {args.audio_dir}")
+    _scale_guard(_count_audio_files(args.audio_dir), 'codec', args, "ficheros")
     A = _import_audiolm()
 
     _step(1, 3, "Construyendo SoundStream (preset MusicLM, 24 kHz)...")
@@ -1861,6 +1901,7 @@ def _cmd_train_stage(args, stage: str):
         _fail(f"Carpeta no encontrada: {args.audio_dir}")
     device = args.device or _auto_device()
     torch.manual_seed(args.seed)
+    _scale_guard(_count_audio_files(args.audio_dir), stage, args, "ficheros")
 
     A = _import_audiolm()
     M = _build_modules(audiolm=True)
@@ -2223,6 +2264,8 @@ def main():
         help='Entrena MuLaN con aprendizaje contrastivo',
         formatter_class=argparse.RawDescriptionHelpFormatter)
     _add_common(p_tr)
+    p_tr.add_argument('--force-small', action='store_true', dest='force_small',
+                      help='Ignora el mínimo de datos (solo pruebas de humo)')
     p_tr.add_argument('--manifest',     required=True,
                       help='CSV con columnas: path,text')
     p_tr.add_argument('--steps',        type=int, default=100_000,
@@ -2257,6 +2300,8 @@ def main():
         help='Ajusta el cuantizador residual sobre MuLaN',
         formatter_class=argparse.RawDescriptionHelpFormatter)
     _add_common(p_q)
+    p_q.add_argument('--force-small', action='store_true', dest='force_small',
+                     help='Ignora el mínimo de datos (solo pruebas de humo)')
     p_q.add_argument('--manifest',          required=True,
                      help='CSV con columnas: path,text')
     p_q.add_argument('--rq-quantizers',     type=int, default=8,
@@ -2284,6 +2329,8 @@ def main():
     p_cd = sub.add_parser('train-codec',
         help='Entrena un SoundStream (opcional; alternativa: --codec encodec)',
         formatter_class=argparse.RawDescriptionHelpFormatter)
+    p_cd.add_argument('--force-small', action='store_true', dest='force_small',
+                      help='Ignora el mínimo de datos (solo pruebas de humo)')
     p_cd.add_argument('--audio-dir', required=True, dest='audio_dir',
                       help='Carpeta con audios de entrenamiento')
     p_cd.add_argument('--steps', type=int, default=100_000,
@@ -2312,6 +2359,8 @@ def main():
             formatter_class=argparse.RawDescriptionHelpFormatter)
         _add_common(p_st)
         _add_audiolm_common(p_st)
+        p_st.add_argument('--force-small', action='store_true', dest='force_small',
+                          help='Ignora el mínimo de datos (solo pruebas de humo)')
         p_st.add_argument('--audio-dir', required=True, dest='audio_dir',
                           help='Carpeta con audios de entrenamiento')
         p_st.add_argument('--steps', type=int, default=100_000,

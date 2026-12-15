@@ -3497,17 +3497,48 @@ _PRESETS: dict[str, dict] = {
 }
 
 
+_PRESET_SINONIMOS: dict[str, tuple] = {
+    "lluvia":     ("lluvia", "lluvioso", "llover", "rain", "rainy", "drizzle", "melancol", "melanchol", "nostalg"),
+    "jazz":       ("jazz", "swing", "bebop", "club", "cafe", "lounge", "blues"),
+    "épico":      ("epico", "epic", "heroic", "heroico", "cinematic", "cinematico", "batalla", "battle", "triunf", "victor"),
+    "ambient":    ("ambient", "ambiental", "espacial", "space", "drone", "calm", "tranquil", "relax", "estrellas", "stars"),
+    "meditación": ("meditacion", "meditation", "meditar", "zen", "mindful", "respira", "breath", "yoga"),
+    "tormenta":   ("tormenta", "storm", "tempestad", "trueno", "thunder", "tension", "tense", "oscuro", "dark", "ominous"),
+    "noche":      ("noche", "night", "nocturno", "nocturne", "midnight", "medianoche", "dormir", "sleep"),
+    "amanecer":   ("amanecer", "sunrise", "dawn", "alba", "manana", "morning", "esperanza", "hope", "luz", "light"),
+}
+
+
+def _normalizar_texto(t: str) -> str:
+    import unicodedata
+    t = unicodedata.normalize("NFKD", t.lower())
+    return "".join(c for c in t if not unicodedata.combining(c))
+
+
 def _config_desde_vibe(texto: str) -> MusicConfig:
-    texto_l = texto.lower()
-    mejor, mejor_score = None, -1
+    """Texto -> MusicConfig por coincidencia léxica con presets.
+
+    Heurística offline (NO un modelo semántico). Normaliza acentos, admite
+    sinónimos ES/EN y puntúa por número de coincidencias. Si ninguna palabra
+    coincide, avisa por stderr y devuelve la configuración neutra por defecto
+    (antes elegía silenciosamente el primer preset, "lluvia", para cualquier
+    texto desconocido).
+    """
+    texto_n = _normalizar_texto(texto)
+    mejor, mejor_score, mejor_kw = None, 0, None
     for kw, preset in _PRESETS.items():
-        score = sum(1 for w in kw.split() if w in texto_l)
-        if score > mejor_score:
-            mejor_score, mejor = score, preset
+        sinonimos = _PRESET_SINONIMOS.get(kw, (_normalizar_texto(kw),))
+        score = sum(1 for w in sinonimos if _normalizar_texto(w) in texto_n)
+        if score > mejor_score:                       # estrictamente > 0
+            mejor_score, mejor, mejor_kw = score, preset, kw
     cfg = MusicConfig()
-    if mejor:
-        cfg = cfg.apply_patch(mejor)
-    return cfg
+    if mejor is None:
+        print(f"  AVISO: ninguna palabra de {texto!r} coincide con los presets "
+              f"offline ({', '.join(_PRESETS)}); se usa la configuración neutra. "
+              f"Usa --config o un LLM para texto libre.", file=sys.stderr)
+        return cfg
+    print(f"  Vibe → preset {mejor_kw!r} ({mejor_score} coincidencia(s))", file=sys.stderr)
+    return cfg.apply_patch(mejor)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

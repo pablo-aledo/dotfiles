@@ -776,6 +776,17 @@ def _build_transformer_xl(n_token: int, n_layer: int = 12, d_model: int = 512,
             self.drop = nn.Dropout(dropout)
             self.scale = d_head ** -0.5
 
+        @staticmethod
+        def _rel_shift(x):
+            # x: (T, K, B, H) con K = M+T. Tras el shift, x[i, j] corresponde
+            # a la distancia relativa (M+i-j) para las posiciones causales
+            # (j <= M+i); el resto queda enmascarado después.
+            T, K, B, H = x.shape
+            pad = x.new_zeros(T, 1, B, H)
+            xp  = torch.cat([pad, x], dim=1)            # (T, K+1, B, H)
+            xp  = xp.view(K + 1, T, B, H)
+            return xp[1:].reshape(T, K, B, H)
+
         def forward(self, x, r, mem=None):
             # x: (T, B, D)   r: (T+mem, D)
             T, B, _ = x.shape
@@ -790,8 +801,12 @@ def _build_transformer_xl(n_token: int, n_layer: int = 12, d_model: int = 512,
 
             # Content-based attention
             ac = torch.einsum('ibhd,jbhd->ijbh', q + self.r_w, k)
-            # Position-based attention (simplified relative)
+            # Position-based attention. r_emb[j] codifica la distancia
+            # (K-1-j) respecto a la ÚLTIMA posición; para la query i la
+            # distancia correcta a la clave j es (M+i-j), de ahí el rel_shift
+            # estándar de Transformer-XL (Dai et al., 2019, Apéndice B).
             bd = torch.einsum('ibhd,jhd->ijbh',  q + self.r_r, r_emb)
+            bd = self._rel_shift(bd)
             # Causal + memory mask
             attn = (ac + bd) * self.scale
             M    = k.shape[0]
@@ -841,9 +856,14 @@ def _build_transformer_xl(n_token: int, n_layer: int = 12, d_model: int = 512,
             self.d_model = d_model
             # Tie input/output embeddings
             self.head.weight = self.embed.weight
+            # Con pesos atados, N(0,1) por defecto da logits de desviación
+            # ~sqrt(d_model) (pérdida inicial ≫ ln(V)); escalar por d_model^-0.5.
+            nn.init.normal_(self.embed.weight, std=d_model ** -0.5)
 
         def init_mems(self, batch_size: int, device):
-            return [torch.zeros(mem_len, batch_size, d_model, device=device)
+            # Memoria VACÍA (longitud 0). Antes eran mem_len posiciones de
+            # ceros, sin enmascarar, que absorbían atención como contexto falso.
+            return [torch.zeros(0, batch_size, d_model, device=device)
                     for _ in range(self.n_layer)]
 
         def forward(self, x, mems=None):
@@ -860,10 +880,11 @@ def _build_transformer_xl(n_token: int, n_layer: int = 12, d_model: int = 512,
 
             new_mems = []
             for layer, mem in zip(self.layers, mems):
-                h = layer(h, r, mem)
-                # Actualizar memoria: detach para no propagar gradientes a través
+                # La memoria de la capa l son las ENTRADAS de la capa l en
+                # segmentos previos (antes guardaba sus salidas: desajuste).
                 new_mem = torch.cat([mem, h], dim=0).detach()[-mem_len:]
                 new_mems.append(new_mem)
+                h = layer(h, r, mem)
 
             logits = self.head(self.drop(h))  # (T, B, n_token)
             return logits, new_mems
@@ -894,6 +915,8 @@ class REMIDataset:
         import torch
         self.x_len    = x_len
         self.segments = []   # lista de tensores int64 de longitud x_len+1
+        self.prev     = []   # índice del segmento contiguo anterior del mismo fichero (-1 si es el primero)
+        self.file_id  = []   # fichero de origen de cada segmento
 
         ok = err = 0
         for path in midi_paths:
@@ -902,8 +925,10 @@ class REMIDataset:
                                       use_chord=use_chord, verbose=verbose)
                 if len(words) < x_len + 1:
                     continue
-                for i in range(0, len(words) - x_len, x_len):
+                for k, i in enumerate(range(0, len(words) - x_len, x_len)):
                     seg = words[i: i + x_len + 1]
+                    self.prev.append(len(self.segments) - 1 if k > 0 else -1)
+                    self.file_id.append(ok)
                     self.segments.append(torch.tensor(seg, dtype=torch.long))
                 ok += 1
             except Exception as exc:
@@ -920,6 +945,54 @@ class REMIDataset:
     def __getitem__(self, idx):
         seg = self.segments[idx]
         return seg[:-1], seg[1:]   # x, y  (teacher forcing)
+
+
+class _MemView:
+    """Vista de un subconjunto de REMIDataset que devuelve (x, y, px).
+
+    px es el segmento contiguo anterior del mismo fichero (el contexto que el
+    modelo verá como memoria recurrente) o un tensor vacío si with_prev=False.
+    """
+    def __init__(self, ds, indices, with_prev: bool):
+        import torch
+        self.ds, self.indices, self.with_prev = ds, list(indices), with_prev
+        self._empty = torch.zeros(0, dtype=torch.long)
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, i):
+        idx = self.indices[i]
+        x, y = self.ds[idx]
+        if self.with_prev:
+            px, _ = self.ds[self.ds.prev[idx]]
+            return x, y, px
+        return x, y, self._empty
+
+
+class _MixedLoader:
+    """Intercala (aleatoriamente) los lotes de varios DataLoader homogéneos.
+
+    Los lotes "sin memoria" (primer segmento de cada pieza) y "con memoria"
+    (segmentos posteriores) no pueden mezclarse dentro de un mismo lote.
+    """
+    def __init__(self, loaders, shuffle: bool):
+        self.loaders = [l for l in loaders if len(l) > 0]
+        self.shuffle = shuffle
+
+    def __len__(self):
+        return sum(len(l) for l in self.loaders)
+
+    def __iter__(self):
+        its   = [iter(l) for l in self.loaders]
+        left  = [len(l) for l in self.loaders]
+        while any(left):
+            if self.shuffle:
+                k = random.choices(range(len(its)), weights=left)[0]
+            else:
+                k = next(i for i, n in enumerate(left) if n)
+            left[k] -= 1
+            yield next(its[k])
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -991,10 +1064,16 @@ class Trainer:
         ctx   = torch.enable_grad() if train else torch.no_grad()
 
         with ctx:
-            for x, y in loader:
+            for x, y, px in loader:
                 device = next(self.model.parameters()).device
                 x, y   = x.T.to(device), y.T.to(device)  # (T, B)
                 mems   = self.model.init_mems(x.shape[1], device)
+                if px.numel() > 0:
+                    # Memoria REAL: pasada sin gradiente sobre el segmento
+                    # contiguo anterior; sus estados alimentan al actual.
+                    # (Igual que en generación, donde mems se encadena.)
+                    with torch.no_grad():
+                        _, mems = self.model(px.T.to(device), mems)
 
                 logits, _ = self.model(x, mems)           # (T, B, V)
                 loss = F.cross_entropy(
@@ -1134,6 +1213,10 @@ def _load_model_for_inference(model_dir: Path, device: str):
         dropout  = 0.0,           # sin dropout en inferencia
         mem_len  = cfg.get('mem_len', 512),
     )
+    if cfg.get('arch_version', 1) < 2:
+        print("  AVISO: checkpoint entrenado con la atención relativa/memoria "
+              "antiguas (arch_version<2). Los pesos cargan, pero el modelo se "
+              "entrenó con otra función; se recomienda reentrenar.")
     state = torch.load(model_path, map_location='cpu', weights_only=True)
     model.load_state_dict(state['model'])
     model.eval()
@@ -1341,14 +1424,30 @@ def cmd_train(args):
         print("ERROR: corpus vacío o MIDIs demasiado cortos.")
         sys.exit(1)
 
-    n_val   = max(1, int(len(dataset) * 0.1))
-    n_train = len(dataset) - n_val
-    train_ds, val_ds = random_split(dataset, [n_train, n_val],
-                                    generator=torch.Generator().manual_seed(args.seed))
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size,
-                              shuffle=True, num_workers=0)
-    val_loader   = DataLoader(val_ds,   batch_size=args.batch_size,
-                              shuffle=False, num_workers=0)
+    # Partición train/val POR FICHERO (antes por segmento: los segmentos
+    # contiguos de una misma pieza caían a ambos lados y la pérdida de
+    # validación quedaba contaminada).
+    n_files = max(dataset.file_id) + 1
+    rng     = random.Random(args.seed)
+    if n_files >= 2:
+        files   = list(range(n_files)); rng.shuffle(files)
+        val_f   = set(files[:max(1, int(n_files * 0.1))])
+        tr_idx  = [i for i, f in enumerate(dataset.file_id) if f not in val_f]
+        va_idx  = [i for i, f in enumerate(dataset.file_id) if f in val_f]
+    else:
+        idx = list(range(len(dataset))); rng.shuffle(idx)
+        nv  = max(1, int(len(idx) * 0.1)); va_idx, tr_idx = idx[:nv], idx[nv:]
+        print("  AVISO: un solo fichero; train/val comparten la misma pieza.")
+
+    def _mk(indices, shuffle):
+        warm = [i for i in indices if dataset.prev[i] >= 0]
+        cold = [i for i in indices if dataset.prev[i] < 0]
+        ls = [DataLoader(_MemView(dataset, ids, wp), batch_size=args.batch_size,
+                         shuffle=shuffle, num_workers=0)
+              for ids, wp in ((cold, False), (warm, True)) if ids]
+        return _MixedLoader(ls, shuffle)
+    train_loader = _mk(tr_idx, True)
+    val_loader   = _mk(va_idx, False)
 
     # Modelo
     print("\n[2/3] Construyendo Transformer-XL…")
@@ -1381,6 +1480,7 @@ def cmd_train(args):
         'x_len':     args.x_len,
         'use_chord': args.chord,
         'vocab':     vocab_path,
+        'arch_version': 2,   # 2 = rel_shift correcto + memoria real (v1 incompatible)
     }
     with open(model_dir / Trainer.CONFIG, 'w') as f:
         json.dump(cfg, f, indent=2)

@@ -7,6 +7,12 @@ ventana temporal con aristas tipadas (MELODIC / HARMONIC / CADENTIAL)
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
+v3.1 (fase 2 = WFC real): cada iteración (a) calcula por propagación del solver
+el dominio vivo de pitches de cada celda, (b) colapsa la celda de MENOR
+entropía (Shannon sobre pesos de tensión) y (c) repite tras propagar. Antes la
+selección de celda era una puerta aleatoria sobre la verosimilitud. La fase 1
+(rejilla beat/voz) mantiene el muestreo ponderado por ocupación.
+
 FIXES v3 vs v2:
   1. c_no_voice_overlap GLOBAL (no solo aristas HARMONIC)
   2. Distribucion temporal ponderada por hueco disponible
@@ -661,6 +667,62 @@ def _pin_validated(solver, node, wanted):
     return dict(wanted)
 
 
+# ─── ENTROPÍA / PROPAGACIÓN (núcleo WFC de la fase 2) ────────────────────────
+def _p2_context(model, n, cfg):
+    """Contexto de una celda para la fase 2: (voz, etype, beat, frase,
+    candidatos de pitch, tensión ideal). Replica la lógica de muestreo."""
+    NP = cfg["n_phrases"]; pl = cfg["n_beats"] // NP
+    try:
+        voice_val = model[n["voice"]].as_long(); etype_val = model[n["etype"]].as_long()
+        beat_val  = model[n["beat"]].as_long();  phr_val   = model[n["phr"]].as_long()
+    except Exception:
+        voice_val, etype_val, beat_val, phr_val = 3, 1, 0, 0
+    if etype_val == int(EventType.REST):
+        return voice_val, etype_val, beat_val, phr_val, [PITCH_REST], 0
+    lo, hi = VOICE_RANGE.get(voice_val, (48, 84))
+    if etype_val == int(EventType.PASSING):
+        cands = list(range(lo, hi + 1))
+    else:
+        cands = [p for p in scale_midi(cfg["tonic"], cfg["mode"]) if lo <= p <= hi]
+        if not cands:
+            cands = list(range(lo, hi + 1))
+    phrase_pos = (beat_val % pl) / max(pl - 1, 1)
+    ideal_ten  = int(6 * 4 * phrase_pos * (1 - phrase_pos))
+    if phr_val == NP - 1:
+        ideal_ten = max(0, ideal_ten - 3)
+    return voice_val, etype_val, beat_val, phr_val, cands, ideal_ten
+
+
+def _pitch_weights(cands, ideal_ten, cfg):
+    w = []
+    for pc in cands:
+        if pc == PITCH_REST:
+            w.append(1.0); continue
+        t = tension_val(pc, cfg["tonic"], cfg["mode"])
+        w.append(max(0.1, 1.0 / (1 + abs(t - ideal_ten))))
+    tot = sum(w)
+    return [x / tot for x in w]
+
+
+def _feasible_pitches(solver, n, cands):
+    """PROPAGACIÓN: filtra los pitches que el solver aún admite para la celda
+    (con todas las restricciones y anclas actuales). Es el dominio vivo."""
+    feas = []
+    for pc in cands:
+        solver.push()
+        solver.add(n["pitch"] == pc)
+        ok = solver.check() == z3.sat
+        solver.pop()
+        if ok:
+            feas.append(pc)
+    return feas
+
+
+def _cell_entropy(weights):
+    import math as _m
+    return -sum(w * _m.log(w) for w in weights if w > 0)
+
+
 # ─── COLAPSO WFC ─────────────────────────────────────────────────────────────
 def collapse_phase(G, solver, cfg, phase, N):
     """
@@ -714,12 +776,37 @@ def collapse_phase(G, solver, cfg, phase, N):
             reverse=True
         )
 
+        feas_map = {}
+        if phase == 2:
+            # WFC auténtico: (1) dominio vivo de cada celda por propagación
+            # del solver, (2) colapsar la celda de MENOR ENTROPÍA (la más
+            # restringida), (3) un colapso por iteración para que el siguiente
+            # dominio ya refleje la propagación. Sustituye a la antigua puerta
+            # aleatoria sobre la verosimilitud.
+            ent = []
+            for prob, nd in scored:
+                n_ = G.nodes()[nd]
+                _v, _e, _b, _p, cands_, ideal_ = _p2_context(model, n_, cfg)
+                feas = _feasible_pitches(solver, n_, cands_)
+                if not feas:
+                    feas = cands_          # contradicción: lo resolverá el fallback
+                    h = float('inf')
+                else:
+                    h = _cell_entropy(_pitch_weights(feas, ideal_, cfg))
+                feas_map[nd] = feas
+                ent.append((h, -prob, nd, prob))
+            ent.sort()
+            scored = [(prob, nd) for _h, _np, nd, prob in ent]
+            BATCH_P = 1
+        else:
+            BATCH_P = BATCH
+
         batch_done = 0
         threshold  = max(15, 60 - attempt * 2)
 
         for prob, nd in scored:
-            if batch_done >= BATCH: break
-            if random.randint(0, 100) > min(prob, threshold + 20):
+            if batch_done >= BATCH_P: break
+            if phase == 1 and random.randint(0, 100) > min(prob, threshold + 20):
                 continue
 
             n = G.nodes()[nd]
@@ -801,6 +888,8 @@ def collapse_phase(G, solver, cfg, phase, N):
                                  if lo <= p <= hi]
                         if not cands:
                             cands = list(range(lo, hi+1))
+                    if nd in feas_map and etype_val != int(EventType.REST):
+                        cands = feas_map[nd]      # solo valores propagados como viables
 
                     # Sesgar hacia pitches de baja tensión en cadencias,
                     # y variedad de tensión en frases internas

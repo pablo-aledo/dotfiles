@@ -397,6 +397,45 @@ def compute_differential(vec_desired, vec_rejected):
     return delta, significant_mask
 
 
+def expand_midi_inputs(spec):
+    """Resuelve un argumento a una lista de MIDIs.
+
+    Acepta: un fichero, una carpeta (busca *.mid/*.midi recursivamente) o una
+    lista separada por comas. Permite definir el gusto con VARIOS ejemplos
+    en lugar de un único par (n=1), que es una sola hipótesis sin validar.
+    """
+    import glob
+    out = []
+    for part in str(spec).split(','):
+        part = part.strip()
+        if not part:
+            continue
+        if os.path.isdir(part):
+            out += sorted(glob.glob(os.path.join(part, '**', '*.mid'), recursive=True)
+                          + glob.glob(os.path.join(part, '**', '*.midi'), recursive=True))
+        elif os.path.exists(part):
+            out.append(part)
+    return out
+
+
+def class_centroid_and_effect(vecs_a, vecs_b):
+    """Centroides de clase y tamaño de efecto por dimensión.
+
+    Con n>=2 ejemplos por clase devuelve d_i = |μ_a−μ_b| / sd_pooled (d de
+    Cohen) para saber qué dimensiones separan de verdad las clases y cuáles
+    solo difieren por ruido de muestreo. Con n=1 devuelve None (sin evidencia).
+    """
+    A, B = np.asarray(vecs_a, float), np.asarray(vecs_b, float)
+    mu_a, mu_b = A.mean(axis=0), B.mean(axis=0)
+    if len(A) < 2 or len(B) < 2:
+        return mu_a, mu_b, None
+    na, nb = len(A), len(B)
+    var = (((na - 1) * A.var(axis=0, ddof=1)) + ((nb - 1) * B.var(axis=0, ddof=1))) \
+          / max(na + nb - 2, 1)
+    sd = np.sqrt(np.maximum(var, 1e-6))
+    return mu_a, mu_b, np.abs(mu_a - mu_b) / sd
+
+
 def cosine_similarity(a, b):
     """Similitud coseno entre dos vectores."""
     na, nb = np.linalg.norm(a), np.linalg.norm(b)
@@ -976,8 +1015,9 @@ def main():
         epilog=__doc__
     )
     # Argumentos posicionales
-    parser.add_argument('desired',   help='MIDI deseado (lo que te gusta)')
-    parser.add_argument('rejected',  help='MIDI rechazado (lo que no te gusta)')
+    parser.add_argument('desired',   help='MIDI(s) deseado(s): fichero, carpeta o lista separada por comas. '
+                                          'Cuantos más ejemplos, más fiable es la dirección de gusto Δ')
+    parser.add_argument('rejected',  help='MIDI(s) rechazado(s): fichero, carpeta o lista separada por comas')
     parser.add_argument('reference', help='MIDI de referencia (material base para evolución)')
 
     # Fitness
@@ -1028,12 +1068,16 @@ def main():
     np.random.seed(args.seed)
 
     # ── Validar archivos de entrada ───────────────────────────────────────────
-    for label, path in [('deseado', args.desired),
-                         ('rechazado', args.rejected),
-                         ('referencia', args.reference)]:
-        if not os.path.exists(path):
-            print(f"ERROR: No se encontró el MIDI {label}: {path}")
+    desired_files  = expand_midi_inputs(args.desired)
+    rejected_files = expand_midi_inputs(args.rejected)
+    for label, files in [('deseado', desired_files), ('rechazado', rejected_files)]:
+        if not files:
+            print(f"ERROR: No se encontró ningún MIDI {label}: "
+                  f"{args.desired if label == 'deseado' else args.rejected}")
             sys.exit(1)
+    if not os.path.exists(args.reference):
+        print(f"ERROR: No se encontró el MIDI referencia: {args.reference}")
+        sys.exit(1)
 
     # ── Localizar mixer ───────────────────────────────────────────────────────
     mixer_script = args.mixer
@@ -1059,8 +1103,20 @@ def main():
     print("═" * 68)
     print("\n  [1/4] Vectorizando MIDIs…")
 
-    vec_desired, meta_d = vectorize_midi(args.desired)
-    vec_rejected, meta_r = vectorize_midi(args.rejected)
+    def _vec_all(files):
+        res = [vectorize_midi(f) for f in files]
+        res = [(v, m) for v, m in res if v is not None]
+        return [v for v, _ in res], [m for _, m in res]
+    vecs_d, metas_d = _vec_all(desired_files)
+    vecs_r, metas_r = _vec_all(rejected_files)
+    if not vecs_d or not vecs_r:
+        print("ERROR: No se pudo vectorizar ningún MIDI deseado o rechazado.")
+        sys.exit(1)
+    vec_desired, vec_rejected, effect_size = class_centroid_and_effect(vecs_d, vecs_r)
+    meta_d = dict(metas_d[0]); meta_d['n_notes'] = sum(m['n_notes'] for m in metas_d)
+    meta_r = dict(metas_r[0]); meta_r['n_notes'] = sum(m['n_notes'] for m in metas_r)
+    print(f"    ejemplos: {len(vecs_d)} deseados, {len(vecs_r)} rechazados "
+          f"(se usa el centroide de cada clase)")
     vec_ref, meta_ref = vectorize_midi(args.reference)
 
     for label, vec in [('deseado', vec_desired),
@@ -1082,6 +1138,16 @@ def main():
     # ══════════════════════════════════════════════════════════════════════════
     print("\n  [2/4] Calculando vector diferencial…")
     delta, significant_mask = compute_differential(vec_desired, vec_rejected)
+    if effect_size is not None:
+        # Con varios ejemplos: significativa = diferencia material Y separación
+        # de clases >= 0.8 desviaciones típicas (efecto "grande" de Cohen).
+        significant_mask = significant_mask & (effect_size >= 0.8)
+        print(f"  (n={len(vecs_d)}+{len(vecs_r)} ejemplos: significativas = "
+              f"|Δ|>0.08 y d de Cohen ≥ 0.8)")
+    else:
+        print("  [AVISO] Un solo ejemplo por clase (n=1): Δ es UNA hipótesis de gusto "
+              "sin validar. Pasa varias piezas (carpeta o lista con comas) para "
+              "separar gusto de ruido.")
 
     print(describe_differential(delta, significant_mask))
 

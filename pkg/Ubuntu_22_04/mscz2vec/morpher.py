@@ -766,8 +766,11 @@ def _write_notes_state(wa: dict, wb: dict, alpha: float, dims: list,
     win = max(wa['win_beats'], wb['win_beats'])
     d = (wb['tonic'] - wa['tonic'] + 6) % 12 - 6
     do_p = 'pitch' in dims
+    # A y B deben converger a la MISMA tónica intermedia: shift_b = shift_a - d.
+    # (Redondear por separado alpha*d y -(1-alpha)*d podía dar una diferencia
+    # de 1 semitono en los empates .5 por el redondeo bancario de Python.)
     shift_a = int(round(alpha * d)) if do_p else 0
-    shift_b = int(round(-(1 - alpha) * d)) if do_p else 0
+    shift_b = (shift_a - d) if do_p else 0
     do_d = 'dynamics' in dims
     va = np.mean([n[3] for n in wa['notes']]) if wa['notes'] else 64
     vb = np.mean([n[3] for n in wb['notes']]) if wb['notes'] else 64
