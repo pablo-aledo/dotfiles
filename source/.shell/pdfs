@@ -17,6 +17,13 @@ pdf_explode_jpg () {
         -alpha remove -alpha off page-%04d.jpg
 }
 
+pdf_explode_jpg_2 () {
+	local name
+	name="$(basename "$1" .pdf)"
+	mkdir -p "$name" || return 1
+	pdftoppm -r 300 -jpeg -jpegopt quality=90 "$1" "$name/page"
+}
+
 pdf_explode_pdf(){
 	mkdir "`basename $1 .pdf`"
 	cd "`basename $1 .pdf`"
