@@ -444,6 +444,14 @@ def cosine_similarity(a, b):
     return float(np.dot(a, b) / (na * nb))
 
 
+# Pesos por dimensión del fitness (1 = cuenta, 0 = ignorada). Antes la máscara de
+# «dimensiones significativas» solo se IMPRIMÍA: el fitness usaba las 17
+# dimensiones, así que el GA perseguía diferencias que eran ruido de muestreo.
+ACTIVE_W = None
+def set_active_dims(mask):
+    global ACTIVE_W
+    m = np.asarray(mask, float)
+    ACTIVE_W = m if m.sum() >= 1 else None     # sin dimensiones útiles: no se enmascara
 OFFAXIS_PENALTY = 0.25   # β: peso de la desviación fuera del eje Δ
 
 
@@ -460,9 +468,14 @@ def differential_terms(vec_candidate, vec_desired, vec_rejected, vec_reference=N
     Todo se mide en el espacio de dimensiones ya normalizadas por escala fija
     (vectorize_midi), sin coseno sobre vectores no centrados.
     """
-    delta = np.asarray(vec_desired, float) - np.asarray(vec_rejected, float)
+    W = ACTIVE_W if ACTIVE_W is not None else 1.0
+    vec_desired = np.asarray(vec_desired, float) * W
+    vec_rejected = np.asarray(vec_rejected, float) * W
+    if vec_reference is not None:
+        vec_reference = np.asarray(vec_reference, float) * W
+    delta = vec_desired - vec_rejected
     dn = float(np.linalg.norm(delta))
-    vc = np.asarray(vec_candidate, float)
+    vc = np.asarray(vec_candidate, float) * W
     if dn < 1e-6:
         return dict(s=0.0, perp=0.0, sim_d=0.5, sim_r=0.5, degenerate=True)
     s = float(np.dot(vc - vec_rejected, delta) / (dn * dn))
@@ -1149,6 +1162,13 @@ def main():
               "sin validar. Pasa varias piezas (carpeta o lista con comas) para "
               "separar gusto de ruido.")
 
+    set_active_dims(significant_mask)
+    print(f"  Fitness restringido a {int(significant_mask.sum())}/{N_DIMS} dimensiones significativas.")
+    _evals = int(getattr(args, 'generations', 0) or 0) * int(getattr(args, 'population', 0) or 0)
+    if 0 < _evals < 200:
+        print(f"  [AVISO] Presupuesto de {_evals} evaluaciones: apenas supera una búsqueda "
+              f"aleatoria. Sube --population/--generations (≥ 200 evaluaciones) para que la "
+              f"selección pese más que el azar.")
     print(describe_differential(delta, significant_mask))
 
     # Similitud inicial de la referencia con deseado/rechazado

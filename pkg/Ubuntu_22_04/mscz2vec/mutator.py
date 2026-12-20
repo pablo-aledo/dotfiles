@@ -817,39 +817,94 @@ def parse_intensity_modifier(instruction: str) -> float:
     """Extrae modificador de intensidad de la instrucción."""
     t = normalize_text(instruction)
 
+    if re.search(r"\bmucho mas\b|\bbastante mas\b|\bmuchisimo\b", t):
+        return 1.5
+    if re.search(r"\bmuy poco\b|\bun poco\b|\bligeramente\b|\blevemente\b|\bsuavemente\b|\bpoco\b", t):
+        return 0.5
     if re.search(r"\bmuy\b|\bmucho\b|\bbastante\b|\bextremadamente\b|\btotalmente\b", t):
         return 1.3
-    if re.search(r"\bun poco\b|\bligeramente\b|\blevemente\b|\bsuavemente\b|\bpoco\b", t):
-        return 0.5
-    if re.search(r"\bmucho mas\b|\bmucho más\b|\bbastante mas\b", t):
-        return 1.5
     return 1.0
+
+
+
+# ── Emparejamiento léxico robusto (límites de palabra, negación, solapes) ─────
+# Sustituye a `termino in texto` (subcadenas: «luz» casaba con «reluzca»,
+# «oscuro» con «claroscuro», y «sin tormenta» activaba «tormenta»).
+_NEG_DROP = {"no", "sin", "ni", "nunca", "tampoco", "not", "without", "never", "nada"}
+_NEG_FLIP = {"menos", "less", "nada_de_mas"}
+
+def _term_pattern(term_norm: str):
+    import re as _re
+    t = _re.escape(term_norm)
+    n = len(term_norm)
+    suf = 0 if n <= 4 else (3 if n <= 5 else 4)      # raíces largas («triunf») admiten sufijo
+    return _re.compile(r"(?<![a-z0-9])" + t + (r"[a-z]{0,%d}" % suf) + r"(?![a-z0-9])")
+
+def find_concepts(text_norm: str, concept_terms: dict):
+    """concept_terms: {concepto: [términos normalizados]}.
+    Devuelve [(concepto, polaridad)] con polaridad +1 (afirmado), -1 («menos X»)
+    o 0 (negado: «sin X», «no X»; se descarta). Se queda con la coincidencia más
+    larga cuando dos términos se solapan («muy oscuro» gana a «oscuro»)."""
+    import re as _re
+    cand = []
+    for concept, terms in concept_terms.items():
+        for term in terms:
+            if not term:
+                continue
+            for m in _term_pattern(term).finditer(text_norm):
+                cand.append((m.end() - m.start(), m.start(), m.end(), concept))
+    cand.sort(key=lambda c: (-c[0], c[1]))
+    taken, out, seen = [], [], set()
+    for ln, s, e, concept in cand:
+        if any(s < te and e > ts for ts, te in taken):
+            continue
+        taken.append((s, e))
+        prev = _re.findall(r"[a-z]+", text_norm[:s])[-2:]
+        pol = 1
+        if any(w in _NEG_DROP for w in prev):
+            pol = 0
+        elif any(w in _NEG_FLIP for w in prev):
+            pol = -1
+        if (concept, pol) not in seen:
+            seen.add((concept, pol))
+            out.append((concept, pol))
+    return out
 
 
 def dictionary_parse(instruction: str, verbose: bool = False) -> dict:
     """
-    Busca coincidencias en el SEMANTIC_MAP.
-    Devuelve un dict de parámetros merged (puede haber múltiples conceptos).
+    Busca conceptos del SEMANTIC_MAP con límites de palabra y negación:
+      «más oscuro»      -> aplica «oscuro»
+      «menos oscuro»    -> aplica «oscuro» con los deltas invertidos
+      «sin urgencia»    -> descarta «urgente»
+    Si dos términos se solapan («muy oscuro» / «oscuro») gana el más largo.
+    Devuelve (params_merged, conceptos).
     """
     t_norm = normalize_text(instruction)
+    terms = {c: [normalize_text(c)] + [normalize_text(a) for a in d.get("aliases", [])]
+             for c, d in SEMANTIC_MAP.items()}
+    found = find_concepts(t_norm, terms)
     matched = []
     params_merged = {}
-
-    for concept, data in SEMANTIC_MAP.items():
-        # Buscar el concepto o sus aliases en la instrucción
-        terms = [normalize_text(concept)] + [normalize_text(a) for a in data.get("aliases", [])]
-        for term in terms:
-            if term in t_norm:
-                matched.append(concept)
-                # Merge params (si hay conflicto, promediamos)
-                for k, v in data.items():
-                    if k == "aliases":
-                        continue
-                    if k in params_merged and isinstance(v, (int, float)):
-                        params_merged[k] = (params_merged[k] + v) / 2
-                    else:
-                        params_merged[k] = v
-                break  # solo matchear una vez por concepto
+    counts = {}
+    for concept, pol in found:
+        if pol == 0:
+            continue
+        matched.append(concept if pol == 1 else "-" + concept)
+        for k, v in SEMANTIC_MAP[concept].items():
+            if k == "aliases":
+                continue
+            if pol == -1:
+                if not isinstance(v, (int, float)) or isinstance(v, bool):
+                    continue                      # tension_shape, variation_type: sin inverso
+                v = (1.0 / v) if k == "tempo_delta" and v else -v
+            if k in params_merged and isinstance(v, (int, float)):
+                n = counts.get(k, 1)
+                params_merged[k] = (params_merged[k] * n + v) / (n + 1)   # media real, no «media de la media»
+                counts[k] = n + 1
+            else:
+                params_merged[k] = v
+                counts[k] = 1
 
     if verbose:
         if matched:

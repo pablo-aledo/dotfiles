@@ -19,13 +19,20 @@ mueren y las buenas se clonan (remuestreo sistemático cuando el ESS cae). No ha
 falta reentrenar ni derivar nada: el crítico es una caja negra.
 
   Proposal   --proposal builtin     paseo markoviano por escala/acorde (demo)
+             --proposal-py modulo:funcion   (RECOMENDADO)
+                 f(prefijo, compás, acordes, escala, rng) -> [Note]; en proceso:
+                 el modelo se carga una vez, sin proceso por partícula y compás.
              --proposal-cmd "cmd {ctx} {out} {seed} {bars}"
-                 cualquier generador externo: recibe el MIDI del contexto y
-                 escribe el siguiente compás (≥1 compás) en {out}.
+                 generador externo por CLI: recibe el MIDI del contexto y escribe
+                 el siguiente compás en {out}. Un proceso por partícula y compás
+                 (lento; use --jobs). music_transformer admite --prime pero genera
+                 por eventos, no por compás; diffusion_composer, melody_conditioned
+                 y markov_realtime no exponen contexto: hace falta un adaptador.
   Críticos   tension  curva de tensión objetivo (--curve "0:.2,4:.9,7:.3"),
              rules    nota ajena a tiempo fuerte, saltos >9ª, 4+ repetidas,
              cmd      --critic-cmd "cmd {midi}" que imprime un número (mayor =
-                      mejor; la ganancia respecto al prefijo anterior pesa).
+                      mejor; la ganancia respecto al prefijo anterior pesa);
+             py       --critic-py modulo:funcion(notas) -> float (en proceso).
   Salida     la mejor partícula (o una muestrada), estimador del log-evidencia,
              ESS y remuestreos por compás, tensión lograda vs objetivo.
 tension_bar() es la MISMA medida en 0-1 para objetivo y reporte; puede
@@ -38,7 +45,7 @@ Modos de uso
   selftest
 Solo mido + numpy.
 """
-import argparse, math, os, random, subprocess, sys, tempfile
+import argparse, math, os, random, shlex, subprocess, sys, tempfile
 import numpy as np
 from mu_core import read_notes, write_notes, Note, chord_pcs, NOTE_NAMES, die
 from melody_constrained import parse_chords, key_scale
@@ -91,47 +98,102 @@ def propose_builtin(prev_last, bar, chords, scale, rnd):
         notes.append(Note(t, 0.45, p, 80))
     return notes
 
-def propose_cmd(cmd, prefix, bar, rnd, bar_beats=4.0):
-    d = tempfile.mkdtemp(); ctx = os.path.join(d, "ctx.mid"); out = os.path.join(d, "out.mid")
-    write_notes(ctx, [prefix or [Note(0, 0.01, 60, 1)]])
-    subprocess.run(cmd.format(ctx=ctx, out=out, seed=rnd.randrange(1 << 20), bars=1), shell=True, check=True,
-                   capture_output=True)
-    ns = read_notes(out)["notes"]
+def _run(cmd, **kw):
+    """Ejecuta una plantilla de comando SIN shell (los huecos se sustituyen ya
+    entrecomillados): rutas con espacios o metacaracteres no rompen ni inyectan."""
+    return subprocess.run(shlex.split(cmd), **kw)
+
+def propose_cmd(cmd, prefix, bar, rng, bar_beats=4.0):
+    # TemporaryDirectory: antes mkdtemp() dejaba un directorio por partícula y compás
+    with tempfile.TemporaryDirectory(prefix="neurosym_") as d:
+        ctx = os.path.join(d, "ctx.mid"); out = os.path.join(d, "out.mid")
+        write_notes(ctx, [prefix or [Note(0, 0.01, 60, 1)]])
+        filled = cmd.format(ctx=shlex.quote(ctx), out=shlex.quote(out),
+                            seed=rng.randrange(1 << 20), bars=1)
+        _run(filled, check=True, capture_output=True)
+        ns = read_notes(out)["notes"]
     return [Note(n.on + bar * bar_beats, n.dur, n.pitch, n.vel) for n in ns if n.on < bar_beats - 1e-9]
 
 def run_critic_cmd(cmd, notes):
-    f = os.path.join(tempfile.mkdtemp(), "p.mid"); write_notes(f, [notes])
-    r = subprocess.run(cmd.format(midi=f), shell=True, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(prefix="neurosym_") as d:
+        f = os.path.join(d, "p.mid"); write_notes(f, [notes])
+        r = _run(cmd.format(midi=shlex.quote(f)), capture_output=True, text=True)
     return float(r.stdout.strip().split()[-1])
 
+def load_hook(spec):
+    """«modulo:funcion» o «ruta/fichero.py:funcion» -> callable (hooks EN PROCESO:
+    sin lanzar un proceso ni recargar modelos por partícula y compás)."""
+    import importlib, importlib.util
+    mod, _, fn = spec.rpartition(":")
+    if not mod or not fn:
+        raise SystemExit(f"hook inválido {spec!r}: use modulo:funcion")
+    if mod.endswith(".py") or os.sep in mod:
+        sp = importlib.util.spec_from_file_location(os.path.basename(mod)[:-3], mod)
+        m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m)
+    else:
+        m = importlib.import_module(mod)
+    return getattr(m, fn)
+
 def smc(chords, total, scale, curve, N=128, beta=1.0, critic_cmd=None, proposal_cmd=None,
-        use_rules=True, seed=0, steer=True):
+        use_rules=True, seed=0, steer=True, proposal_fn=None, critic_fn=None, jobs=1):
+    """SMC por compás.
+    Contrato de los hooks:
+      proposal_fn(prefix_notes, bar, chords, scale, rng) -> [Note] del compás `bar`
+                  (tiempos absolutos en pulsos), condicionado al prefijo.
+      critic_fn(notes) -> float (mayor = mejor); pesa la GANANCIA frente al prefijo.
+      proposal_cmd / critic_cmd: lo mismo por línea de comandos ({ctx} {out} {seed}
+      {bars} / {midi}); son lentos (un proceso por partícula y compás): usar --jobs.
+    Cada partícula lleva su propio RNG, así que el resultado no depende de `jobs`."""
+    from concurrent.futures import ThreadPoolExecutor
     rnd = random.Random(seed); nbar = int(round(total / 4.0))
-    parts = [dict(notes=[], last=None, crit=0.0) for _ in range(N)]
+    parts = [dict(notes=[], last=None, crit=0.0, rng=random.Random(rnd.randrange(1 << 30)))
+             for _ in range(N)]
     logw = np.zeros(N); logZ = 0.0; hist = []
-    for b in range(nbar):
-        for i, P in enumerate(parts):
-            bar_notes = (propose_cmd(proposal_cmd, P["notes"], b, rnd) if proposal_cmd
-                         else propose_builtin(P["last"], b, chords, scale, rnd))
-            phi = 0.0
-            if steer:
-                err = tension_bar(bar_notes, chords, scale) - curve_at(curve, b)
-                phi += -beta * err * err / (2 * 0.12 ** 2)
-                if use_rules: phi -= beta * 1.5 * rule_violations(P["last"], bar_notes, chords)
-                if critic_cmd:
-                    c = run_critic_cmd(critic_cmd, P["notes"] + bar_notes); phi += beta * (c - P["crit"]); P["crit"] = c
-            P["notes"] = P["notes"] + bar_notes; P["last"] = bar_notes[-1].pitch if bar_notes else P["last"]
-            logw[i] += phi
-        m = logw.max(); w = np.exp(logw - m); s = w.sum()
-        logZ += m + math.log(s / N); w /= s
-        ess = 1.0 / float((w ** 2).sum()); res = False
-        if ess < N / 2:
-            u = (rnd.random() + np.arange(N)) / N; cs = np.cumsum(w); idx = np.searchsorted(cs, u).clip(0, N - 1)
-            parts = [dict(notes=list(parts[j]["notes"]), last=parts[j]["last"], crit=parts[j]["crit"]) for j in idx]
-            logw = np.zeros(N); res = True
-        else: logw = np.log(w + 1e-300)
-        hist.append((b, ess, res))
-    k = int(logw.argmax()); return parts[k], logZ, hist
+
+    def step(b, P):
+        rng = P["rng"]
+        if proposal_fn:
+            bar_notes = proposal_fn(P["notes"], b, chords, scale, rng)
+        elif proposal_cmd:
+            bar_notes = propose_cmd(proposal_cmd, P["notes"], b, rng)
+        else:
+            bar_notes = propose_builtin(P["last"], b, chords, scale, rng)
+        phi, crit = 0.0, P["crit"]
+        if steer:
+            err = tension_bar(bar_notes, chords, scale) - curve_at(curve, b)
+            phi += -beta * err * err / (2 * 0.12 ** 2)
+            if use_rules: phi -= beta * 1.5 * rule_violations(P["last"], bar_notes, chords)
+            if critic_fn or critic_cmd:
+                full = P["notes"] + bar_notes
+                crit = critic_fn(full) if critic_fn else run_critic_cmd(critic_cmd, full)
+                phi += beta * (crit - P["crit"])
+        return bar_notes, phi, crit
+
+    pool = ThreadPoolExecutor(max_workers=jobs) if jobs > 1 else None
+    try:
+        for b in range(nbar):
+            res_b = list(pool.map(lambda P: step(b, P), parts)) if pool else [step(b, P) for P in parts]
+            for i, (P, (bar_notes, phi, crit)) in enumerate(zip(parts, res_b)):
+                P["notes"] = P["notes"] + bar_notes; P["crit"] = crit
+                P["last"] = bar_notes[-1].pitch if bar_notes else P["last"]
+                logw[i] += phi
+            m = logw.max(); w = np.exp(logw - m); s = w.sum()
+            logZ += m + math.log(s / N); w /= s
+            ess = 1.0 / float((w ** 2).sum()); res = False
+            if ess < N / 2:
+                u = (rnd.random() + np.arange(N)) / N; cs = np.cumsum(w); idx = np.searchsorted(cs, u).clip(0, N - 1)
+                parts = [dict(notes=list(parts[j]["notes"]), last=parts[j]["last"], crit=parts[j]["crit"],
+                              rng=random.Random(rnd.randrange(1 << 30))) for j in idx]
+                logw = np.zeros(N); res = True
+            else: logw = np.log(w + 1e-300)
+            hist.append((b, ess, res))
+    finally:
+        if pool: pool.shutdown()
+    # tras un remuestreo todos pesan igual: argmax devolvería siempre la partícula 0.
+    # Se muestrea según los pesos (determinista con la semilla) en lugar de «el mejor».
+    w = np.exp(logw - logw.max()); w /= w.sum()
+    k = int(np.searchsorted(np.cumsum(w), rnd.random()).clip(0, N - 1))
+    return parts[k], logZ, hist
 
 def curve_error(notes, chords, scale, curve, nbar):
     errs = []
@@ -146,7 +208,9 @@ def guide(a):
     chords, total = parse_chords(a.chords)
     key = a.key or (NOTE_NAMES[chords[0][2]] + ("m" if chords[0][3] in ("m", "m7") else ""))
     scale, _ = key_scale(key); curve = parse_curve(a.curve)
-    best, logZ, hist = smc(chords, total, scale, curve, a.particles, a.beta, a.critic_cmd, a.proposal_cmd, seed=a.seed)
+    best, logZ, hist = smc(chords, total, scale, curve, a.particles, a.beta, a.critic_cmd, a.proposal_cmd, seed=a.seed,
+                           proposal_fn=load_hook(a.proposal_py) if a.proposal_py else None,
+                           critic_fn=load_hook(a.critic_py) if a.critic_py else None, jobs=a.jobs)
     ch = [Note(t0, t1 - t0, 48 + (pc - 48) % 12, 55) for (t0, t1, r, q) in chords for pc in chord_pcs(r, q)]
     write_notes(a.out, [best["notes"], ch], names=["melodia", "acordes"])
     nbar = int(round(total / 4.0))
@@ -177,6 +241,12 @@ def selftest():
           f"[(t.append(mido.Message('note_on',note=69,velocity=70,time=0 if i==0 else 240)),t.append(mido.Message('note_off',note=69,velocity=0,time=240))) for i in range(4)];m.save('{{out}}')\""
     r2, _, _ = smc(chords[:2], 8.0, scale, curve, N=3, proposal_cmd=gen, seed=2)
     assert len(r2["notes"]) >= 8
+    # hooks en proceso (sin subprocesos) y --jobs
+    pf = lambda prefix, bar, ch, sc, rng: [Note(bar * 4.0 + k * 0.5, 0.45, 69 + rng.choice([0, 2, 4]), 70) for k in range(8)]
+    cf = lambda notes: -float(len(notes))
+    r3, _, _ = smc(chords[:2], 8.0, scale, curve, N=8, proposal_fn=pf, critic_fn=cf, seed=3)
+    r4, _, _ = smc(chords[:2], 8.0, scale, curve, N=8, proposal_fn=pf, critic_fn=cf, seed=3, jobs=4)
+    assert len(r3["notes"]) == 16 and [n.pitch for n in r3["notes"]] == [n.pitch for n in r4["notes"]], "jobs no debe cambiar el resultado"
     print("selftest OK: guiado SMC reduce error y violaciones; hooks --critic-cmd/--proposal-cmd operativos")
 
 def main():
@@ -185,6 +255,7 @@ def main():
     g = sp.add_parser("guide"); g.add_argument("--chords", required=True); g.add_argument("--key")
     g.add_argument("--curve", required=True); g.add_argument("--particles", type=int, default=128)
     g.add_argument("--beta", type=float, default=1.0); g.add_argument("--critic-cmd"); g.add_argument("--proposal-cmd")
+    g.add_argument("--proposal-py"); g.add_argument("--critic-py"); g.add_argument("--jobs", type=int, default=1)
     g.add_argument("--seed", type=int, default=0); g.add_argument("-o", "--out", required=True)
     sp.add_parser("selftest")
     a = ap.parse_args()

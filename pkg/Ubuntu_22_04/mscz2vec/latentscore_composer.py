@@ -3515,6 +3515,51 @@ def _normalizar_texto(t: str) -> str:
     return "".join(c for c in t if not unicodedata.combining(c))
 
 
+
+# ── Emparejamiento léxico robusto (límites de palabra, negación, solapes) ─────
+# Sustituye a `termino in texto` (subcadenas: «luz» casaba con «reluzca»,
+# «oscuro» con «claroscuro», y «sin tormenta» activaba «tormenta»).
+_NEG_DROP = {"no", "sin", "ni", "nunca", "tampoco", "not", "without", "never", "nada"}
+_NEG_FLIP = {"menos", "less", "nada_de_mas"}
+
+def _term_pattern(term_norm: str):
+    import re as _re
+    t = _re.escape(term_norm)
+    n = len(term_norm)
+    suf = 0 if n <= 4 else (3 if n <= 5 else 4)      # raíces largas («triunf») admiten sufijo
+    return _re.compile(r"(?<![a-z0-9])" + t + (r"[a-z]{0,%d}" % suf) + r"(?![a-z0-9])")
+
+def find_concepts(text_norm: str, concept_terms: dict):
+    """concept_terms: {concepto: [términos normalizados]}.
+    Devuelve [(concepto, polaridad)] con polaridad +1 (afirmado), -1 («menos X»)
+    o 0 (negado: «sin X», «no X»; se descarta). Se queda con la coincidencia más
+    larga cuando dos términos se solapan («muy oscuro» gana a «oscuro»)."""
+    import re as _re
+    cand = []
+    for concept, terms in concept_terms.items():
+        for term in terms:
+            if not term:
+                continue
+            for m in _term_pattern(term).finditer(text_norm):
+                cand.append((m.end() - m.start(), m.start(), m.end(), concept))
+    cand.sort(key=lambda c: (-c[0], c[1]))
+    taken, out, seen = [], [], set()
+    for ln, s, e, concept in cand:
+        if any(s < te and e > ts for ts, te in taken):
+            continue
+        taken.append((s, e))
+        prev = _re.findall(r"[a-z]+", text_norm[:s])[-2:]
+        pol = 1
+        if any(w in _NEG_DROP for w in prev):
+            pol = 0
+        elif any(w in _NEG_FLIP for w in prev):
+            pol = -1
+        if (concept, pol) not in seen:
+            seen.add((concept, pol))
+            out.append((concept, pol))
+    return out
+
+
 def _config_desde_vibe(texto: str) -> MusicConfig:
     """Texto -> MusicConfig por coincidencia léxica con presets.
 
@@ -3525,12 +3570,17 @@ def _config_desde_vibe(texto: str) -> MusicConfig:
     texto desconocido).
     """
     texto_n = _normalizar_texto(texto)
+    terms = {kw: [_normalizar_texto(w) for w in _PRESET_SINONIMOS.get(kw, (kw,))]
+             for kw in _PRESETS}
+    # una coincidencia por palabra (límites de palabra, sin negadas: «sin tormenta»)
+    puntos = {}
+    for concepto, pol in find_concepts(texto_n, terms):
+        if pol == 1:
+            puntos[concepto] = puntos.get(concepto, 0) + 1
     mejor, mejor_score, mejor_kw = None, 0, None
-    for kw, preset in _PRESETS.items():
-        sinonimos = _PRESET_SINONIMOS.get(kw, (_normalizar_texto(kw),))
-        score = sum(1 for w in sinonimos if _normalizar_texto(w) in texto_n)
-        if score > mejor_score:                       # estrictamente > 0
-            mejor_score, mejor, mejor_kw = score, preset, kw
+    for kw, sc in puntos.items():
+        if sc > mejor_score:
+            mejor_score, mejor, mejor_kw = sc, _PRESETS[kw], kw
     cfg = MusicConfig()
     if mejor is None:
         print(f"  AVISO: ninguna palabra de {texto!r} coincide con los presets "

@@ -5202,46 +5202,99 @@ def get_emotional_label(arousal, valence):
     else:
         return "Tensión/Ira" if arousal >= 0 else "Tristeza/Depresión"
 
+_KK_MAJ = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+_KK_MIN = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+# rugosidad por clase de intervalo (0..6), escala 0-1 (Hutchinson-Knopoff simplificada)
+_IC_ROUGH = {0: 0.0, 1: 1.0, 2: 0.4, 3: 0.1, 4: 0.05, 5: 0.0, 6: 0.7}
+
+
+def _chord_roughness(pcs):
+    """Rugosidad media por pares de clases de altura distintas (0 = consonante)."""
+    pcs = sorted(set(pcs))
+    if len(pcs) < 2:
+        return 0.0
+    r = []
+    for i in range(len(pcs)):
+        for j in range(i + 1, len(pcs)):
+            ic = (pcs[j] - pcs[i]) % 12
+            r.append(_IC_ROUGH[min(ic, 12 - ic)])
+    return float(np.mean(r))
+
+
 def extract_arousal_valence(stream_fragment, global_mode_val=0):
     """
-    Calcula las coordenadas de Arousal y Valence para un fragmento musical (o compás).
+    Coordenadas heurísticas (arousal, valence) en [-1, 1] de un fragmento/compás.
+    NO es un modelo perceptual validado: son fórmulas interpretables.
+
+      arousal = densidad de ATAQUES por pulso (no de notas: un acorde = 1 ataque)
+                + registro medio + volumen (velocity, si el fichero lo trae)
+      valence = 0.6·modo + 0.4·consonancia
+        modo        continuo: tanh(3·(r_mayor − r_menor)), correlaciones de
+                    Krumhansl con el histograma de clases de altura ponderado por
+                    duración (antes: ±0,5 fijo según key.analyze por compás)
+        consonancia rugosidad por pares de cada simultaneidad, ponderada por su
+                    duración y promediada en TODO el fragmento (antes: solo el
+                    primer acorde del chordify, con un excepto desnudo)
+
+    Devuelve (nan, nan) si el fragmento no tiene notas: un silencio NO es
+    «tristeza» (antes devolvía (-1, -1) y arrastraba las medias).
     """
-    notes = stream_fragment.flatten().notes
-    if not notes:
-        return -1.0, -1.0  # Silencio o ausencia de datos
+    nan = float("nan")
+    elems = list(stream_fragment.flatten().notes)
+    if not elems:
+        return nan, nan
 
-    # --- CÁLCULO DE AROUSAL (Energía) ---
-    # Densidad rítmica: Notas por pulso (quarterLength)
-    duration = stream_fragment.duration.quarterLength
-    density = len(notes) / (duration if duration > 0 else 1)
+    # ── ataques, alturas, duraciones ─────────────────────────────────────────
+    ql = float(stream_fragment.duration.quarterLength) or 1.0
+    onsets = {round(float(e.offset), 3) for e in elems}
+    density = len(onsets) / ql
+    pitches, durs, vels = [], [], []
+    by_onset = {}
+    for e in elems:
+        ps = [p for p in (e.pitches if hasattr(e, "pitches") else [e.pitch])]
+        d = max(float(e.duration.quarterLength), 1e-3)
+        for p in ps:
+            pitches.append(p.ps); durs.append(d)
+        by_onset.setdefault(round(float(e.offset), 3), []).extend((p.pitchClass, d) for p in ps)
+        v = getattr(getattr(e, "volume", None), "velocity", None)
+        if v is not None:
+            vels.append(v)
+    if not pitches:
+        return nan, nan
 
-    # Registro: Altura media (MIDI pitch)
-    pitches = [n.pitch.ps for n in notes if n.isNote]
-    avg_pitch = np.mean(pitches) if pitches else 60
+    # ── arousal ──────────────────────────────────────────────────────────────
+    norm_density = float(np.clip(density / 4.0, 0, 1))                    # 4 ataques/pulso = máximo
+    norm_pitch = float(np.clip((np.mean(pitches) - 36) / 48, 0, 1))        # C2..C6
+    parts_a = [(0.55, norm_density), (0.25, norm_pitch)]
+    if vels:
+        parts_a.append((0.20, float(np.clip(np.mean(vels) / 127.0, 0, 1))))
+    wsum = sum(w for w, _ in parts_a)
+    arousal = 2.0 * sum(w * x for w, x in parts_a) / wsum - 1.0
 
-    # Normalización (Heurística: densidad máx 6, registro C2-C6)
-    norm_density = np.clip(density / 6, 0, 1)
-    norm_pitch = np.clip((avg_pitch - 36) / 48, 0, 1)
-    arousal = (norm_density * 0.7 + norm_pitch * 0.3) * 2 - 1
+    # ── valence: modo continuo ───────────────────────────────────────────────
+    hist = np.zeros(12)
+    for p, d in zip(pitches, durs):
+        hist[int(round(p)) % 12] += d
+    if hist.std() > 1e-9:
+        r_maj = max(float(np.corrcoef(hist, np.roll(_KK_MAJ, k))[0, 1]) for k in range(12))
+        r_min = max(float(np.corrcoef(hist, np.roll(_KK_MIN, k))[0, 1]) for k in range(12))
+        mode_score = float(np.tanh(3.0 * (r_maj - r_min)))
+    else:
+        mode_score = float(global_mode_val) * 2.0                          # global_mode_val ∈ {±0.5}
 
-    # --- CÁLCULO DE VALENCE (Positividad) ---
-    # 1. Modo (Mayor/Menor)
-    try:
-        local_key = stream_fragment.analyze('key')
-        mode_score = 0.5 if local_key.mode == 'major' else -0.5
-    except:
-        mode_score = global_mode_val # Usar el global si el fragmento es ambiguo
+    # ── valence: consonancia media ponderada por duración ────────────────────
+    rough_acc, w_acc = 0.0, 0.0
+    for _, items in by_onset.items():
+        pcs = [pc for pc, _ in items]
+        w = float(np.mean([d for _, d in items]))
+        rough_acc += _chord_roughness(pcs) * w
+        w_acc += w
+    roughness = rough_acc / w_acc if w_acc > 0 else 0.0
+    consonance = float(np.clip(1.0 - 3.0 * roughness, -1.0, 1.0))
 
-    # 2. Consonancia (Acorde resultante del fragmento)
-    try:
-        m_chord = stream_fragment.chordify().flatten().notes.first()
-        consonance_val = 0.3 if (m_chord and m_chord.isConsonant()) else -0.3
-    except:
-        consonance_val = 0
+    valence = float(np.clip(0.6 * mode_score + 0.4 * consonance, -1.0, 1.0))
+    return round(float(arousal), 3), round(valence, 3)
 
-    valence = np.clip(mode_score + consonance_val, -1, 1)
-
-    return round(arousal, 3), round(valence, 3)
 
 def emotional_evolution_analysis(score):
     """
@@ -5254,21 +5307,25 @@ def emotional_evolution_analysis(score):
         g_key = score.analyze('key')
         g_mode = 0.5 if g_key.mode == 'major' else -0.5
         debug(f"Tonalidad global detectada: {g_key}")
-    except:
+    except Exception:
         g_mode = 0
         debug("No se pudo detectar tonalidad global. Usando valor neutro.")
 
     measure_stats = []
-    # Usamos la primera parte como referencia para los compases
-    main_part = score.parts[0]
+    # Todas las partes a la vez (antes solo score.parts[0]: se ignoraban bajo y armonía).
+    try:
+        merged = score.chordify()
+        measures = list(merged.getElementsByClass(stream.Measure))
+    except Exception as e:
+        debug(f"chordify falló ({e}); se usa solo la primera parte")
+        measures = list(score.parts[0].getElementsByClass(stream.Measure))
 
-    for m in main_part.getElementsByClass(stream.Measure):
+    for m in measures:
         a, v = extract_arousal_valence(m, global_mode_val=g_mode)
+        if np.isnan(a):                       # compás en silencio: no aporta emoción
+            continue
         label = get_emotional_label(a, v)
-
-        # Log por compás
         debug(f"Compás {m.measureNumber:3} | Arousal: {a:6.2f} | Valence: {v:6.2f} | Estado: {label}")
-
         measure_stats.append({'a': a, 'v': v})
 
     return measure_stats
