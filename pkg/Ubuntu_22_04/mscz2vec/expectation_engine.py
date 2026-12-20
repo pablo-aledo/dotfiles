@@ -37,6 +37,7 @@ COMO MÓDULO:
   from expectation_engine import process_midi, find_cadences
 
 DEPENDENCIAS: numpy · playability_auditor.py (mismo directorio, E/S MIDI)
+              · info_dynamics.py + score_layers.py (solo para --surprise-guided)
 
 ────────────────────────────────────────────────────────────────────────────
 Opciones
@@ -47,6 +48,9 @@ Opciones
   --density F        Fracción de cadencias tratadas 0–1 (default: 0.7)
   --climax-resolve   Negar todas menos la última, que se refuerza
   --seed N           Semilla aleatoria (default: 42)
+  --surprise-guided  (v1.1) elige cadencia y dispositivo midiendo la sorpresa con info_dynamics
+  --target-shape S / --target-points P / --target-file F   curva objetivo del modo guiado
+  --lambda X         penalización por intervención (default 0.05)
   --report           SOLO informe de cadencias: no escribe MIDI (si se da también
                      --output se ignora y se avisa por stderr)
   --no-color         Desactivar colores ANSI
@@ -68,6 +72,11 @@ midi             file  io=in ext=mid required
 --density        float default=0.7 max=1.0 typical=0..1
 --climax-resolve bool  default=false
 --seed           int   default=42
+--surprise-guided bool default=false  # elige por sorpresa medida (requiere info_dynamics.py)
+--target-shape   str   default=arch
+--target-points  str
+--target-file    file  io=in ext=json
+--lambda         float default=0.05 min=0 max=1
 --report         bool  default=false  # SOLO informe de cadencias: no escribe MIDI (ignora --output)
 --no-color       bool  default=false
 @end
@@ -83,8 +92,11 @@ Ejemplos de uso
 """
 
 import sys
+import os
+import copy
 import argparse
 import random
+import tempfile
 from pathlib import Path
 from dataclasses import dataclass
 from typing import List, Optional
@@ -262,11 +274,105 @@ def _rebuild(trk, notes):
     trk.events = sorted(evs, key=lambda e: (e.abs, 0 if e.kind == "note_off" else 1))
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  MODO GUIADO POR SORPRESA (v1.1) — la expectativa se MIDE, no se sortea
+# ══════════════════════════════════════════════════════════════════════════════
+# Hasta v1.0 las cadencias tratadas se sorteaban (--density) y los dispositivos
+# se repartían por turno. Aquí cada decisión se evalúa con info_dynamics (modelo
+# de información tipo IDyOM): para cada cadencia se simula cada dispositivo, se
+# mide la curva de nivel de información por compás y se aplica el que más acerca
+# esa curva a la curva objetivo (U invertida: ni plano ni caótico), con una
+# penalización por intervención para no tocar lo que ya funciona. Si ningún
+# dispositivo mejora el objetivo, la cadencia se deja intacta.
+
+def _load_info_dynamics():
+    try:
+        import info_dynamics as _id
+        return _id
+    except ImportError:
+        raise RuntimeError("--surprise-guided requiere info_dynamics.py (y score_layers.py) "
+                           "en el mismo directorio")
+
+
+def _apply_device(dev, tracks_notes, cad, bar_ticks, key_pc, mel_idx, bass_idx, tpb):
+    if dev == "cadencia_rota":
+        return apply_cadencia_rota(tracks_notes, cad, bar_ticks, key_pc, bass_idx)
+    if dev == "suspension":
+        return apply_suspension(tracks_notes, cad, bar_ticks, key_pc, mel_idx, tpb)
+    if dev == "appoggiatura":
+        return apply_appoggiatura(tracks_notes, cad, bar_ticks, key_pc, mel_idx, tpb)
+    if dev == "evasion":
+        return apply_evasion(tracks_notes, cad, bar_ticks, key_pc, bass_idx)
+    return 0
+
+
+def _info_level(mid, tracks_notes, id_mod, tmpdir):
+    """Curva de nivel de información (0-1 por compás) de la obra con esas notas."""
+    m = copy.deepcopy(mid)
+    for idx, trk in enumerate(m.tracks):
+        if idx in tracks_notes:
+            _rebuild(trk, tracks_notes[idx])
+    tmp = os.path.join(tmpdir, "probe.mid")
+    write_midi(m, tmp)
+    r = id_mod.analyze_info(tmp, patterns=False)
+    return np.asarray(r["level"], dtype=float)
+
+
+def _resample(v, n):
+    v = np.asarray(v, dtype=float)
+    if len(v) == n:
+        return v
+    return np.interp(np.linspace(0, 1, n), np.linspace(0, 1, len(v)), v)
+
+
+def _surprise_cost(level, target, changed, n_notes, lam):
+    t = _resample(target, len(level))
+    return float(np.mean((level - t) ** 2) + lam * changed / max(1, n_notes))
+
+
+def choose_by_surprise(mid, tracks_notes, cadences, devices, target, key_pc,
+                       mel_idx, bass_idx, bar_ticks, tpb, lam=0.05, min_gain=1e-4):
+    """Greedy cadencia a cadencia. Devuelve (tracks_notes final, decisiones, J0, J1)."""
+    id_mod = _load_info_dynamics()
+    n_notes = sum(len(v) for v in tracks_notes.values())
+    decisions, changed_total = [], 0
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cur = copy.deepcopy(tracks_notes)
+        lvl = _info_level(mid, cur, id_mod, tmpdir)
+        j0 = j_cur = _surprise_cost(lvl, target, 0, n_notes, lam)
+        for cad in cadences:
+            best = (j_cur, None, None, 0)
+            for dev in devices:
+                trial = copy.deepcopy(cur)
+                ch = _apply_device(dev, trial, cad, bar_ticks, key_pc, mel_idx, bass_idx, tpb)
+                if ch == 0:
+                    continue
+                lv = _info_level(mid, trial, id_mod, tmpdir)
+                j = _surprise_cost(lv, target, changed_total + ch, n_notes, lam)
+                if j < best[0] - min_gain:
+                    best = (j, dev, trial, ch)
+            j_new, dev, trial, ch = best
+            if dev is None:
+                cad.device = None
+                decisions.append((cad.bar_v, None, 0.0))
+            else:
+                decisions.append((cad.bar_v, dev, j_cur - j_new))
+                cad.device = dev
+                cur, j_cur = trial, j_new
+                changed_total += ch
+        final_lvl = _info_level(mid, cur, id_mod, tmpdir)
+    return cur, decisions, j0, j_cur, changed_total, final_lvl
+
+
 def process_midi(path: str, out_path: Optional[str] = None,
                  devices: Optional[List[str]] = None, density: float = 0.7,
                  climax_resolve: bool = False, seed: int = 42,
-                 report_only: bool = False) -> dict:
-    """API pública. Devuelve {'key','cadences':[Cadence], 'changed': int}."""
+                 report_only: bool = False, surprise_target=None,
+                 surprise_lambda: float = 0.05) -> dict:
+    """API pública. Devuelve {'key','cadences':[Cadence], 'changed': int}.
+
+    surprise_target: None (modo v1.0: sorteo por --density) o una curva objetivo de
+    nivel de información por compás (array 0-1); activa la elección medida."""
     rng = random.Random(seed)
     devices = devices or ALL_DEVICES
     mid = read_midi(path)
@@ -290,26 +396,24 @@ def process_midi(path: str, out_path: Optional[str] = None,
     cadences = find_cadences(all_notes, bar_ticks, n_bars, key_pc)
     changed = 0
     warning = None
+    surprise_info = None
     if not report_only and cadences:
         treatable = cadences[:-1] if climax_resolve and len(cadences) > 1 else cadences
-        k = max(1, round(len(treatable) * density)) if treatable else 0
-        chosen = rng.sample(treatable, min(k, len(treatable)))
-        chosen.sort(key=lambda c: c.bar_v)
-        for j, cad in enumerate(chosen):
-            dev = devices[j % len(devices)]
-            cad.device = dev
-            if dev == "cadencia_rota":
-                changed += apply_cadencia_rota(tracks_notes, cad, bar_ticks,
-                                               key_pc, bass_idx)
-            elif dev == "suspension":
-                changed += apply_suspension(tracks_notes, cad, bar_ticks,
-                                            key_pc, mel_idx, tpb)
-            elif dev == "appoggiatura":
-                changed += apply_appoggiatura(tracks_notes, cad, bar_ticks,
-                                              key_pc, mel_idx, tpb)
-            elif dev == "evasion":
-                changed += apply_evasion(tracks_notes, cad, bar_ticks,
-                                         key_pc, bass_idx)
+        if surprise_target is not None:
+            tracks_notes, decisions, j0, j1, changed, lvl = choose_by_surprise(
+                mid, tracks_notes, treatable, devices, surprise_target, key_pc,
+                mel_idx, bass_idx, bar_ticks, tpb, lam=surprise_lambda)
+            surprise_info = {"cost_before": j0, "cost_after": j1, "decisions": decisions,
+                             "level_after": [round(float(x), 3) for x in lvl]}
+        else:
+            k = max(1, round(len(treatable) * density)) if treatable else 0
+            chosen = rng.sample(treatable, min(k, len(treatable)))
+            chosen.sort(key=lambda c: c.bar_v)
+            for j, cad in enumerate(chosen):
+                dev = devices[j % len(devices)]
+                cad.device = dev
+                changed += _apply_device(dev, tracks_notes, cad, bar_ticks,
+                                         key_pc, mel_idx, bass_idx, tpb)
         if climax_resolve and len(cadences) > 1:
             last = cadences[-1]
             last.device = "resolucion_plena"
@@ -335,7 +439,7 @@ def process_midi(path: str, out_path: Optional[str] = None,
     return {"key": f"{NOTE_NAMES[key_pc]} {mode}", "key_pc": key_pc,
             "melody_track": mel_idx, "bass_track": bass_idx,
             "cadences": cadences, "changed": changed, "output": out,
-            "warning": warning}
+            "warning": warning, "surprise": surprise_info}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -352,6 +456,15 @@ def main():
     ap.add_argument("--density", type=float, default=0.7)
     ap.add_argument("--climax-resolve", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--surprise-guided", action="store_true",
+                    help="elegir dispositivo y cadencia midiendo el nivel de información "
+                         "(info_dynamics) en vez de sortear (ignora --density)")
+    ap.add_argument("--target-shape", default="arch",
+                    help="forma de la curva objetivo de sorpresa: arch|rise|fall|flat|... (default arch)")
+    ap.add_argument("--target-points", help='puntos "compás:valor,…" (0-1) en vez de --target-shape')
+    ap.add_argument("--target-file", help="curva objetivo en JSON (lista por compás)")
+    ap.add_argument("--lambda", dest="lam", type=float, default=0.05,
+                    help="penalización por intervención en el modo guiado (default 0.05)")
     ap.add_argument("--report", action="store_true",
                     help="SOLO informe de cadencias: no escribe MIDI "
                          "(ignora --output)")
@@ -368,10 +481,21 @@ def main():
     print(f"  {B}EXPECTATION ENGINE v{VERSION}  ·  {args.midi}{R}")
     print(f"{'═' * 78}")
     try:
+        tgt = None
+        if args.surprise_guided and not args.report:
+            idm = _load_info_dynamics()
+            if args.target_file:
+                import json as _json
+                tgt = _json.load(open(args.target_file))
+                tgt = tgt["level"] if isinstance(tgt, dict) else tgt
+            else:
+                nb = 32
+                tgt = idm.make_target(nb, args.target_shape, args.target_points)
         res = process_midi(args.midi, args.output, devices=args.devices,
                            density=max(0.0, min(1.0, args.density)),
                            climax_resolve=args.climax_resolve,
-                           seed=args.seed, report_only=args.report)
+                           seed=args.seed, report_only=args.report,
+                           surprise_target=tgt, surprise_lambda=args.lam)
     except Exception as e:
         print(f"[ERROR] {e}", file=sys.stderr)
         return 1
@@ -384,6 +508,11 @@ def main():
         mark = Y + "⚑" if cad.device and cad.device != "resolucion_plena" \
             else G + "✔"
         print(f"    {mark} c.{cad.bar_v}→c.{cad.bar_i}: {dev}{R}")
+    if res.get("surprise"):
+        sp = res["surprise"]
+        print(f"  {B}Modo guiado por sorpresa{R}: coste objetivo {sp['cost_before']:.4f} → {sp['cost_after']:.4f}")
+        for bar, dev, gain in sp["decisions"]:
+            print(f"    c.{bar}: {dev or 'sin tocar'}" + (f"  (ganancia {gain:.4f})" if dev else ""))
     if res.get("warning"):
         print(f"  {Y}⚠ {res['warning']}{R}")
     if res["output"]:

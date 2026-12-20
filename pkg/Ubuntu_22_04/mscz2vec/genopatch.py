@@ -2,7 +2,12 @@
 r"""
 genopatch.py — Genopatch: matching de patches de síntesis por búsqueda
 evolutiva — fichero único
-(versión 2.1).
+(versión 2.2).
+
+v2.2 — nuevo optimizador opcional: `match --optimizer cmaes|hybrid` (CMA-ES con reinicios IPOP, o
+GA→CMA-ES). Mismo presupuesto de evaluaciones que el GA, que sigue siendo el default.
+Medido: en paisajes acoplados y suaves CMA-ES gana; en fm2 (muy multimodal) gana el GA
+y el híbrido es la opción segura (ver resultados en el informe de cambios).
 
 v2.1 — correcciones del fitness y del GA:
   · El fitness `spectral` era casi ciego a la ENVOLVENTE temporal (la media+std
@@ -261,6 +266,7 @@ target_wav         file  io=in ext=wav required  # WAV objetivo a reproducir
 --elite            int   default=4  # Individuos élite por generación
 --mutation-rate    float default=0.25  # Probabilidad de mutar cada gen
 --mutation-amount  float default=0.12 typical=0..1  # Amplitud de mutación, fracción del rango del…
+--optimizer        enum  values=ga|cmaes|hybrid default=ga  # ga clásico o CMA-ES con reinicios IPOP (v2.2)
 --strands          int   default=1  # Nº de poblaciones independientes, cada una con su semilla
 --strand-out-dir   dir   io=out  # Si --strands > 1, guarda el ganador de cada strand aquí
 --seed             int   default=0  # Semilla base
@@ -359,6 +365,7 @@ Ejemplos de uso
 """
 
 import argparse
+import math
 import json
 import os
 import random
@@ -1272,6 +1279,154 @@ def run_ga(engine: EngineSpec, fitness_fn: Callable[[np.ndarray], float],
     return population
 
 
+def run_cmaes(engine: EngineSpec, fitness_fn: Callable[[np.ndarray], float],
+              note_midi: int, duration: float, velocity: float, sr: int,
+              generations: int, pop_size: int, elite: int,
+              mutation_rate: float, mutation_amount: float,
+              seed: int, verbose: bool = True,
+              start: Optional[Dict[str, float]] = None,
+              sigma0: Optional[float] = None) -> List[Individual]:
+    """Alternativa al GA (v2.2): CMA-ES con reinicios IPOP, mismo presupuesto de
+    evaluaciones (generations × pop_size) y misma firma/retorno que run_ga.
+
+    Por qué: los parámetros de un motor de síntesis son continuos, están acotados y
+    están fuertemente acoplados (cutoff↔resonancia, índice FM↔ratio…). Un GA con
+    crossover por gen y mutación isótropa ignora esas correlaciones; CMA-ES las
+    aprende (matriz de covarianza) y con el mismo presupuesto suele converger a
+    mucho menos fitness en paisajes suaves. Para paisajes muy multimodales el
+    reinicio con población doble (IPOP) mantiene la exploración. Se trabaja en el
+    cubo normalizado [0,1]^n; los límites se tratan por reparación (recorte) y la
+    actualización usa el punto recortado. `elite`, `mutation_rate` y
+    `mutation_amount` no se usan (son del GA); el tamaño de población inicial es
+    --pop y el punto de partida es el patch «de fábrica» del motor.
+    Con `start` (dict de parámetros) se omite la exploración previa y se refina desde
+    ese punto con paso inicial `sigma0` (default 0.1): es la fase local del híbrido."""
+    specs = engine.params
+    n = len(specs)
+    rng = np.random.default_rng(seed)
+    lo = np.array([p.lo for p in specs], dtype=float)
+    hi = np.array([p.hi for p in specs], dtype=float)
+    span = np.maximum(hi - lo, 1e-12)
+    z_default = np.clip((np.array([p.default for p in specs], dtype=float) - lo) / span, 0.0, 1.0)
+
+    def decode(z):
+        v = lo + np.clip(z, 0.0, 1.0) * span
+        return {p.name: float(v[i]) for i, p in enumerate(specs)}
+
+    def evaluate(z):
+        prm = decode(z)
+        return Individual(prm, float(fitness_fn(engine.render(prm, note_midi, duration, velocity, sr))))
+
+    budget = max(1, generations) * max(2, pop_size)
+    evals, restart, gen_global = 0, 0, 0
+    best_pool: List[Individual] = []
+    chi_n = math.sqrt(n) * (1 - 1 / (4 * n) + 1 / (21 * n * n))
+
+    while evals < budget:
+        remaining = budget - evals
+        lam = int(min(max(4, pop_size) * (2 ** restart), remaining))
+        if lam < 4:
+            break
+        if restart == 0 and start is not None:
+            mean = np.clip((np.array([start.get(p.name, p.default) for p in specs], dtype=float) - lo) / span, 0, 1)
+            sigma = sigma0 if sigma0 is not None else 0.1
+            best_pool.append(evaluate(mean)); evals += 1
+        elif restart == 0:
+            # exploración previa (como la inicialización mixta del GA): λ muestras + el
+            # patch de fábrica; CMA-ES arranca en la mejor. Sin esto, en motores muy
+            # multimodales (fm2) arrancar solo desde el default pierde frente al GA.
+            _RNG.seed(seed)
+            scouts = [z_default] + [np.clip((np.array([_random_params(specs)[p.name] for p in specs]) - lo) / span, 0, 1)
+                                    for _ in range(max(0, min(lam, remaining // 3) - 1))]
+            sc = [evaluate(z) for z in scouts]
+            evals += len(sc)
+            best_pool.extend(sorted(sc, key=lambda ind: ind.fitness)[:max(1, pop_size // 4)])
+            best_pool.sort(key=lambda ind: ind.fitness)
+            kbest = int(np.argmin([ind.fitness for ind in sc]))
+            mean = scouts[kbest].copy()
+            if evals + 4 > budget:
+                break
+            lam = int(min(lam, budget - evals))
+            sigma = 0.25
+        else:
+            mean = rng.uniform(0.0, 1.0, n)
+            sigma = 0.4
+        mu = lam // 2
+        w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1))
+        w /= w.sum()
+        mueff = 1.0 / np.sum(w ** 2)
+        cc = (4 + mueff / n) / (n + 4 + 2 * mueff / n)
+        cs = (mueff + 2) / (n + mueff + 5)
+        c1 = 2 / ((n + 1.3) ** 2 + mueff)
+        cmu = min(1 - c1, 2 * (mueff - 2 + 1 / mueff) / ((n + 2) ** 2 + mueff))
+        damps = 1 + 2 * max(0.0, math.sqrt((mueff - 1) / (n + 1)) - 1) + cs
+        pc, ps = np.zeros(n), np.zeros(n)
+        C, B, D = np.eye(n), np.eye(n), np.ones(n)
+        g = 0
+        while evals + lam <= budget:
+            arz = rng.standard_normal((lam, n))
+            ary = (arz * D) @ B.T                       # y = B·D·z  ~ N(0, C)
+            arx = np.clip(mean + sigma * ary, 0.0, 1.0)
+            ary = (arx - mean) / sigma                  # reparación: se usa el punto recortado
+            inds = [evaluate(arx[k]) for k in range(lam)]
+            evals += lam
+            gen_global += 1
+            order = np.argsort([ind.fitness for ind in inds])
+            best_pool.extend(inds[k] for k in order[:max(1, pop_size // 4)])
+            best_pool.sort(key=lambda ind: ind.fitness)
+            del best_pool[max(8, pop_size):]
+            if verbose:
+                print(f"    gen {gen_global:>3}/{generations}  best={best_pool[0].fitness:.4f}"
+                      f"{'  (reinicio ' + str(restart) + ', λ=' + str(lam) + ')' if restart else ''}")
+            ysel = ary[order[:mu]]
+            yw = w @ ysel
+            mean = np.clip(mean + sigma * yw, 0.0, 1.0)
+            Cinv_half = B @ np.diag(1.0 / D) @ B.T
+            ps = (1 - cs) * ps + math.sqrt(cs * (2 - cs) * mueff) * (Cinv_half @ yw)
+            hsig = float(np.linalg.norm(ps) / math.sqrt(1 - (1 - cs) ** (2 * (g + 1))) / chi_n < 1.4 + 2 / (n + 1))
+            pc = (1 - cc) * pc + hsig * math.sqrt(cc * (2 - cc) * mueff) * yw
+            rank_mu = (ysel.T * w) @ ysel
+            C = ((1 - c1 - cmu) * C + c1 * (np.outer(pc, pc) + (1 - hsig) * cc * (2 - cc) * C)
+                 + cmu * rank_mu)
+            sigma *= math.exp((cs / damps) * (np.linalg.norm(ps) / chi_n - 1))
+            sigma = min(sigma, 1.0)
+            C = (C + C.T) / 2
+            ev, B = np.linalg.eigh(C)
+            ev = np.maximum(ev, 1e-20)
+            D = np.sqrt(ev)
+            g += 1
+            fit = np.array([ind.fitness for ind in inds])
+            if sigma * D.max() < 1e-5 or D.max() / D.min() > 1e7 or (fit.max() - fit.min()) < 1e-10:
+                break                                     # colapsó o se estancó → reinicio IPOP
+        restart += 1
+        if restart > 8:
+            break
+
+    if not best_pool:                                    # presupuesto menor que una generación
+        best_pool = [evaluate(z_default)]
+    best_pool.sort(key=lambda ind: ind.fitness)
+    return best_pool
+
+
+def run_hybrid(engine: EngineSpec, fitness_fn: Callable[[np.ndarray], float],
+               note_midi: int, duration: float, velocity: float, sr: int,
+               generations: int, pop_size: int, elite: int,
+               mutation_rate: float, mutation_amount: float,
+               seed: int, verbose: bool = True) -> List[Individual]:
+    """Memético (v2.2): GA el 60 % del presupuesto (exploración global, buena en paisajes
+    multimodales como fm2) y CMA-ES el 40 % restante desde el mejor individuo del GA
+    (refinamiento local con covarianza adaptada). Mismo presupuesto total que run_ga."""
+    g1 = max(1, int(round(generations * 0.6)))
+    pop = run_ga(engine, fitness_fn, note_midi, duration, velocity, sr, g1, pop_size, elite,
+                 mutation_rate, mutation_amount, seed, verbose)
+    g2 = max(1, generations - g1)
+    loc = run_cmaes(engine, fitness_fn, note_midi, duration, velocity, sr, g2, pop_size, elite,
+                    mutation_rate, mutation_amount, seed + 7919, verbose,
+                    start=pop[0].params, sigma0=0.08)
+    merged = sorted(pop[:max(4, elite)] + loc, key=lambda ind: ind.fitness)
+    return merged
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # ── §4 formato patch.json ──────────────────────────────────────────────────
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1510,7 +1665,8 @@ def cmd_match(args):
     for strand in range(args.strands):
         seed = args.seed + strand
         print(f"  ── strand {strand + 1}/{args.strands} (seed={seed}) ──")
-        pop = run_ga(engine, fitness_fn, note_midi, duration, args.velocity, sr,
+        runner = {"cmaes": run_cmaes, "hybrid": run_hybrid}.get(getattr(args, "optimizer", "ga"), run_ga)
+        pop = runner(engine, fitness_fn, note_midi, duration, args.velocity, sr,
                      args.generations, args.pop, args.elite,
                      args.mutation_rate, args.mutation_amount, seed,
                      verbose=not args.quiet)
@@ -1549,6 +1705,7 @@ def cmd_match(args):
             "generations": args.generations,
             "pop": args.pop,
             "strands": args.strands,
+            "optimizer": getattr(args, "optimizer", "ga"),
             "best_fitness": best.fitness,
             "strand_fitness": [ind.fitness for ind in strand_winners],
             "elapsed_s": elapsed,
@@ -1748,6 +1905,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    help="Probabilidad de mutar cada gen (default: 0.25)")
     p.add_argument("--mutation-amount", type=float, default=0.12,
                    help="Amplitud de mutación, fracción del rango del parámetro (default: 0.12)")
+    p.add_argument("--optimizer", choices=["ga", "cmaes", "hybrid"], default="ga",
+                   help="Optimizador: ga (default, comportamiento clásico), cmaes (v2.2: CMA-ES con "
+                        "reinicios IPOP) o hybrid (GA 60 %% + CMA-ES 40 %% desde el mejor); mismo "
+                        "presupuesto generations×pop")
     p.add_argument("--strands", type=int, default=1,
                    help="Nº de poblaciones independientes, cada una con su semilla "
                         "(default: 1; homenaje a las 4 ramas de Genopatch)")
