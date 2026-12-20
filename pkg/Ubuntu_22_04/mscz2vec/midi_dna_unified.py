@@ -933,6 +933,11 @@ class MarkovMelody:
         self.order = order
         self.transitions = defaultdict(Counter)
         self.start_states = Counter()
+        self.unigram = Counter()          # distribución de orden 0 (respaldo suavizado)
+        self.copy_ngrams = set()          # n-gramas literales de la fuente (anti-copia)
+        self.COPY_N = 5                   # una continuación que completa 5 estados idénticos a la fuente se penaliza
+        self.COPY_PENALTY = 0.08
+        self.BACKOFF_MIX = (0.65, 0.25, 0.10)   # pesos orden-2 / orden-1 / orden-0
 
     def train(self, intervals, durations):
         if not intervals:
@@ -950,6 +955,9 @@ class MarkovMelody:
             return
         for i in range(min(4, len(states))):
             self.start_states[states[i]] += 1
+        self.unigram.update(states)
+        for i in range(len(states) - self.COPY_N + 1):
+            self.copy_ngrams.add(tuple(states[i:i + self.COPY_N]))
         for i in range(len(states) - self.order):
             context = tuple(states[i:i + self.order])
             self.transitions[context][states[i + self.order]] += 1
@@ -989,6 +997,7 @@ class MarkovMelody:
                 set(k[0] for k in self.transitions.keys() if k)
             ))]
         result = [(start_pitch, history[0][1])]
+        gen_states = [history[0]]          # historial completo (para la detección de copia)
         current_pitch = start_pitch
         lo, hi = INSTRUMENT_RANGES['melody']
 
@@ -1028,17 +1037,39 @@ class MarkovMelody:
         for step in range(1, n_steps):
             tension = _tension_at(step, n_steps, tension_curve)
             next_state = None
-            for ord_try in range(min(self.order, len(history)), 0, -1):
+            # Mezcla interpolada (orden 2 / 1 / 0) en lugar de usar SOLO el contexto
+            # más largo: con una sola pieza como fuente, el orden 2 es casi determinista
+            # y la cadena copiaba el original. La mezcla mantiene la coherencia local
+            # pero deja de ser determinista, y la penalización anti-copia rompe los
+            # tramos literales de COPY_N estados.
+            mixed = Counter()
+            mix = self.BACKOFF_MIX
+            levels = []
+            for ord_try, wmix in ((min(self.order, len(history)), mix[0]),
+                                  (1, mix[1])):
+                if ord_try < 1:
+                    continue
                 ctx = tuple(history[-ord_try:])
                 if ctx in self.transitions and self.transitions[ctx]:
-                    candidates = list(self.transitions[ctx].keys())
-                    weights = list(self.transitions[ctx].values())
-                    biased = _bias_weights(candidates, weights, tension)
-                    total = sum(biased)
-                    probs = [w/total for w in biased]
-                    idx = np.random.choice(len(candidates), p=probs)
-                    next_state = candidates[idx]
-                    break
+                    levels.append((self.transitions[ctx], wmix))
+            if self.unigram:
+                levels.append((self.unigram, mix[2]))
+            for cnt, wmix in levels:
+                tot = float(sum(cnt.values()))
+                for st, c in cnt.items():
+                    mixed[st] += wmix * c / tot
+            if mixed:
+                candidates = list(mixed.keys())
+                weights = [mixed[c] for c in candidates]
+                if len(gen_states) >= self.COPY_N - 1:
+                    tail = tuple(gen_states[-(self.COPY_N - 1):])
+                    weights = [w * (self.COPY_PENALTY if (tail + (c,)) in self.copy_ngrams else 1.0)
+                               for c, w in zip(candidates, weights)]
+                biased = _bias_weights(candidates, weights, tension)
+                total = sum(biased)
+                probs = [w / total for w in biased]
+                idx = np.random.choice(len(candidates), p=probs)
+                next_state = candidates[idx]
             if next_state is None:
                 # Fallback condicionado también por tensión
                 if tension > 0.65:
@@ -1059,6 +1090,7 @@ class MarkovMelody:
             result.append((new_pitch, dur))
             current_pitch = new_pitch
             history.append(next_state)
+            gen_states.append(next_state)
             if len(history) > self.order + 1:
                 history.pop(0)
         return result

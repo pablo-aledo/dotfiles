@@ -310,6 +310,8 @@ Opciones
     --bridge-bars BRIDGE_BARS   (defecto 2)
     --candidates CANDIDATES     (defecto 5)
     --diversity DIVERSITY       (defecto 0.4)
+    --seam-weight W             Peso de la compatibilidad de costura en el plan global
+                                (defecto 0.6; 0 = selección independiente por hueco)
     --allow-variations
     --fill-gaps
     --reharmonize
@@ -363,6 +365,8 @@ Opciones
     --bridge-bars BRIDGE_BARS   (defecto 2)
     --candidates CANDIDATES     (defecto 5)
     --diversity DIVERSITY       (defecto 0.4)
+    --seam-weight W             Peso de la compatibilidad de costura en el plan global
+                                (defecto 0.6; 0 = selección independiente por hueco)
     --allow-variations
     --fill-gaps                 Usar completer.py para extender fragmentos
                                 cortos
@@ -432,6 +436,7 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --bridge-bars      int   default=2 min=0 unit=compases
 --candidates       int   default=5 min=0
 --diversity        float default=0.4
+--seam-weight      float default=0.6 min=0
 --allow-variations bool  default=false
 --fill-gaps        bool  default=false
 --reharmonize      bool  default=false
@@ -466,6 +471,7 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --bridge-bars      int   default=2 min=0 unit=compases
 --candidates       int   default=5 min=0
 --diversity        float default=0.4
+--seam-weight      float default=0.6 min=0
 --allow-variations bool  default=false
 --fill-gaps        bool  default=false  # Usar completer.py para extender fragmentos cortos
 --reharmonize      bool  default=false
@@ -510,6 +516,7 @@ from dataclasses import dataclass, field, asdict
 from typing import List, Dict, Optional, Tuple
 
 import numpy as np
+from collections import Counter
 import mido
 from mido import MidiFile, MidiTrack, Message, MetaMessage
 
@@ -902,6 +909,100 @@ def fragment_slot_score(frag: Fragment, slot: Slot) -> float:
     return float(np.clip(score, 0.0, 1.0))
 
 
+
+# ── Costura entre fragmentos consecutivos y plan global (Viterbi) ─────────────
+_PC_NAMES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+
+
+def _key_fifths_pos(key: str) -> Optional[int]:
+    """Posición en el círculo de quintas de la tonalidad mayor equivalente."""
+    try:
+        parts = str(key).replace("-", "b").split()
+        name = parts[0]
+        pc = _PC_NAMES[name[0].upper()]
+        for ch in name[1:]:
+            pc += 1 if ch == "#" else -1 if ch == "b" else 0
+        if len(parts) > 1 and parts[1].lower().startswith("min"):
+            pc += 3                              # relativa mayor
+        return (pc * 7) % 12
+    except Exception:
+        return None
+
+
+def seam_score(prev: "Fragment", nxt: "Fragment") -> float:
+    """Compatibilidad de costura prev → nxt en [0, 1]: distancia tonal en el círculo de
+    quintas, razón de tempo y continuidad de tensión (fin de prev → media de nxt)."""
+    ka, kb = _key_fifths_pos(prev.key), _key_fifths_pos(nxt.key)
+    if ka is None or kb is None:
+        key_s = 0.5
+    else:
+        d = abs(ka - kb)
+        key_s = 1.0 - min(d, 12 - d) / 6.0
+    try:
+        tempo_s = 1.0 - min(1.0, abs(np.log2(max(prev.tempo, 1e-6) / max(nxt.tempo, 1e-6))) * 2.0)
+    except Exception:
+        tempo_s = 0.5
+    tens_s = 1.0 - min(1.0, abs(prev.tension_end - nxt.tension_mean) * 2.0)
+    return float(0.45 * key_s + 0.20 * tempo_s + 0.35 * tens_s)
+
+
+def plan_fragments_viterbi(bank, slots, diversity: float, seam_weight: float,
+                           top_k: int = 15, iters: int = 3) -> Dict[int, "Fragment"]:
+    """
+    Elige un fragmento por hueco maximizando  Σ adecuación(slot) + seam_weight·Σ costura
+    − diversity·repeticiones, de forma GLOBAL (programación dinámica sobre los huecos).
+    La penalización por repetición depende del camino, así que se resuelve por
+    reponderación iterativa: cada pasada penaliza los usos de la anterior.
+    Devuelve {índice_de_hueco: Fragment}.
+    """
+    if not slots or not bank or seam_weight <= 0:
+        return {}
+    cands, base = [], []
+    for slot in slots:
+        sc = sorted(((fragment_slot_score(f, slot), f) for f in bank),
+                    key=lambda t: t[0], reverse=True)[:top_k]
+        cands.append([f for _, f in sc]); base.append([s for s, _ in sc])
+    seam = {}
+    for si in range(1, len(slots)):
+        for a, fa in enumerate(cands[si - 1]):
+            for b, fb in enumerate(cands[si]):
+                seam[(si, a, b)] = seam_score(fa, fb)
+    path: List[int] = []
+    for _ in range(iters):
+        used = Counter()
+        for si, k in enumerate(path):
+            used[cands[si][k].id] += 1
+        dp = [[0.0] * len(c) for c in cands]
+        bp = [[0] * len(c) for c in cands]
+
+        def own(si, k):
+            pen = used[cands[si][k].id] - (1 if (path and path[si] == k) else 0)
+            return base[si][k] - diversity * max(0, pen)
+
+        for k in range(len(cands[0])):
+            dp[0][k] = own(0, k)
+        for si in range(1, len(slots)):
+            for k in range(len(cands[si])):
+                best, arg = -1e18, 0
+                for j in range(len(cands[si - 1])):
+                    v = dp[si - 1][j] + seam_weight * seam[(si, j, k)]
+                    if cands[si - 1][j].id == cands[si][k].id:
+                        v -= 1.0                           # nunca el mismo fragmento seguido
+                    if v > best:
+                        best, arg = v, j
+                dp[si][k] = best + own(si, k)
+                bp[si][k] = arg
+        k = int(np.argmax(dp[-1]))
+        new = [k]
+        for si in range(len(slots) - 1, 0, -1):
+            k = bp[si][k]; new.append(k)
+        new = new[::-1]
+        if new == path:
+            break
+        path = new
+    return {si: cands[si][k] for si, k in enumerate(path)}
+
+
 def select_fragments(
     bank: List[Fragment],
     plan: MosaicPlan,
@@ -922,8 +1023,10 @@ def select_fragments(
     if rng is None:
         rng = np.random.default_rng(42)
     used_ids: Dict[str, int] = {}
+    seam_weight = float(getattr(args_ref, "seam_weight", 0.6)) if args_ref is not None else 0.6
+    planned = plan_fragments_viterbi(bank, plan.slots, diversity, seam_weight)
 
-    for slot in plan.slots:
+    for si, slot in enumerate(plan.slots):
         scored = []
         for frag in bank:
             base_score = fragment_slot_score(frag, slot)
@@ -973,11 +1076,14 @@ def select_fragments(
         top = scored[:n_candidates]
 
         # ── Candidato A: mejor puntuación con temperatura baja ──
-        scores_arr = np.array([s for s, _ in top])
-        scores_arr = np.exp(scores_arr * 5)
-        probs = scores_arr / scores_arr.sum()
-        idx_a = rng.choice(len(top), p=probs)
-        _, frag_a = top[idx_a]
+        if si in planned and scored[0][0] >= 0.05:
+            frag_a = planned[si]          # plan global con costura (Viterbi)
+        else:
+            scores_arr = np.array([s for s, _ in top])
+            scores_arr = np.exp(scores_arr * 5)
+            probs = scores_arr / scores_arr.sum()
+            idx_a = rng.choice(len(top), p=probs)
+            _, frag_a = top[idx_a]
 
         # ── Candidato B: mejor puntuación de una FUENTE distinta a frag_a ──
         frag_b = None
@@ -2582,6 +2688,7 @@ def _run_single_assemble(
     no_percussion: bool,
     verbose: bool,
     report: bool,
+    args_ref=None,
 ) -> str:
     """
     Ejecuta un único pase de ensamblaje con la semilla dada.
@@ -2608,6 +2715,7 @@ def _run_single_assemble(
         variation_out_dir=str(seed_dir),
         rng=rng,
         verbose=True,
+        args_ref=args_ref,
     )
 
     print(f"\n[ASSEMBLE] Cosiendo secuencia [{stitch_mode}] …")
@@ -2705,6 +2813,7 @@ def cmd_assemble(args) -> List[str]:
             no_percussion=getattr(args, "no_percussion", False),
             verbose=getattr(args, "verbose", False),
             report=getattr(args, "report", False),
+            args_ref=args,
         )
         results.append(path)
 
@@ -3068,6 +3177,8 @@ def main():
     p_build.add_argument("--bridge-bars", type=int, default=2)
     p_build.add_argument("--candidates", type=int, default=5)
     p_build.add_argument("--diversity", type=float, default=0.4)
+    p_build.add_argument("--seam-weight", type=float, default=0.6,
+        help="Peso de la compatibilidad de costura en el plan global (0 = selección independiente por hueco)")
     p_build.add_argument("--allow-variations", action="store_true")
     p_build.add_argument("--fill-gaps", action="store_true")
     p_build.add_argument("--reharmonize", action="store_true")
@@ -3121,6 +3232,8 @@ def main():
     p_assemble.add_argument("--bridge-bars", type=int, default=2)
     p_assemble.add_argument("--candidates", type=int, default=5)
     p_assemble.add_argument("--diversity", type=float, default=0.4)
+    p_assemble.add_argument("--seam-weight", type=float, default=0.6,
+        help="Peso de la compatibilidad de costura en el plan global (0 = selección independiente por hueco)")
     p_assemble.add_argument("--allow-variations", action="store_true")
     p_assemble.add_argument("--fill-gaps", action="store_true",
                             help="Usar completer.py para extender fragmentos cortos")

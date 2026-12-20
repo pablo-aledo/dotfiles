@@ -422,7 +422,40 @@ FITNESS_WEIGHTS = np.array([
     1.5,   # low_register_ratio
     1.5,   # high_register_ratio
 ], dtype=float)
-FITNESS_WEIGHTS /= FITNESS_WEIGHTS.sum()  # normalizar a suma=1
+_FITNESS_WEIGHTS_RAW = FITNESS_WEIGHTS.copy()
+FITNESS_WEIGHTS = FITNESS_WEIGHTS / FITNESS_WEIGHTS.sum()  # normalizar a suma=1
+
+# ── Atajos NO estilísticos ───────────────────────────────────────────────────
+# Transponer, cambiar el tempo global o desplazar el registro NO es cambiar de
+# estilo, pero permiten «ganar» el fitness igualando pitch_mean / tempo_bpm_norm
+# del destino sin tocar nada musical. Por defecto se CONGELAN (valor neutro) y se
+# anulan en el fitness las dimensiones que solo ellos explican. Se restauran con
+# --allow-global-shifts.
+NON_STYLE_PARAMS = ("pitch_shift", "tempo_factor", "register_shift")
+NON_STYLE_FITNESS_DIMS = ("pitch_mean", "tempo_bpm_norm")
+FREEZE_GLOBAL = True
+
+
+def set_global_shift_policy(freeze: bool) -> None:
+    """Activa/desactiva la congelación de los mandos no estilísticos y recalcula
+    los pesos del fitness (las dimensiones confundidas con ellos pasan a peso 0)."""
+    global FREEZE_GLOBAL, FITNESS_WEIGHTS
+    FREEZE_GLOBAL = bool(freeze)
+    w = _FITNESS_WEIGHTS_RAW.copy()
+    if FREEZE_GLOBAL:
+        for d in NON_STYLE_FITNESS_DIMS:
+            w[VECTOR_DIMS.index(d)] = 0.0
+    FITNESS_WEIGHTS = w / w.sum()
+
+
+def _freeze_non_style(params: dict) -> dict:
+    """Devuelve params con los mandos no estilísticos en su valor neutro."""
+    if not FREEZE_GLOBAL:
+        return params
+    for name in NON_STYLE_PARAMS:
+        lo, hi = PARAM_RANGES[name]
+        params[name] = lo + (hi - lo) * NEUTRAL_NORM[name]
+    return params
 
 
 def vectorize_midi(midi_path: str) -> Optional[dict]:
@@ -1035,7 +1068,7 @@ def denormalize_params(arr: np.ndarray, intensity: float = 1.0) -> dict:
         blended = neutral + intensity * (float(arr[i]) - neutral)
         val = lo + blended * (hi - lo)
         params[name] = float(np.clip(val, lo, hi))
-    return params
+    return _freeze_non_style(params)
 
 
 def neutral_params() -> dict:
@@ -1047,7 +1080,7 @@ def neutral_params() -> dict:
 
 
 def random_params(rng: random.Random) -> dict:
-    return {
+    return _freeze_non_style({
         "pitch_shift":        rng.uniform(-12, 12),
         "tempo_factor":       rng.uniform(0.6, 2.0),
         "velocity_scale":     rng.uniform(0.6, 1.4),
@@ -1063,7 +1096,7 @@ def random_params(rng: random.Random) -> dict:
         "velocity_shape":     rng.uniform(0, 1.0),
         "modal_remap":        rng.uniform(0, 0.8),
         "harmony_density":    rng.uniform(0, 0.4),
-    }
+    })
 
 
 def _velocity_shape_multiplier(position: float, shape_val: float) -> float:
@@ -1685,6 +1718,9 @@ def weighted_fitness(result_vec: np.ndarray,
     return float(sim)
 
 
+set_global_shift_policy(True)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  MEJORA 6: NSGA-II SIMPLIFICADO (GA MULTI-OBJETIVO)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1931,7 +1967,7 @@ def _crossover(p1: dict, p2: dict, rng: random.Random) -> dict:
                 child[name] = alpha * p1[name] + (1 - alpha) * p2[name]
             else:
                 child[name] = p2[name]
-    return child
+    return _freeze_non_style(child)
 
 
 def _mutate(params: dict, rng: random.Random,
@@ -1943,7 +1979,7 @@ def _mutate(params: dict, rng: random.Random,
             lo, hi = PARAM_RANGES[name]
             delta = rng.gauss(0, (hi - lo) * sigma)
             new_params[name] = float(np.clip(params[name] + delta, lo, hi))
-    return new_params
+    return _freeze_non_style(new_params)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3096,6 +3132,10 @@ def main():
             Nuevo en v3: segmentos, warm-start GA, operadores armonicos, per-track
         """),
     )
+    parser.add_argument("--allow-global-shifts", action="store_true",
+        help="Permite al GA transponer, cambiar el tempo global y desplazar el registro "
+             "(por defecto CONGELADOS: no son estilo y permiten trucar el fitness). "
+             "Va ANTES del subcomando.")
 
     sub = parser.add_subparsers(dest="mode", required=True)
 
@@ -3166,6 +3206,7 @@ def main():
     p_block.add_argument("--intensity", type=float, default=1.0)
 
     args = parser.parse_args()
+    set_global_shift_policy(not args.allow_global_shifts)
 
     if   args.mode == "train":     mode_train(args)
     elif args.mode == "transform": mode_transform(args)

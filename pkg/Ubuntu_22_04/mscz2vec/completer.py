@@ -299,6 +299,8 @@ class SourceDNA:
     # Markov
     markov_transitions: Dict = field(default_factory=dict)
     markov_starts: List = field(default_factory=list)
+    markov_unigram: Dict = field(default_factory=dict)       # respaldo de orden 0
+    markov_copy_ngrams: List = field(default_factory=list)   # n-gramas literales (anti-copia)
 
     # Fingerprint (para stitcher)
     fingerprint: Optional[Dict] = None
@@ -429,6 +431,8 @@ def extract_dna_from_midi(midi_path: str, verbose: bool = False) -> SourceDNA:
             if udna.markov and udna.markov.transitions:
                 dna.markov_transitions = dict(udna.markov.transitions)
                 dna.markov_starts = list(udna.markov.start_states.keys())
+                dna.markov_unigram = dict(getattr(udna.markov, 'unigram', {}))
+                dna.markov_copy_ngrams = list(getattr(udna.markov, 'copy_ngrams', []))
 
             if verbose:
                 print(f"  [DNA] Extraído con UnifiedDNA: {len(dna.pitches)} notas, "
@@ -676,6 +680,8 @@ def _build_markov(dna: SourceDNA):
 
     dna.markov_transitions = dict(transitions)
     dna.markov_starts = list(starts.keys())
+    dna.markov_unigram = dict(Counter(states))
+    dna.markov_copy_ngrams = [tuple(states[i:i + 5]) for i in range(len(states) - 4)]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -712,6 +718,10 @@ def strategy_markov(dna: SourceDNA, n_bars: int, mode: str,
             mm = unified.MarkovMelody(order=2)
             mm.transitions = defaultdict(Counter, dna.markov_transitions)
             mm.start_states = Counter({s: 1 for s in dna.markov_starts})
+            # La tabla se inyecta sin pasar por train(): hay que pasar también el respaldo
+            # de orden 0 y los n-gramas de la fuente, o se pierde la mezcla/anti-copia.
+            mm.unigram = Counter(dna.markov_unigram)
+            mm.copy_ngrams = set(tuple(g) for g in dna.markov_copy_ngrams)
 
             # Determinar key_obj para el ecosistema
             key_str = f"{CHROMATIC_SCALE[dna.key_root % 12]} {dna.key_mode}"

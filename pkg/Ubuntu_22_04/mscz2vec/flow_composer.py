@@ -464,6 +464,51 @@ class RoleAssigner:
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  PIANO ROLL CONVERTER  — idéntico a diffusion_composer.py
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  SEPARACIÓN DE NOTAS REPETIDAS (roll_codec.separate_repeats, copia local)
+#  El roll de un canal fundía dos notas seguidas de igual altura en una sola
+#  (≈30 % de las notas en partitura exacta). Se deja un paso vacío entre ambas.
+#  Desactivar con SEPARATE_REPEATS = False (reproduce el comportamiento anterior).
+# ══════════════════════════════════════════════════════════════════════════════
+SEPARATE_REPEATS = True
+
+
+def separate_repeats(notes, ticks_bar_raw, resolution, end_inclusive=False):
+    """
+    notes = [(start, end, pitch, vel, extra), ...] en ticks reales del MIDI.
+    Devuelve una copia en la que, para cada par de notas CONSECUTIVAS de la misma
+    altura cuyos pasos de roll se tocarían, la primera termina un paso antes.
+
+    ticks_bar_raw : ticks reales por compás (el roll cuantiza con q = ticks_bar_raw/resolution)
+    end_inclusive : True si el rasterizador marca también el paso del final
+                    (cycle_gan_style_transfer usa tick_e + 1)
+
+    La nota acortada conserva al menos 2 pasos: los decodificadores borran celdas
+    aisladas de 1 paso. Si no cabe (notas de ≤ 2 pasos pegadas), se deja como estaba.
+    """
+    q = ticks_bar_raw / float(resolution)
+    inc = 1 if end_inclusive else 0
+    by_pitch = {}
+    for i, n in enumerate(notes):
+        by_pitch.setdefault(n[2], []).append(i)
+    out = list(notes)
+    for idx in by_pitch.values():
+        idx.sort(key=lambda i: notes[i][0])
+        for a, b in zip(idx, idx[1:]):
+            na, nb = out[a], out[b]
+            qs_a, qs_b = int(na[0] / q), int(nb[0] / q)
+            qe_a = int(na[1] / q) + inc                 # fin EXCLUSIVO en pasos de roll
+            if qs_b <= qs_a or qe_a < qs_b:             # unísono simultáneo / ya hay hueco
+                continue
+            new_qe = qs_b - 1                           # deja el paso qs_b-1 vacío
+            if new_qe - qs_a < 2:
+                continue
+            new_end = (new_qe - inc + 0.5) * q          # +0.5q: robusto al redondeo
+            out[a] = (na[0], new_end) + tuple(na[2:])
+    return out
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 
 class PianoRollConverter:
@@ -473,6 +518,11 @@ class PianoRollConverter:
         self.window_bars = window_bars
 
     def notes_to_roll(self, notes, tpb_raw, n_bars):
+        if SEPARATE_REPEATS:
+            notes = separate_repeats(notes, tpb_raw * 4, self.resolution)
+        return self._notes_to_roll_raw(notes, tpb_raw, n_bars)
+
+    def _notes_to_roll_raw(self, notes, tpb_raw, n_bars):
         import numpy as np
         roll = np.zeros((n_bars, self.resolution, PITCH_CLASSES), dtype=np.float32)
         ticks_per_internal = tpb_raw * 4 / self.resolution

@@ -39,7 +39,7 @@ Modos de uso
     exponential  — cambio lento al principio, rápido al final
     sinusoidal   — A→B→A (ida y vuelta)
     step         — cambio abrupto en el centro
-  Motor (--engine): notes (defecto) | dna.
+  Motor (--engine): aligned (defecto: emparejamiento óptimo de notas) | notes | dna.
   Ventana de A (--window-align): start (defecto) | end-start. Con end-start se
     toma el FINAL de A y el INICIO de B: pensado para puentes de transición
     entre dos secciones (así lo usa mosaic_composer.py).
@@ -68,7 +68,7 @@ Opciones
   --dims DIM […]          Dimensiones a interpolar (defecto: todas).
   --bars N                Compases por paso (defecto: 8 con el motor notes; con el
                           motor dna, automático desde A y B).
-  --engine E              notes (defecto) | dna.
+  --engine E              aligned (defecto) | notes (fundido cruzado) | dna.
   --window-align A        start (defecto) | end-start (puentes: final de A → inicio de B).
   --full-ends             A y B se copian completos (motor notes).
   --no-ends               --catalog sin los extremos A y B (solo la transición).
@@ -105,7 +105,7 @@ source_b       file  io=in ext=mid required  # MIDI fuente B
 --output-dir   dir   default=./morph_out io=out
 --prefix       str   default=morph
 --verbose      bool  default=false
---engine       enum  default=notes values=notes|dna  # notes: morphing real sobre notas; dna: motor…
+--engine       enum  default=aligned values=aligned|notes|dna  # notes: morphing real sobre notas; dna: motor…
 --window-align enum  default=start values=start|end-start  # ventana de A: inicio o final (puentes…
 --full-ends    bool  default=false  # A y B se copian completos (motor notes; por defecto son la…
 --no-ends      bool  default=false  # --catalog sin los extremos A y B (solo transición)
@@ -374,22 +374,6 @@ class MorphedDNA:
         if not notes_a and not notes_b:
             return False
 
-        # Normalizar ambas listas al mismo número de notas
-        n = max(len(notes_a), len(notes_b))
-        if not notes_a:
-            notes_a = notes_b
-        if not notes_b:
-            notes_b = notes_a
-
-        def extend_notes(nl, target):
-            if len(nl) == 0:
-                return [(60, 64, 0, 480)] * target
-            rep = (nl * (target // len(nl) + 1))[:target]
-            return rep
-
-        notes_a = extend_notes(notes_a, n)
-        notes_b = extend_notes(notes_b, n)
-
         tpb = a.ticks_per_beat if hasattr(a, 'ticks_per_beat') else 480
         tempo_a = a.tempo if hasattr(a, 'tempo') else 500000
         tempo_b = b.tempo if hasattr(b, 'tempo') else 500000
@@ -400,19 +384,32 @@ class MorphedDNA:
                                      b.n_bars if hasattr(b,'n_bars') else 8)
         max_ticks = n_bars * a.time_sig[0] * tpb if hasattr(a,'time_sig') else n_bars * 4 * tpb
 
+        # Emparejamiento MUSICAL (antes: nota i de A con nota i de B, repitiendo la
+        # lista corta, lo que interpolaba notas sin relación alguna).
+        ba = [(s_ / tpb, d_ / tpb, n_, v_, 0) for n_, v_, s_, d_ in notes_a]
+        bb_ = [(s_ / tpb, d_ / tpb, n_, v_, 0) for n_, v_, s_, d_ in notes_b]
+        pairs, free_a, free_b = _align_pairs(ba, bb_, 4.0)
+        rng = np.random.default_rng(7)
+        ra, rb = rng.random(len(ba)), rng.random(len(bb_))
+        merged = []
+        for i, j in pairs:
+            na, va, sa, da = notes_a[i]
+            nb, vb, sb, db = notes_b[j]
+            merged.append((lerp(na, nb, alpha), lerp(va, vb, alpha),
+                           lerp(sa, sb, alpha), lerp(da, db, alpha)))
+        merged += [notes_a[i] for i in free_a if ra[i] >= alpha]   # A se desvanece
+        merged += [notes_b[j] for j in free_b if rb[j] < alpha]     # B aparece
+        n = len(merged)
+
         mid   = MidiFile(ticks_per_beat=tpb)
         track = MidiTrack()
         mid.tracks.append(track)
         track.append(MetaMessage('set_tempo', tempo=tempo, time=0))
 
         events = []
-        for i in range(n):
-            na, va, sa, da = notes_a[i]
-            nb, vb, sb, db = notes_b[i]
-            note = int(round(lerp(na, nb, alpha)))
-            vel  = int(round(lerp(va, vb, alpha)))
-            start= int(round(lerp(sa, sb, alpha)))
-            dur  = int(round(lerp(da, db, alpha)))
+        for (note, vel, start, dur) in merged:
+            note, vel = int(round(note)), int(round(vel))
+            start, dur = int(round(start)), int(round(dur))
 
             note  = int(np.clip(note, 21, 108))
             vel   = int(np.clip(vel, 10, 120))
@@ -758,8 +755,65 @@ def _stable_ranks(notes: list, bar_beats: float, seed: int) -> np.ndarray:
     return (order + 0.5) / n
 
 
+
+def _align_pairs(notes_a: list, notes_b: list, bar_beats: float, key_shift: int = 0,
+                 t_tol: float = 0.5, max_cost: float = 2.0):
+    """
+    Emparejamiento musical de notas de A y B (corrige el emparejamiento por
+    índice / por azar). Dentro de cada compás se resuelve una asignación óptima
+    (húngaro) con coste  |Δataque|/t_tol + |Δaltura|/7  tras llevar B a la tonalidad
+    de A (key_shift = diferencia de tónicas). La percusión solo se empareja con
+    percusión de la misma altura. Devuelve (pares, sueltas_A, sueltas_B) con
+    índices sobre notes_a / notes_b; las notas son tuplas (inicio, dur, altura, vel, canal).
+    """
+    try:
+        from scipy.optimize import linear_sum_assignment
+    except Exception:
+        linear_sum_assignment = None
+    by_a, by_b = {}, {}
+    for i, n in enumerate(notes_a):
+        by_a.setdefault(int(n[0] // bar_beats), []).append(i)
+    for j, n in enumerate(notes_b):
+        by_b.setdefault(int(n[0] // bar_beats), []).append(j)
+    pairs, used_a, used_b = [], set(), set()
+    BIG = 1e6
+    for bar in sorted(set(by_a) & set(by_b)):
+        ia, ib = by_a[bar], by_b[bar]
+        C = np.full((len(ia), len(ib)), BIG)
+        for x, i in enumerate(ia):
+            sa, _, pa, _, ca = notes_a[i]
+            for y, j in enumerate(ib):
+                sb, _, pb, _, cb = notes_b[j]
+                if (ca == 9) != (cb == 9):
+                    continue
+                if ca == 9:
+                    if pa != pb:
+                        continue
+                    dp = 0.0
+                else:
+                    dp = abs((pb - key_shift) - pa)
+                c = abs(sa - sb) / t_tol + dp / 7.0
+                if c <= max_cost:
+                    C[x, y] = c
+        if linear_sum_assignment is not None:
+            rows, cols = linear_sum_assignment(C)
+            cand = [(x, y) for x, y in zip(rows, cols) if C[x, y] < BIG]
+        else:                                    # respaldo voraz por coste creciente
+            order = sorted(((C[x, y], x, y) for x in range(len(ia)) for y in range(len(ib))
+                            if C[x, y] < BIG))
+            ux, uy, cand = set(), set(), []
+            for _, x, y in order:
+                if x not in ux and y not in uy:
+                    ux.add(x); uy.add(y); cand.append((x, y))
+        for x, y in cand:
+            pairs.append((ia[x], ib[y])); used_a.add(ia[x]); used_b.add(ib[y])
+    free_a = [i for i in range(len(notes_a)) if i not in used_a]
+    free_b = [j for j in range(len(notes_b)) if j not in used_b]
+    return pairs, free_a, free_b
+
+
 def _write_notes_state(wa: dict, wb: dict, alpha: float, dims: list,
-                       path: str, seed: int = 7) -> int:
+                       path: str, seed: int = 7, aligned=None) -> int:
     """Escribe el paso intermedio de alpha y devuelve el nº de notas."""
     tpb = 480
     bb = wa['bar_beats']
@@ -782,10 +836,36 @@ def _write_notes_state(wa: dict, wb: dict, alpha: float, dims: list,
     rb = _stable_ranks(wb['notes'], bb, seed + 1)
     ev = {}   # (tag, canal) -> [(start, end, pitch, vel)]
     count = 0
+    if aligned is not None:
+        pairs, free_a, free_b = aligned
+        free = {'A': set(free_a), 'B': set(free_b)}
+        # notas emparejadas: A se TRANSFORMA en B (ataque, duración, altura y
+        # velocidad interpolados); el instrumento cambia a mitad del camino
+        for i, j in pairs:
+            sa_, da_, pa_, v_a, ca_ = wa['notes'][i]
+            sb_, db_, pb_, v_b, cb_ = wb['notes'][j]
+            st = (1 - alpha) * sa_ + alpha * sb_
+            du = (1 - alpha) * da_ + alpha * db_
+            tag, ch = ('A', ca_) if alpha < 0.5 else ('B', cb_)
+            if ca_ == 9:
+                pp = pa_
+            else:
+                pa2 = pa_ + shift_a
+                pb2 = pb_ + shift_b
+                pp = int(np.clip(round((1 - alpha) * pa2 + alpha * pb2), 0, 127))
+            vv0 = (1 - alpha) * v_a + alpha * v_b
+            vv = int(np.clip(vv0, 1, 127))
+            ev.setdefault((tag, ch), []).append(
+                (int(round(st * tpb)), int(round((st + du) * tpb)), pp, vv))
+            count += 1
+    else:
+        free = None
     for tag, w, rk, keep, shift, vsrc in (
             ('A', wa, ra, lambda r: r >= alpha, shift_a, va),
             ('B', wb, rb, lambda r: r < alpha, shift_b, vb)):
-        for (st, du, p, v, ch), r in zip(w['notes'], rk):
+        for idx, ((st, du, p, v, ch), r) in enumerate(zip(w['notes'], rk)):
+            if free is not None and idx not in free[tag]:
+                continue                      # ya tratada como nota emparejada
             if not keep(r):
                 continue
             pp = p if ch == 9 else int(np.clip(p + shift, 0, 127))
@@ -841,6 +921,12 @@ def run_morph_notes(path_a: str, path_b: str, args) -> list:
           f"({len(ia['notes'])} totales)")
     print(f"  B: {PITCH_NAMES_M[ib['tonic']]} {ib['mode']} · {len(wb['notes'])} notas en ventana "
           f"({len(ib['notes'])} totales)")
+    aligned = None
+    if getattr(args, 'engine', 'aligned') == 'aligned':
+        d_key = (wb['tonic'] - wa['tonic'] + 6) % 12 - 6
+        aligned = _align_pairs(wa['notes'], wb['notes'], wa['bar_beats'], d_key)
+        print(f"  Alineación: {len(aligned[0])} pares A↔B · {len(aligned[1])} notas solo de A · "
+              f"{len(aligned[2])} solo de B")
     t_values = np.linspace(0, 1, steps)
     alphas = [_interp_alpha(t, mode) for t in t_values]
     alphas[0], alphas[-1] = 0.0, 1.0      # extremos exactos (la sigmoide no llega a 0/1)
@@ -856,7 +942,7 @@ def run_morph_notes(path_a: str, path_b: str, args) -> list:
         else:
             tag = 'A' if i == 0 else ('B' if i == steps - 1 else f"t{alpha:.2f}")
             fname = os.path.join(args.output_dir, f"{args.prefix}_{i:03d}_{tag}.mid")
-            cnt = _write_notes_state(wa, wb, float(alpha), dims, fname, seed)
+            cnt = _write_notes_state(wa, wb, float(alpha), dims, fname, seed, aligned)
             label = f"t={t:.2f} α={alpha:.2f}"
         expected = (1 - alpha) * len(wa['notes']) + alpha * len(wb['notes'])
         flag = ""
@@ -868,7 +954,7 @@ def run_morph_notes(path_a: str, path_b: str, args) -> list:
         print(f"  [{i+1:02d}/{steps}] {label} → {os.path.basename(fname)}  ({cnt} notas){flag}")
     curves = os.path.join(args.output_dir, f"{args.prefix}_curves.json")
     with open(curves, 'w') as f:
-        json.dump({'steps': data, 'dims': dims, 'mode': mode, 'engine': 'notes',
+        json.dump({'steps': data, 'dims': dims, 'mode': mode, 'engine': getattr(args, 'engine', 'aligned'),
                    'n_bars': n_bars, 'source_a': path_a, 'source_b': path_b}, f, indent=2)
     print(f"\n  Datos guardados: {curves}")
     if args.catalog:
@@ -1003,7 +1089,7 @@ def parse_args():
     p.add_argument('--output-dir',   default='./morph_out', dest='output_dir')
     p.add_argument('--prefix',       default='morph')
     p.add_argument('--verbose',      action='store_true')
-    p.add_argument('--engine',       choices=['notes', 'dna'], default='notes',
+    p.add_argument('--engine',       choices=['aligned', 'notes', 'dna'], default='aligned',
                    help="notes (default): morphing real sobre notas; dna: motor v1.0 "
                         "(regenera desde el ADN; los pasos intermedios quedan casi vacíos)")
     p.add_argument('--window-align', choices=['start', 'end-start'], default='start',
@@ -1030,7 +1116,7 @@ def main():
         print("ERROR: --steps debe ser al menos 2.")
         sys.exit(1)
 
-    output_paths = (run_morph_notes if args.engine == 'notes' else run_morph)(
+    output_paths = (run_morph if args.engine == 'dna' else run_morph_notes)(
         args.source_a, args.source_b, args)
     print(f"\n  ✓ Morphing completado. {len(output_paths)} archivos en: {args.output_dir}")
 

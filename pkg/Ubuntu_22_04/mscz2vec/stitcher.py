@@ -443,78 +443,95 @@ def print_compatibility_matrix(fingerprints, matrix):
 #  ORDENACIÓN ÓPTIMA DE FRAGMENTOS
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _greedy_order(matrix, n):
+HELD_KARP_MAX = 18      # 2^18 · 18² ≈ 85 M operaciones: exacto y todavía razonable
+BEAM_WIDTH    = 200     # ancho del haz cuando n > HELD_KARP_MAX
+
+
+def _path_score(matrix, seq):
+    return sum(matrix[seq[i]][seq[i + 1]] for i in range(len(seq) - 1))
+
+
+def _held_karp_path(matrix, nodes, first=None, last=None):
     """
-    Heurística greedy: desde cada fragmento elige el siguiente con mayor score.
-    Evalúa todas las posiciones de inicio y devuelve la mejor secuencia total.
+    Camino hamiltoniano de MÁXIMA suma de scores sobre `nodes` (programación
+    dinámica de Held-Karp, exacta; la matriz puede ser asimétrica).
+    `first` / `last` (opcionales, pertenecientes a `nodes`) fijan los extremos.
     """
-    best_seq, best_score = None, -1.0
+    m = len(nodes)
+    if m == 1:
+        return [nodes[0]], 0.0
+    NEG = float("-inf")
+    # dp[mask][j] = mejor score de un camino que visita `mask` y termina en j
+    dp = [[NEG] * m for _ in range(1 << m)]
+    par = [[-1] * m for _ in range(1 << m)]
+    starts = [nodes.index(first)] if first is not None else range(m)
+    for i in starts:
+        dp[1 << i][i] = 0.0
+    for mask in range(1 << m):
+        row = dp[mask]
+        for j in range(m):
+            cur = row[j]
+            if cur == NEG:
+                continue
+            for k in range(m):
+                if mask >> k & 1:
+                    continue
+                if last is not None and nodes[k] == last and (mask | 1 << k) != (1 << m) - 1:
+                    continue            # el último nodo solo puede entrar al final
+                nm = mask | 1 << k
+                v = cur + matrix[nodes[j]][nodes[k]]
+                if v > dp[nm][k]:
+                    dp[nm][k] = v
+                    par[nm][k] = j
+    full = (1 << m) - 1
+    ends = [nodes.index(last)] if last is not None else range(m)
+    j = max(ends, key=lambda e: dp[full][e])
+    best = dp[full][j]
+    seq, mask = [], full
+    while j != -1:
+        seq.append(nodes[j])
+        pj = par[mask][j]
+        mask ^= 1 << j
+        j = pj
+    return seq[::-1], best
 
-    for start in range(n):
-        seq = [start]
-        remaining = set(range(n)) - {start}
-        total = 0.0
 
-        while remaining:
-            current = seq[-1]
-            # Mejor siguiente disponible
-            best_next = max(remaining, key=lambda j: matrix[current][j])
-            total += matrix[current][best_next]
-            seq.append(best_next)
-            remaining.remove(best_next)
-
-        if total > best_score:
-            best_score = total
-            best_seq = seq
-
-    return best_seq, best_score
-
-
-def _exhaustive_order(matrix, n):
-    """Búsqueda exhaustiva (solo para n <= 8, evitar explosión combinatoria)."""
-    best_seq, best_score = None, -1.0
-    for perm in permutations(range(n)):
-        score = sum(matrix[perm[i]][perm[i+1]] for i in range(n-1))
-        if score > best_score:
-            best_score = score
-            best_seq = list(perm)
-    return best_seq, best_score
+def _beam_order(matrix, n, first=None, last=None, width=BEAM_WIDTH):
+    """Búsqueda en haz para n grande (no garantiza el óptimo, pero supera al greedy)."""
+    inner = [i for i in range(n) if i != last]
+    beams = [([first], 0.0)] if first is not None else [([i], 0.0) for i in inner]
+    target = n - (1 if last is not None else 0)
+    for _ in range(target - 1):
+        cand = []
+        for seq, sc in beams:
+            used = set(seq)
+            for k in inner:
+                if k not in used:
+                    cand.append((seq + [k], sc + matrix[seq[-1]][k]))
+        cand.sort(key=lambda t: -t[1])
+        beams = cand[:width]
+    if last is not None:
+        beams = [(sq + [last], sc + matrix[sq[-1]][last]) for sq, sc in beams]
+    return max(beams, key=lambda t: t[1])
 
 
 def find_optimal_order(matrix, n, force_first=None, force_last=None):
     """
-    Encuentra el orden de fragmentos que maximiza la suma de scores de
-    transición. Usa exhaustivo para n≤7, greedy para n>7.
+    Orden de fragmentos que maximiza la suma de scores de transición.
+    Exacto (Held-Karp) hasta HELD_KARP_MAX fragmentos, también con extremos
+    forzados; haz de búsqueda por encima. Devuelve (secuencia, score).
     """
-    if force_first is not None or force_last is not None:
-        # Con restricciones: greedy con penalización de posiciones forzadas
-        ff = force_first if force_first is not None else -1
-        fl = force_last  if force_last  is not None else -1
-        free = [i for i in range(n) if i != ff and i != fl]
-        if n <= 7:
-            best_middle, best_score = None, -1.0
-            for perm in permutations(free):
-                seq = (([ff] if ff >= 0 else []) +
-                       list(perm) +
-                       ([fl] if fl >= 0 else []))
-                score = sum(matrix[seq[i]][seq[i+1]] for i in range(len(seq)-1))
-                if score > best_score:
-                    best_score, best_middle = score, seq
-            return best_middle, best_score
-        else:
-            seq_g, sc_g = _greedy_order(matrix, n)
-            # Reordenar para respetar restricciones (reubicación simple)
-            if ff >= 0 and seq_g[0] != ff:
-                seq_g.remove(ff); seq_g.insert(0, ff)
-            if fl >= 0 and seq_g[-1] != fl:
-                seq_g.remove(fl); seq_g.append(fl)
-            sc_g = sum(matrix[seq_g[i]][seq_g[i+1]] for i in range(n-1))
-            return seq_g, sc_g
-
-    if n <= 7:
-        return _exhaustive_order(matrix, n)
-    else:
-        return _greedy_order(matrix, n)
+    if n <= 0:
+        return [], 0.0
+    if n == 1:
+        return [0], 0.0
+    ff, fl = force_first, force_last
+    if ff is not None and ff == fl:
+        fl = None                       # un mismo fragmento no puede ser primero y último
+    if n <= HELD_KARP_MAX:
+        return _held_karp_path(matrix, list(range(n)), ff, fl)
+    seq, sc = _beam_order(matrix, n, ff, fl)
+    return seq, sc
 
 
 # ══════════════════════════════════════════════════════════════════════════════
