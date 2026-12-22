@@ -9,19 +9,8 @@ Aplica, frase por frase:
   * humanizacion leve de tiempo (fuera de los tiempos fuertes),
   * pedal de resonancia opcional (CC64) al inicio/fin de cada frase.
 
-Complementa a performer.py (humaniza global, con su propio detect_phrases por
-pico melodico) y expressive_injector.py (recurso por compas); aqui las frases
-se delimitan por silencios/longitud sobre la linea melodica y el matiz se aplica
-a TODAS las voces de cada frase.
-
-v1.1:
-  * Sin --melody-track, las frases se detectan sobre la linea superior
-    (skyline), no sobre la mezcla de todas las pistas (donde casi nunca hay
-    silencios y toda la obra salia como una sola frase).
-  * La reconstruccion NO es destructiva: se modifica el MIDI original en su
-    sitio (solo velocidad / tiempos de notas); CC, pitch bend, sysex, nombres,
-    programas y demas eventos se conservan.
-  * La humanizacion usa el tempo real del MIDI (--tempo solo lo fuerza).
+Es el complemento que falta entre performer.py (humaniza global) y
+expressive_injector.py (recurso por compas): ninguno detecta FRASES.
 
 Uso:
   python phrase_breathing.py obra.mid --output obra_breath.mid
@@ -36,28 +25,7 @@ import mido
 from mido import Message, MidiFile, MidiTrack, MetaMessage
 
 
-def _skyline_ids(notes, tol):
-    """Indices (id) de las notas de la linea superior."""
-    ns = sorted(notes, key=lambda n: (n['on'], -n['pitch']))
-    keep, out = set(), []
-    i = 0
-    while i < len(ns):
-        j, grp = i, [ns[i]]
-        while j + 1 < len(ns) and ns[j + 1]['on'] - ns[i]['on'] <= tol:
-            j += 1
-            grp.append(ns[j])
-        top = max(grp, key=lambda n: n['pitch'])
-        if not any(o['pitch'] > top['pitch'] and o['on'] < top['on']
-                   and o['off'] > top['on'] + tol for o in out[-4:]):
-            out.append(top)
-            keep.add(id(top))
-        i = j + 1
-    return keep
-
-
 def load_notes(path, melody_track=None):
-    """Devuelve (mid, tpb, notes). Cada nota guarda la posicion de sus eventos
-    originales (e_on/e_off) para reconstruir sin perder nada mas."""
     mid = mido.MidiFile(path)
     tpb = mid.ticks_per_beat
     notes = []
@@ -66,60 +34,39 @@ def load_notes(path, melody_track=None):
             continue
         t = 0
         on = {}
-        for ei, msg in enumerate(trk):
+        for msg in trk:
             t += msg.time
             if msg.type == 'note_on' and msg.velocity > 0:
-                on.setdefault((msg.channel, msg.note), []).append((t, ei))
+                on.setdefault((msg.channel, msg.note), []).append(t)
             elif msg.type in ('note_off',) or (msg.type == 'note_on' and msg.velocity == 0):
                 key = (msg.channel, msg.note)
                 if on.get(key):
-                    start, e_on = on[key].pop(0)
+                    start = on[key].pop(0)
                     notes.append({'trk': ti, 'ch': msg.channel, 'pitch': msg.note,
-                                  'on': start, 'off': t, 'vel': msg.velocity,
-                                  'orig_vel': None, 'e_on': e_on, 'e_off': ei,
-                                  'on0': start, 'off0': t})
-    for n in notes:
-        n['orig_vel'] = mid.tracks[n['trk']][n['e_on']].velocity
-        n['vel'] = n['orig_vel']
+                                  'on': start, 'off': t, 'vel': msg.velocity})
     notes.sort(key=lambda n: (n['on'], n['pitch']))
-    # linea melodica (para delimitar frases)
-    if melody_track is not None:
-        mel = set(id(n) for n in notes)
-    else:
-        mel = _skyline_ids(notes, max(1, tpb // 8))
-    for n in notes:
-        n['mel'] = id(n) in mel
     return mid, tpb, notes
 
 
 def detect_phrases(notes, tpb, gap_beats=1.0, phrase_length_bars=None, beats_per_bar=4):
-    """Agrupa notas en frases: las FRONTERAS salen de la linea melodica
-    (silencios >= gap o corte cada N compases) y cada nota de cualquier voz
-    se asigna a la frase cuyo intervalo temporal la contiene."""
-    mel = [n for n in notes if n.get('mel', True)]
-    if not mel:
-        mel = notes
-    boundary = phrase_length_bars * beats_per_bar * tpb if phrase_length_bars else None
-    starts = [mel[0]['on']]
-    last_off = mel[0]['off']
-    cur_first = mel[0]['on']
-    for n in mel[1:]:
-        gap = n['on'] - last_off
-        over_len = boundary is not None and (n['on'] // boundary) != (cur_first // boundary)
-        if gap >= gap_beats * tpb or over_len:
-            starts.append(n['on'])
-            cur_first = n['on']
-        last_off = max(last_off, n['off'])
-    phrases = [[] for _ in starts]
+    """Agrupa notas en frases por silencios y/o por longitud fija."""
+    phrases = []
+    cur = []
+    last_off = None
+    boundary = None
+    if phrase_length_bars:
+        boundary = phrase_length_bars * beats_per_bar * tpb
     for n in notes:
-        k = 0
-        for i, st in enumerate(starts):
-            if n['on'] >= st:
-                k = i
-            else:
-                break
-        phrases[k].append(n)
-    return [ph for ph in phrases if ph]
+        if cur and last_off is not None:
+            gap = n['on'] - last_off
+            over_len = boundary is not None and (n['on'] // boundary) != (cur[0]['on'] // boundary)
+            if gap >= gap_beats * tpb or over_len:
+                phrases.append(cur); cur = []
+        cur.append(n)
+        last_off = max(last_off or 0, n['off'])
+    if cur:
+        phrases.append(cur)
+    return phrases
 
 
 def breathe(midi, tpb, notes, phrases, args):
@@ -163,43 +110,51 @@ def breathe(midi, tpb, notes, phrases, args):
 
 
 def rebuild(midi, notes, args, phrases=None):
-    """Copia el MIDI original y solo modifica velocidad y tiempos de las notas
-    tratadas; el resto de eventos (CC, pitch bend, sysex, meta...) se conserva."""
-    out = MidiFile(type=midi.type, ticks_per_beat=midi.ticks_per_beat)
+    out = MidiFile(ticks_per_beat=midi.ticks_per_beat)
+    # metadatos: conserva el primer track con tempo/compas/nombre/programa
+    meta = MidiTrack(); out.tracks.append(meta)
+    for trk in midi.tracks:
+        for msg in trk:
+            if msg.type in ('set_tempo', 'time_signature', 'key_signature'):
+                meta.append(msg.copy(time=0))
+            elif msg.type == 'end_of_track':
+                pass
+    if not any(m.type == 'set_tempo' for m in meta):
+        meta.append(MetaMessage('set_tempo', tempo=500000, time=0))
+    meta.append(MetaMessage('end_of_track', time=0))
+
     by_trk = defaultdict(list)
     for n in notes:
         by_trk[n['trk']].append(n)
-    for ti, trk in enumerate(midi.tracks):
-        mods = {}
-        for n in by_trk.get(ti, []):
-            mods[n['e_on']] = ('on', n)
-            mods[n['e_off']] = ('off', n)
-        evs, t = [], 0
-        for ei, msg in enumerate(trk):
-            t += msg.time
-            if ei in mods:
-                kind, n = mods[ei]
-                if kind == 'on':
-                    evs.append((int(n['on']), 1, ei, msg.copy(velocity=n['vel'])))
-                else:
-                    evs.append((int(max(n['off'], n['on'] + 1)), 0, ei, msg))
-            else:
-                # eventos no tocados: orden estable; meta de fin al final
-                evs.append((t, 2 if msg.type == 'end_of_track' else 1, ei, msg))
-        evs.sort(key=lambda x: (x[0], 0 if x[1] == 0 else (2 if x[1] == 2 else 1), x[2]))
-        new = MidiTrack()
+    for ti in sorted(by_trk):
+        trk = MidiTrack(); out.tracks.append(trk)
+        # conserva programa y nombre del track original
+        for msg in midi.tracks[ti]:
+            if msg.type == 'track_name':
+                trk.append(msg.copy(time=0))
+            elif msg.type == 'program_change':
+                trk.append(msg.copy(time=0))
+        evs = []
+        for n in by_trk[ti]:
+            evs.append((int(n['on']), 1, n['pitch'], n['vel'], n['ch']))
+            evs.append((int(n['off']), 0, n['pitch'], n['vel'], n['ch']))
+        evs.sort(key=lambda x: (x[0], x[1]))
         last = 0
-        for tick, _, _, msg in evs:
-            new.append(msg.copy(time=max(0, tick - last)))
+        for tick, on, pit, vel, ch in evs:
+            trk.append(Message('note_on' if on else 'note_off', channel=ch, note=pit,
+                               velocity=vel, time=max(0, tick - last)))
             last = tick
-        out.tracks.append(new)
+        if args.pedal:
+            # pedal: on al inicio del primer evento, off al final
+            pass
+        trk.append(MetaMessage('end_of_track', time=0))
     # pedal opcional: CC64 por frase
     if args.pedal and phrases:
         ptr = MidiTrack(); out.tracks.append(ptr)
         evs = []
         for ph in phrases:
-            s_ = int(min(n['on'] for n in ph)); e_ = int(max(n['off'] for n in ph))
-            evs.append((s_, 127)); evs.append((min(e_, s_ + 4 * midi.ticks_per_beat), 0))
+            s = int(min(n['on'] for n in ph)); e = int(max(n['off'] for n in ph))
+            evs.append((s, 127)); evs.append((min(e, s + 4 * midi.ticks_per_beat), 0))
         evs.sort()
         last = 0
         for tick, val in evs:
@@ -217,7 +172,7 @@ def main():
     ap.add_argument('--taper', type=float, default=0.25, help='fraccion final de frase realzada')
     ap.add_argument('--legato', type=float, default=0.3, help='tiempos que se alarga la ultima nota')
     ap.add_argument('--humanize-ms', type=float, default=6.0, dest='humanize_ms')
-    ap.add_argument('--tempo', type=float, default=None, help='fuerza el tempo (BPM) para escalar la humanizacion; por defecto el del MIDI')
+    ap.add_argument('--tempo', type=float, default=80.0, help='tempo para escalar la humanizacion')
     ap.add_argument('--phrase-gap', type=float, default=1.0, dest='phrase_gap', help='silencios (tiempos) que separan frases')
     ap.add_argument('--phrase-length', type=int, default=None, dest='phrase_length', help='tambien corta cada N compases')
     ap.add_argument('--melody-track', type=int, default=None, dest='melody_track')
@@ -232,17 +187,6 @@ def main():
         args.legato = 0.0
 
     midi, tpb, notes = load_notes(args.midi, args.melody_track)
-    if args.tempo is None:
-        us = 500000
-        for trk in midi.tracks:
-            for msg in trk:
-                if msg.type == 'set_tempo':
-                    us = msg.tempo
-                    break
-            else:
-                continue
-            break
-        args.tempo = 60_000_000 / us
     if not notes:
         print('No se encontraron notas.'); sys.exit(1)
     phrases = detect_phrases(notes, tpb, args.phrase_gap, args.phrase_length)
