@@ -2,7 +2,11 @@
 """
 theorist.py — Theorist: intención musical → teoría fundamentada → parámetros
 de pipeline
-(versión 1.0).
+(versión 1.1).
+
+Sin LLM, el texto se interpreta con su diccionario y con intent_core.py
+(necesario en la misma carpeta):
+    python theorist.py "marcha fúnebre solemne" --no-llm
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -140,6 +144,7 @@ from pathlib import Path
 from datetime import datetime
 
 import numpy as np
+import intent_core
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  CONSTANTES Y CONFIGURACIÓN
@@ -1286,18 +1291,48 @@ def local_parse(description: str, n_bars: int = 32,
             best_score = score
             best_match = (concept, SEMANTIC_DICTIONARY[concept])
 
-    if not best_match:
+    it = intent_core.interpret(description)
+    if not best_match and not it["recognized"]:
         # Fallback genérico
-        if verbose:
-            print("  [local] Sin coincidencias; usando plan genérico.")
+        print("  [AVISO] Descripción no reconocida; plan genérico.", file=sys.stderr)
         return _generic_plan(n_bars, forced_key, forced_tempo)
 
-    concept_name, data = best_match
+    # Las formas explícitas ("marcha fúnebre", "nana", "lento") mandan sobre el
+    # concepto genérico; sin concepto propio, todo sale de la intención.
+    forma = {"funebre", "nana", "fiesta", "lento", "rapido"} & set(it["concepts"])
+    if best_match:
+        concept_name, data = best_match
+        data = dict(data)
+    else:
+        concept_name = it["concepts"][0]
+        data = {
+            "key_mode": it["mode"] or "major",
+            "tension_profile": {"late_climax": "high_climax", "neutral": "medium_low"}.get(
+                it["tension"], it["tension"] or "medium"),
+            "tempo_range": (it["tempo"] or 96,) * 2,
+            "density": "light" if it["arousal"] < -0.3 else "high" if it["arousal"] > 0.5 else "medium",
+            "harmony_complexity": "complex" if it["complexity"] > 0.1 else
+                                  "simple" if it["complexity"] < -0.1 else "moderate",
+            "arc": it["arc"] or "hero",
+            "justification": "Deducido por intent_core de: " + ", ".join(it["concepts"]),
+        }
+    if forma:
+        data["key_mode"] = it["mode"] or data["key_mode"]
+        data["arc"] = it["arc"] or data["arc"]
+        if it["tempo"]:
+            data["tempo_range"] = (it["tempo"],) * 2
+    aviso = intent_core.warning_for(it)
+    if it["recognized"] and aviso:
+        print("  " + aviso, file=sys.stderr)
     if verbose:
         print(f"  [local] Concepto detectado: '{concept_name}' (score={best_score})")
 
     key_mode = data["key_mode"]
-    tonic = forced_key if forced_key else _default_tonic_for_mode(key_mode)
+    if forced_key:
+        tonic, forced_mode = _split_key(forced_key)
+        key_mode = forced_mode or key_mode
+    else:
+        tonic = _default_tonic_for_mode(key_mode)
     tempo = forced_tempo if forced_tempo else int(np.mean(data["tempo_range"]))
     tension_arr = build_tension_profile(data["tension_profile"], n_bars)
     density_arr = build_density_profile(data["density"], n_bars)
@@ -1345,11 +1380,12 @@ def local_parse(description: str, n_bars: int = 32,
                 "arc": data.get("arc", "hero"),
                 "bars": n_bars,
                 "key": f"{tonic}",
+                "mode": key_mode,
                 "tempo": tempo,
                 "sections": _default_sections(data.get("arc", "hero"), n_bars),
             },
             "midi_dna_unified": {
-                "--key": tonic,
+                "--key": f"{tonic} {key_mode}",
                 "--mode": "auto",
                 "--bars": n_bars,
                 "--tempo": tempo,
@@ -1389,6 +1425,16 @@ def local_parse(description: str, n_bars: int = 32,
     }
 
 
+def _split_key(key: str) -> tuple[str, str | None]:
+    """'Dm' -> ('D','minor'); 'F# dorian' -> ('F#','dorian'); 'C' -> ('C', None)."""
+    parts = key.strip().split()
+    if len(parts) > 1:
+        return parts[0], parts[1].lower()
+    if len(parts[0]) > 1 and parts[0].endswith("m"):
+        return parts[0][:-1], "minor"
+    return parts[0], None
+
+
 def _default_tonic_for_mode(mode: str) -> str:
     defaults = {
         "major": "C", "minor": "A", "dorian": "D", "phrygian": "E",
@@ -1399,7 +1445,8 @@ def _default_tonic_for_mode(mode: str) -> str:
 
 
 def _generic_plan(n_bars: int, forced_key: str | None, forced_tempo: int | None) -> dict:
-    tonic = forced_key or "C"
+    tonic, mode = _split_key(forced_key or "C")
+    mode = mode or "major"
     tempo = forced_tempo or 120
     return {
         "semantic_layer": {"core_emotion": "indefinido", "secondary_emotions": [],
@@ -1409,9 +1456,9 @@ def _generic_plan(n_bars: int, forced_key: str | None, forced_tempo: int | None)
         "musical_decisions": [],
         "warnings": ["Descripción no reconocida. Plan genérico aplicado. Usa --verbose o --llm para mejor resultado."],
         "pipeline_params": {
-            "narrator": {"arc": "hero", "bars": n_bars, "key": tonic, "tempo": tempo,
+            "narrator": {"arc": "hero", "bars": n_bars, "key": tonic, "mode": mode, "tempo": tempo,
                           "sections": _default_sections("hero", n_bars)},
-            "midi_dna_unified": {"--key": tonic, "--mode": "auto", "--bars": n_bars,
+            "midi_dna_unified": {"--key": f"{tonic} {mode}", "--mode": "auto", "--bars": n_bars,
                                   "--tempo": tempo, "--mt-density": "0:medium",
                                   "--mt-harmony-complexity": "0:moderate",
                                   "--mt-register": "0:mid", "--mt-swing": "0:0.0",
@@ -1939,11 +1986,12 @@ def export_pipeline_yaml(plan: dict, output_base: str,
         ]
 
     # Parámetros para chord_progression_generator
-    complexity_val = dna_params.get("--mt-harmony-complexity", "0.5")
+    # "0:moderate" es compás:etiqueta; antes se leía el compás (0) como complejidad
+    complexity_val = str(dna_params.get("--mt-harmony-complexity", "0.5")).split(",")[0].split(":")[-1].strip()
     try:
-        complexity_float = float(str(complexity_val).split(":")[0])
-    except (ValueError, TypeError):
-        complexity_float = 0.5
+        complexity_float = float(complexity_val)
+    except ValueError:
+        complexity_float = {"simple": 0.3, "moderate": 0.5, "complex": 0.75}.get(complexity_val, 0.5)
 
     # Estilo armónico desde estrategia de reharmonizer
     reharm_strat_first = reharm_strats[0] if reharm_strats else "diatonic"
@@ -1983,10 +2031,11 @@ def export_pipeline_yaml(plan: dict, output_base: str,
         f"    output: {output_base}.mid",
         "",
         "  - name: tension_designer",
-        f"    cmd: python tension_designer.py {output_base}.mid{td_ref_arg} --no-gui --preset {tension_preset} --bars {n_bars} --output {output_base}_tension.mid",
+        f"    cmd: python tension_designer.py {output_base}.mid{td_ref_arg} --no-gui --preset {tension_preset} --bars {n_bars} --key {key_full_cli} --tempo {tempo} --output {output_base}_tension.mid",
         f"    output: {output_base}_tension.mid",
         "",
         "  - name: reharmonizer",
+        "    # Candidatos para elegir a mano: ningún paso posterior los consume",
         f"    cmd: python reharmonizer.py {output_base}.mid --strategy {reharm_strategy_str} --candidates {reharm_candidates}",
         "",
         "  - name: leitmotif_tracker_plan",
@@ -1999,7 +2048,7 @@ def export_pipeline_yaml(plan: dict, output_base: str,
         f"    output: leitmotifs_out/",
         "",
         "  - name: orchestrator",
-        f"    cmd: python orchestrator.py {output_base}.mid --template {orch_template} --auto-fp{_instr_flag} --output {output_base}_orquestado.mid",
+        f"    cmd: python orchestrator.py {output_base}_tension.mid --template {orch_template} --auto-fp{_instr_flag} --output {output_base}_orquestado.mid",
         f"    output: {output_base}_orquestado.mid",
         "",
     ]
@@ -2267,24 +2316,6 @@ def execute_pipeline(plan: dict, output_base: str,
                 ],
             })
 
-    # tension_designer — necesita MIDI fuente + --preset (no --load sin midi)
-    # Si hay ref_midi, se pasa también como fuente de análisis tímbrico
-    script_td = _find_script("tension_designer.py")
-    if script_td:
-        arc_val = sanitize_arc(pp.get("narrator", {}).get("arc", "hero"))
-        tension_preset = ARC_TO_TENSION_PRESET.get(arc_val, "arch")
-        n_bars_td = pp.get("narrator", {}).get("bars", 32)
-        td_cmd = [sys.executable, script_td, midi_out]
-        if ref_midi and Path(ref_midi).exists():
-            td_cmd.append(ref_midi)
-        td_cmd += [
-            "--no-gui",
-            "--preset", tension_preset,
-            "--bars", str(n_bars_td),
-            "--output", f"{output_base}_tension.mid",
-        ]
-        steps.append({"name": "tension_designer", "script": script_td, "cmd": td_cmd})
-
     # midi_dna_unified — fragmentos cosechados como fuentes posicionales
     script_dna = _find_script("midi_dna_unified.py")
     if script_dna:
@@ -2302,6 +2333,26 @@ def execute_pipeline(plan: dict, output_base: str,
                 cmd += [flag, str(val)]
         cmd += ["--export-fingerprint", "--output", midi_out]
         steps.append({"name": "midi_dna_unified", "script": script_dna, "cmd": cmd})
+
+    # tension_designer — necesita MIDI fuente + --preset (no --load sin midi)
+    # Si hay ref_midi, se pasa también como fuente de análisis tímbrico
+    script_td = _find_script("tension_designer.py")
+    if script_td:
+        arc_val = sanitize_arc(pp.get("narrator", {}).get("arc", "hero"))
+        tension_preset = ARC_TO_TENSION_PRESET.get(arc_val, "arch")
+        n_bars_td = pp.get("narrator", {}).get("bars", 32)
+        td_cmd = [sys.executable, script_td, midi_out]
+        if ref_midi and Path(ref_midi).exists():
+            td_cmd.append(ref_midi)
+        td_cmd += [
+            "--no-gui",
+            "--preset", tension_preset,
+            "--bars", str(n_bars_td),
+            "--key", str(pp.get("midi_dna_unified", {}).get("--key", "C major")),
+            "--tempo", str(pp.get("narrator", {}).get("tempo", 120)),
+            "--output", f"{output_base}_tension.mid",
+        ]
+        steps.append({"name": "tension_designer", "script": script_td, "cmd": td_cmd})
 
     # reharmonizer — --strategy acepta múltiples valores; no tiene --versions
     script_rh = _find_script("reharmonizer.py")
@@ -2329,7 +2380,8 @@ def execute_pipeline(plan: dict, output_base: str,
         orch_template = sanitize_orchestrator_template(orch.get("--template", "chamber"))
         orch_out = f"{output_base}_orquestado.mid"
         cmd = [
-            sys.executable, script_orch, midi_out,
+            sys.executable, script_orch,
+            f"{output_base}_tension.mid" if script_td else midi_out,
             "--template", orch_template,
             "--auto-fp",
             "--output", orch_out,

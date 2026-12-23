@@ -2,13 +2,16 @@
 r"""
 chord_progression_generator.py — Chord Progression Generator: intención
 musical → progresión de acordes fundamentada
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
 Genera progresiones de acordes desde cero a partir de:
-  · Descripción libre en lenguaje natural ("melancólico y tenso")
+  · Descripción libre en lenguaje natural ("melancólico y tenso"), interpretada
+    por intent_core.py (español/inglés, vocabulario cerrado; avisa de lo que no
+    entiende y con --strict falla)
+      python chord_progression_generator.py "marcha fúnebre solemne" --strict
   · Parámetros directos (tonalidad, modo, estilo, complejidad)
   · Plan de theorist.py (.theorist.json)
   · Curvas de tensión de tension_designer.py (.curves.json)
@@ -166,6 +169,7 @@ from pathlib import Path
 from copy import deepcopy
 
 import numpy as np
+import intent_core
 
 try:
     import mido
@@ -450,68 +454,6 @@ MODE_TO_PATTERN_FAMILY = {
 }
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# MAPA SEMÁNTICO: palabras clave → parámetros
-# ═══════════════════════════════════════════════════════════════════════════════
-
-SEMANTIC_MAP = {
-    # Modo
-    'oscuro':       {'mode': 'minor', 'complexity': +0.1},
-    'oscuridad':    {'mode': 'minor', 'complexity': +0.1},
-    'sombrio':      {'mode': 'minor', 'complexity': +0.1},
-    'sombrío':      {'mode': 'minor', 'complexity': +0.1},
-    'triste':       {'mode': 'minor'},
-    'tristeza':     {'mode': 'minor'},
-    'melancolia':   {'mode': 'minor', 'style': 'romantic'},
-    'melancolico':  {'mode': 'minor', 'style': 'romantic'},
-    'melancólico':  {'mode': 'minor', 'style': 'romantic'},
-    'lugubre':      {'mode': 'minor', 'complexity': +0.2},
-    'lúgubre':      {'mode': 'minor', 'complexity': +0.2},
-    'alegre':       {'mode': 'major'},
-    'alegria':      {'mode': 'major'},
-    'luminoso':     {'mode': 'major', 'style': 'diatonic'},
-    'esperanza':    {'mode': 'major', 'style': 'romantic'},
-    'esperanzador': {'mode': 'major', 'style': 'romantic'},
-    'misterioso':   {'mode': 'dorian', 'style': 'modal', 'complexity': +0.2},
-    'misterio':     {'mode': 'dorian', 'style': 'modal', 'complexity': +0.2},
-    'ambiguo':      {'mode': 'dorian', 'style': 'modal'},
-    'epico':        {'mode': 'minor', 'style': 'romantic', 'complexity': +0.15},
-    'épico':        {'mode': 'minor', 'style': 'romantic', 'complexity': +0.15},
-    'heroico':      {'mode': 'major', 'style': 'romantic'},
-    'intimo':       {'complexity': -0.2, 'style': 'diatonic'},
-    'íntimo':       {'complexity': -0.2, 'style': 'diatonic'},
-    'agresivo':     {'mode': 'minor', 'complexity': +0.2, 'style': 'baroque'},
-    'tranquilo':    {'complexity': -0.15, 'tension_profile': 'neutral'},
-    'tenso':        {'complexity': +0.2, 'tension_profile': 'crescendo'},
-    'tension':      {'complexity': +0.2, 'tension_profile': 'crescendo'},
-    'urgente':      {'complexity': +0.15, 'tension_profile': 'late_climax'},
-    'urgencia':     {'complexity': +0.15, 'tension_profile': 'late_climax'},
-    'nostalgico':   {'mode': 'minor', 'style': 'romantic'},
-    'nostálgico':   {'mode': 'minor', 'style': 'romantic'},
-    'nostalgia':    {'mode': 'minor', 'style': 'romantic'},
-    'oriental':     {'mode': 'phrygian_dominant', 'style': 'flamenco'},
-    'espanol':      {'mode': 'phrygian', 'style': 'flamenco'},
-    'español':      {'mode': 'phrygian', 'style': 'flamenco'},
-    'flamenco':     {'mode': 'phrygian_dominant', 'style': 'flamenco'},
-    # Estilos
-    'jazz':         {'style': 'jazz', 'complexity': +0.3},
-    'barroco':      {'style': 'baroque'},
-    'clásico':      {'style': 'baroque'},
-    'impresionista':{'style': 'impressionist'},
-    'modal':        {'style': 'modal'},
-    'pop':          {'style': 'pop', 'complexity': -0.2},
-    # Complejidad
-    'simple':       {'complexity': -0.3},
-    'complejo':     {'complexity': +0.3},
-    'elaborado':    {'complexity': +0.2},
-    'sofisticado':  {'complexity': +0.25},
-    # Tensión
-    'ascendente':   {'tension_profile': 'crescendo'},
-    'descendente':  {'tension_profile': 'decrescendo'},
-    'clímax':       {'tension_profile': 'late_climax'},
-    'circular':     {'tension_profile': 'wave'},
-}
-
-# ═══════════════════════════════════════════════════════════════════════════════
 # RESOLUCIÓN DE NUMERALES ROMANOS → ACORDES CONCRETOS
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -582,7 +524,31 @@ def _ensure_parent(path):
     return path
 
 
-def resolve_numeral(numeral: str, tonic_pc: int, complexity: float = 0.5) -> tuple[str, list[int]]:
+# Grados III, VI y VII SIN alteración se leen sobre la escala del modo (misma
+# convención que chord_table.py): en Do menor, III = Mi♭, VI = La♭, VII = Si♭.
+_MODE_DEGREES = {
+    'minor':             {'III': 3, 'VI': 8, 'VII': 10},
+    'harmonic_minor':    {'III': 3, 'VI': 8, 'VII': 10},
+    'melodic_minor':     {'III': 3, 'VI': 8, 'VII': 10},
+    'dorian':            {'III': 3, 'VI': 9, 'VII': 10},
+    'phrygian':          {'III': 3, 'VI': 8, 'VII': 10},
+    'locrian':           {'III': 3, 'VI': 8, 'VII': 10},
+    'phrygian_dominant': {'III': 4, 'VI': 8, 'VII': 10},
+    'mixolydian':        {'III': 4, 'VI': 9, 'VII': 10},
+}
+
+
+def _mode_interval(numeral: str, mode: str, default: int) -> int:
+    degrees = _MODE_DEGREES.get(mode, {})
+    if numeral.startswith('V/'):                      # dominante secundaria
+        target = numeral[2:]
+        base = target.rstrip('7')
+        return (degrees[base] + 7) % 12 if base in degrees else default
+    return degrees.get(numeral.rstrip('7'), default)
+
+
+def resolve_numeral(numeral: str, tonic_pc: int, complexity: float = 0.5,
+                    mode: str = 'major') -> tuple[str, list[int]]:
     """
     Convierte un numeral romano en (nombre_acorde, [pitch_classes]).
     complexity 0-1 decide si añadir extensiones (7ª, 9ª).
@@ -593,6 +559,7 @@ def resolve_numeral(numeral: str, tonic_pc: int, complexity: float = 0.5) -> tup
         entry = NUMERAL_TO_INTERVAL.get(numeral.lstrip('b'), (0, ''))
 
     interval, quality = entry
+    interval = _mode_interval(numeral, mode, interval)
     root_pc = (tonic_pc + interval) % 12
 
     # Añadir extensiones según complejidad
@@ -600,7 +567,8 @@ def resolve_numeral(numeral: str, tonic_pc: int, complexity: float = 0.5) -> tup
     # para evitar extensiones fuera de escala en modo menor
     diatonic_major_numerals = {'I', 'IV', 'V', 'II', 'III', 'VI', 'VII'}
     if complexity > 0.6 and quality == '' and numeral in diatonic_major_numerals:
-        quality = 'M7'
+        # El VII rebajado al modo (Si♭ en Do menor) es diatónico con 7ª menor
+        quality = '7' if (numeral == 'VII' and interval == 10) else 'M7'
     elif complexity > 0.6 and quality == 'm':
         quality = 'm7'
     elif complexity > 0.75 and quality == '7':
@@ -649,22 +617,22 @@ def _normalize(s: str) -> str:
 
 def parse_intent(description: str, defaults: dict) -> dict:
     """
-    Extrae parámetros musicales de una descripción en lenguaje natural.
-    Aplica el SEMANTIC_MAP de forma aditiva. Ignora acentos.
+    Traduce la descripción con intent_core (vocabulario compartido de la suite)
+    y deja en params['intent'] lo entendido, para poder avisar de lo que no.
     """
     params = deepcopy(defaults)
-    desc_norm = _normalize(description)
-
-    for keyword, deltas in SEMANTIC_MAP.items():
-        if _normalize(keyword) in desc_norm:
-            for k, v in deltas.items():
-                if isinstance(v, str):
-                    params[k] = v          # override directo
-                elif isinstance(v, (int, float)):
-                    if k not in params or not isinstance(params[k], (int, float)):
-                        params[k] = 0.5
-                    params[k] = float(np.clip(params[k] + v, 0.0, 1.0))
-
+    it = intent_core.interpret(description)
+    params['intent'] = it
+    if it['mode'] in MODES:
+        params['mode'] = it['mode']
+    if it['style'] in PATTERNS:
+        params['style'] = it['style']
+    if it['tension']:
+        params['tension_profile'] = it['tension']
+    if it['tempo']:
+        params['tempo'] = float(it['tempo'])
+    if it['complexity']:
+        params['complexity'] = float(np.clip(params['complexity'] + it['complexity'], 0.0, 1.0))
     return params
 
 
@@ -748,7 +716,8 @@ def select_best_patterns(pool: list, tension_curve: list, n_bars: int,
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def build_progression(pattern: list, tonic_pc: int, n_bars: int,
-                      beats_per_bar: int, complexity: float) -> list:
+                      beats_per_bar: int, complexity: float,
+                      mode: str = 'major') -> list:
     """
     Expande un patrón de numerales a una lista de acordes concretos.
     Devuelve lista de dicts:
@@ -775,7 +744,7 @@ def build_progression(pattern: list, tonic_pc: int, n_bars: int,
         if current_beat >= total_beats:
             break
         dur = min(dur, total_beats - current_beat)
-        chord_name, pitches = resolve_numeral(numeral, tonic_pc, complexity)
+        chord_name, pitches = resolve_numeral(numeral, tonic_pc, complexity, mode)
         bar = int(current_beat // beats_per_bar)
         beat_in_bar = current_beat % beats_per_bar
         result.append({
@@ -1064,8 +1033,10 @@ def main():
                         help='Número de compases (default: 16)')
     parser.add_argument('--beats', type=float, default=4,
                         help='Pulsos por compás (default: 4)')
-    parser.add_argument('--tempo', type=float, default=120.0,
-                        help='Tempo en BPM (default: 120)')
+    parser.add_argument('--tempo', type=float, default=None,
+                        help='Tempo en BPM (default: según la intención; si no, 120)')
+    parser.add_argument('--strict', action='store_true',
+                        help='Falla si la descripción no se entiende (en vez de usar valores por defecto)')
     parser.add_argument('--complexity', type=float, default=0.5,
                         help='Complejidad armónica 0-1 (default: 0.5)')
     parser.add_argument('--tension-profile', type=str, default='arch',
@@ -1117,7 +1088,7 @@ def main():
         'complexity':      args.complexity,
         'n_bars':          args.bars,
         'beats_per_bar':   args.beats,
-        'tempo':           args.tempo,
+        'tempo':           args.tempo or 120.0,
         'tension_profile': args.tension_profile,
         'tension_curve':   [],
     }
@@ -1184,6 +1155,12 @@ def main():
         if args.verbose:
             print(f"\n[semántica] Analizando: \"{args.description}\"")
         params = parse_intent(args.description, params)
+        it = params['intent']
+        aviso = intent_core.warning_for(it)
+        if aviso:
+            print(aviso, file=sys.stderr)
+        if args.strict and not it['recognized']:
+            sys.exit(2)
         if args.verbose:
             print(f"  → modo: {params['mode']}, estilo: {params['style']}, "
                   f"complejidad: {params['complexity']:.2f}, "
@@ -1198,6 +1175,7 @@ def main():
         else:
             params['tonic'] = k
     if _cli_mode:  params['mode']  = _cli_mode
+    if args.tempo: params['tempo'] = args.tempo
     if _cli_style and _cli_style != 'auto': params['style'] = _cli_style
 
     # ── 4. RESOLVER TÓNICA ────────────────────────────────────────────────────
@@ -1261,7 +1239,7 @@ def main():
     for score, pattern in best:
         progression = build_progression(
             pattern, tonic_pc, params['n_bars'],
-            params.get('beats_per_bar', 4), params['complexity']
+            params.get('beats_per_bar', 4), params['complexity'], params['mode']
         )
         candidates_full.append((score, pattern, progression))
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 mutator.py — Mutator: mutación semántica de MIDIs guiada por lenguaje natural
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -14,7 +14,12 @@ FLUJO:
 [1] Lee el MIDI fuente y su fingerprint (estado actual)
 [2] Parsea la instrucción: diccionario semántico + LLM (fallback/enriquece)
 [3] Resuelve deltas relativos sobre el estado actual
-[4] Aplica parámetros llamando a variation_engine / morpher / tension
+[4] Aplica los parámetros EDITANDO las notas del original (--engine direct,
+    default: modo/tónica, tempo, dinámica, registro, swing, aclarado de
+    densidad y --scope). Lo que exige material nuevo se avisa; con
+    --engine dna se regenera con midi_dna_unified. Necesita mu_core.py.
+      python mutator.py obra.mid "más oscuro" --scope 8:16
+      python mutator.py obra.mid "más urgente" --engine dna
 [5] Verifica con mscz2vec que el resultado se movió en la dirección pedida
 [6] Guarda historial de mutaciones (árbol, revertible)
 
@@ -138,6 +143,8 @@ from datetime import datetime
 from collections import defaultdict
 
 import numpy as np
+import mido
+import mu_core
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  CONSTANTES Y CONFIGURACIÓN
@@ -726,6 +733,11 @@ def read_midi_state(midi_path: str, verbose: bool = False) -> dict:
                 if msg.type == "note_on" and msg.velocity > 0:
                     notes.append(msg.note)
         state["tempo_bpm"] = round(60_000_000 / tempo, 1)
+        state["key_tonic"], state["key_mode"] = _detect_source_key(mid)
+        num, den = next(((m.numerator, m.denominator) for t in mid.tracks for m in t
+                         if m.type == "time_signature"), (4, 4))
+        length = max(sum(m.time for m in t) for t in mid.tracks)
+        state["n_bars"] = max(1, int(np.ceil(length / (mid.ticks_per_beat * 4 * num / den))))
         if notes:
             mean_note = np.mean(notes)
             if mean_note < 52:
@@ -1118,8 +1130,11 @@ def resolve_key(current_tonic: str, current_mode: str,
     current_darkness = MODE_DARKNESS.get(current_mode, 0.5)
     new_darkness = np.clip(current_darkness + mode_delta, 0.0, 1.0)
     # Encontrar el modo más cercano al nuevo valor de oscuridad
-    new_mode = min(MODE_DARKNESS_SORTED,
-                   key=lambda x: abs(x[1] - new_darkness))[0]
+    if mode_delta == 0:
+        new_mode = current_mode
+    else:
+        new_mode = min((x for x in MODE_DARKNESS_SORTED if x[0] != "locrian"),
+                       key=lambda x: abs(x[1] - new_darkness))[0]
 
     # ── Tónica ────────────────────────────────────────────────────────────────
     if tonic_delta != 0:
@@ -1400,10 +1415,8 @@ def _run_midi_dna(resolved: dict, source_midi: str,
     if script_td:
         return _run_via_tension_designer(resolved, source_midi, state, verbose, script_td)
 
-    # Fallback: transformaciones directas con mido
-    print("  [warn] midi_dna_unified.py y tension_designer.py no encontrados.")
-    print("         Aplicando transformaciones básicas con mido.")
-    return _apply_mido_transforms(resolved, source_midi, state, verbose)
+    print("  [ERROR] --engine dna requiere midi_dna_unified.py o tension_designer.py")
+    return False
 
 
 def _run_via_midi_dna_direct(resolved: dict, source_midi: str,
@@ -1423,7 +1436,10 @@ def _run_via_midi_dna_direct(resolved: dict, source_midi: str,
     ]
 
     if resolved["key_changed"]:
-        cmd += ["--key", resolved["new_tonic"]]
+        # tónica Y modo: solo la tónica hacía que "más oscuro" saliera en mayor
+        mode = {"harmonic_minor": "minor", "melodic_minor": "minor"}.get(
+            resolved["new_mode"], resolved["new_mode"])
+        cmd += ["--key", f"{resolved['new_tonic']} {mode}"]
 
     if resolved["tempo_changed"]:
         cmd += ["--tempo", str(int(resolved["new_tempo"]))]
@@ -1498,80 +1514,209 @@ def _run_via_tension_designer(resolved: dict, source_midi: str,
         Path(curves_file).unlink(missing_ok=True)
 
 
-def _apply_mido_transforms(resolved: dict, source_midi: str,
-                            state: dict, verbose: bool) -> bool:
+_MODE_STEPS = {
+    "major": (0, 2, 4, 5, 7, 9, 11), "lydian": (0, 2, 4, 6, 7, 9, 11),
+    "mixolydian": (0, 2, 4, 5, 7, 9, 10), "dorian": (0, 2, 3, 5, 7, 9, 10),
+    "minor": (0, 2, 3, 5, 7, 8, 10), "harmonic_minor": (0, 2, 3, 5, 7, 8, 11),
+    "melodic_minor": (0, 2, 3, 5, 7, 9, 11), "phrygian": (0, 1, 3, 5, 7, 8, 10),
+    "locrian": (0, 1, 3, 5, 6, 8, 10),
+}
+
+
+def _remap_pitch(pitch: int, tonic_pc: int, old_mode: str, new_mode: str,
+                 transpose: int) -> int:
+    """Mantiene el GRADO de cada nota al cambiar de modo; las cromáticas no se tocan."""
+    old = _MODE_STEPS.get(old_mode, _MODE_STEPS["major"])
+    new = _MODE_STEPS.get(new_mode, old)
+    degree = (pitch - tonic_pc) % 12
+    if degree in old:
+        pitch += new[old.index(degree)] - degree
+    return max(0, min(127, pitch + transpose))
+
+
+def _apply_direct(resolved: dict, params: dict, source_midi: str, state: dict,
+                  scope: tuple, verbose: bool = False) -> tuple[bool, list, list]:
     """
-    Transformaciones básicas directamente sobre el MIDI con mido.
-    Fallback cuando no hay midi_dna_unified disponible.
+    Edita las notas del MIDI ORIGINAL: conserva pistas, ritmo, forma y número de
+    compases. Devuelve (éxito, cambios aplicados, cambios que no sabe aplicar).
     """
-    try:
-        import mido
-        from mido import MidiFile, MidiTrack, Message, MetaMessage
-    except ImportError:
-        print("  [ERROR] mido no disponible")
-        return False
+    mid = mido.MidiFile(source_midi)
+    tpb = mid.ticks_per_beat
+    num, den = next(((m.numerator, m.denominator) for t in mid.tracks for m in t
+                     if m.type == "time_signature"), (4, 4))
+    bar_ticks = tpb * 4 * num // den
+    start, end = scope
+    lo = 0 if start is None else start * bar_ticks
+    hi = float("inf") if end is None else end * bar_ticks
 
-    output = resolved["output_path"]
+    tonic_pc = _PC[state["key_tonic"].replace("-", "b")]     # music21 escribe "E-"
+    old_mode, new_mode = state["key_mode"], resolved["new_mode"]
+    transpose = (_PC[resolved["new_tonic"].replace("-", "b")] - tonic_pc + 6) % 12 - 6
+    vel_shift = params.get("velocity_mean_delta", 0.0) * 40 + params.get("tension_delta", 0.0) * 15
+    vel_spread = 1.0 + params.get("velocity_var_delta", 0.0)
+    reg = params.get("register_delta", 0.0)
+    octave = (12 if reg > 0 else -12) if abs(reg) >= 0.25 else 0
+    swing = params.get("swing_delta", 0.0)
+    thin = max(0.0, -params.get("density_delta", 0.0))
+    shape = params.get("tension_shape")
 
-    try:
-        mid = MidiFile(source_midi)
-        new_mid = MidiFile(ticks_per_beat=mid.ticks_per_beat)
+    tracks, velocities = [], []
+    for track in mid.tracks:
+        t, events = 0, []
+        for msg in track:
+            t += msg.time
+            events.append([t, msg])
+            if msg.type == "note_on" and msg.velocity > 0 and msg.channel != 9:
+                velocities.append(msg.velocity)
+        tracks.append(events)
+    if not velocities:
+        return False, [], ["el MIDI no tiene notas afinadas"]
+    mean_vel = sum(velocities) / len(velocities)
+    total = max((e[0] for ev in tracks for e in ev), default=1) or 1
+    curve = None
+    if shape:
+        curve = _build_tension_shape(shape, max(2, int(np.ceil(total / bar_ticks))))
 
-        # Calcular factor de transpopición si hay cambio de tonalidad
-        # (simplificado: semitono según relación de tonalidades)
-        semitone_shift = 0
-        if resolved["key_changed"]:
-            old_tonic = state["key_tonic"]
-            new_tonic = resolved["new_tonic"]
-            try:
-                old_idx = TONICS.index(old_tonic) if old_tonic in TONICS else 0
-                new_idx = TONICS.index(new_tonic) if new_tonic in TONICS else 0
-                semitone_shift = new_idx - old_idx
-                if semitone_shift > 6:
-                    semitone_shift -= 12
-                elif semitone_shift < -6:
-                    semitone_shift += 12
-            except Exception:
-                semitone_shift = 0
+    removed = 0
+    for events in tracks:
+        open_notes, notes = {}, []
+        for i, (t, msg) in enumerate(events):
+            if msg.type == "note_on" and msg.velocity > 0:
+                open_notes.setdefault((msg.channel, msg.note), []).append(i)
+            elif msg.type in ("note_off", "note_on"):
+                stack = open_notes.get((msg.channel, msg.note))
+                if stack:
+                    notes.append((stack.pop(0), i))
+        # Aclarado de densidad: solo ataques fuera del pulso, repartidos
+        acc, drop = 0.0, set()
+        for on, off in sorted(notes):
+            t = events[on][0]
+            if thin and lo <= t < hi and t % tpb:
+                acc += min(1.0, thin * 2)
+                if acc >= 1.0:
+                    acc -= 1.0
+                    drop.update((on, off))
+                    removed += 1
+        for on, off in notes:
+            t, msg = events[on]
+            if on in drop or not lo <= t < hi:
+                continue
+            vel = mean_vel + (msg.velocity - mean_vel) * vel_spread + vel_shift
+            if curve is not None:
+                vel += (curve[min(len(curve) - 1, t // bar_ticks)] - 0.5) * 40
+            note = msg.note
+            if msg.channel != 9:
+                note = _remap_pitch(note, tonic_pc, old_mode, new_mode, transpose)
+                if 0 <= note + octave <= 127:
+                    note += octave
+            events[on][1] = msg.copy(note=note, velocity=int(max(1, min(127, round(vel)))))
+            events[off][1] = events[off][1].copy(note=note)
+            if swing > 0.05 and t % tpb == tpb // 2:
+                shift = int(tpb * min(swing, 0.5) / 3)
+                events[on][0] += min(shift, max(0, events[off][0] - t - 1))
+        if drop:
+            events[:] = [e for i, e in enumerate(events) if i not in drop]
 
-        # Factor de tempo
-        tempo_factor = resolved["new_tempo"] / max(state["tempo_bpm"], 1.0)
+    if resolved["tempo_changed"]:
+        factor = resolved["new_tempo"] / max(state["tempo_bpm"], 1.0)
+        conductor = tracks[0]
+        current = [(t, m.tempo) for t, m in sorted(
+            ((e[0], e[1]) for ev in tracks for e in ev if e[1].type == "set_tempo"),
+            key=lambda x: x[0])] or [(0, 500000)]
+        for events in tracks:
+            events[:] = [e for e in events if e[1].type != "set_tempo"]
 
-        # Cambio de velocidades (dinámica)
-        vel_mean_delta = resolved.get("velocity_mean_delta", 0.0) if hasattr(resolved, "get") else 0.0
-        # Buscamos en params originales — pasamos por resolved solo si lo llevamos
-        vel_delta_mult = 1.0 + vel_mean_delta * 0.3
+        def tempo_at(tick):
+            return next((tp for t, tp in reversed(current) if t <= tick), current[0][1])
 
-        for track in mid.tracks:
-            new_track = MidiTrack()
-            for msg in track:
-                if msg.is_meta:
-                    if msg.type == "set_tempo" and resolved["tempo_changed"]:
-                        new_tempo = int(msg.tempo / tempo_factor)
-                        new_track.append(MetaMessage("set_tempo", tempo=new_tempo, time=msg.time))
-                    else:
-                        new_track.append(msg.copy())
-                elif msg.type in ("note_on", "note_off"):
-                    new_note = msg.note + semitone_shift
-                    new_note = max(0, min(127, new_note))
-                    if msg.type == "note_on" and msg.velocity > 0:
-                        new_vel = int(msg.velocity * vel_delta_mult)
-                        new_vel = max(1, min(127, new_vel))
-                    else:
-                        # note_off y note_on con velocity 0 (= note_off) conservan su
-                        # velocity: forzarla a ≥1 convertía los cierres en re-ataques.
-                        new_vel = msg.velocity
-                    new_track.append(msg.copy(note=new_note, velocity=new_vel))
-                else:
-                    new_track.append(msg.copy())
-            new_mid.tracks.append(new_track)
+        points = {t for t, _ in current} | {lo, 0}
+        if hi != float("inf"):
+            points.add(hi)
+        for t in sorted(points):
+            tp = tempo_at(t)
+            if lo <= t < hi:
+                tp = int(tp / factor)
+            conductor.append([t, mido.MetaMessage("set_tempo", tempo=tp)])
 
-        new_mid.save(_ensure_parent(output))
-        return True
+    mode_changed = new_mode != old_mode or transpose != 0
+    if mode_changed and start is None:
+        parent = {"major": 0, "lydian": -5, "mixolydian": -7, "dorian": -2,
+                  "phrygian": -4, "locrian": -11}.get(new_mode)
+        tonic = _PC[resolved["new_tonic"].replace("-", "b")]
+        if new_mode in ("minor", "harmonic_minor", "melodic_minor"):
+            sig = _MINOR_SIGS[tonic]
+        else:
+            sig = _MAJOR_SIGS[(tonic + (parent or 0)) % 12]
+        for events in tracks:
+            for e in events:
+                if e[1].type == "key_signature":
+                    e[1] = e[1].copy(key=sig)
 
-    except Exception as e:
-        print(f"  [ERROR] Transformación mido: {e}")
-        return False
+    out = mido.MidiFile(type=mid.type, ticks_per_beat=tpb)
+    for events in tracks:
+        track, last = mido.MidiTrack(), 0
+        # end_of_track al final; a igual tick, los note_off antes que los note_on
+        order = lambda e: (e[1].type == "end_of_track", e[0],
+                           1 if e[1].type == "note_on" and e[1].velocity > 0 else 0)
+        for t, msg in sorted(events, key=order):
+            t = max(t, last)
+            track.append(msg.copy(time=int(t - last)))
+            last = t
+        out.tracks.append(track)
+    done, missing = [], []
+    if mode_changed:
+        done.append(f"tonalidad {state['key_tonic']} {old_mode} → {resolved['new_tonic']} {new_mode}")
+    if resolved["tempo_changed"]:
+        done.append(f"tempo {state['tempo_bpm']:.0f} → {resolved['new_tempo']:.0f} BPM")
+    if abs(vel_shift) >= 1 or abs(vel_spread - 1) > 0.05:
+        done.append(f"dinámica {vel_shift:+.0f}")
+    if curve is not None:
+        done.append(f"curva de dinámica '{shape}'")
+    if octave:
+        done.append(f"registro {octave:+d} semitonos")
+    if swing > 0.05:
+        done.append("swing")
+    if removed:
+        done.append(f"densidad: {removed} notas fuera de pulso eliminadas")
+    for key, label in (("density_delta", "añadir densidad"),
+                       ("ornament_density_delta", "ornamentación"),
+                       ("harmony_complexity_delta", "complejidad armónica")):
+        if params.get(key, 0.0) > 0.05:
+            missing.append(label)
+    if 0.05 < abs(reg) < 0.25:
+        missing.append("registro (cambio menor de una octava)")
+    if done:                                   # sin cambios no se escribe nada
+        out.save(_ensure_parent(resolved["output_path"]))
+    return bool(done), done, missing
+
+
+def _detect_source_key(mid) -> tuple[str, str]:
+    """Armadura si aporta información; si falta o es el 'C' por defecto, Krumhansl."""
+    sig = next((m.key for t in mid.tracks for m in t if m.type == "key_signature"), None)
+    if sig and sig != "C":
+        minor = sig.endswith("m")
+        return _SHARP_NAMES[_PC[sig.rstrip("m")]], "minor" if minor else "major"
+    notes, now = [], 0.0
+    open_notes: dict = {}
+    for msg in mido.merge_tracks(mid.tracks):
+        now += msg.time / mid.ticks_per_beat
+        if msg.type == "note_on" and msg.velocity > 0 and msg.channel != 9:
+            open_notes.setdefault((msg.channel, msg.note), []).append(now)
+        elif msg.type in ("note_on", "note_off") and open_notes.get((msg.channel, msg.note)):
+            t0 = open_notes[(msg.channel, msg.note)].pop(0)
+            notes.append(mu_core.Note(t0, max(1e-3, now - t0), msg.note))
+    if not notes:
+        return "C", "major"
+    pc, mode, _ = mu_core.detect_key(notes)
+    return _SHARP_NAMES[pc], mode
+
+
+_SHARP_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+_PC = {"C": 0, "B#": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4, "Fb": 4,
+       "F": 5, "E#": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8, "Ab": 8, "A": 9, "A#": 10,
+       "Bb": 10, "B": 11, "Cb": 11}
+_MAJOR_SIGS = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+_MINOR_SIGS = ["Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "Bbm", "Bm"]
 
 
 def _array_to_mt_spec(arr: np.ndarray, n_bars: int) -> str:
@@ -1837,19 +1982,21 @@ def run_single_mutation(source_midi: str, instruction: str,
         scope_start_bar, scope_end_bar,
         output_path, verbose=verbose
     )
-    print(f"  Cambios: {resolved['summary']}")
-
     # ── 8. Aplicar ────────────────────────────────────────────────────────────
-    print(f"  Generando {Path(output_path).name}...")
-    success = apply_mutation(resolved, source_midi, state, verbose=verbose)
-
-    if not success:
-        # Si el script no generó el archivo pero hay transformaciones básicas,
-        # intentar fallback directo con mido
-        if not Path(output_path).exists():
-            print("  [fallback] Intentando transformación básica con mido...")
-            resolved["velocity_mean_delta"] = all_params.get("velocity_mean_delta", 0.0)
-            success = _apply_mido_transforms(resolved, source_midi, state, verbose)
+    engine = getattr(args, "engine", "direct")
+    if engine == "direct" and not resolved["variation_type"]:
+        success, done, missing = _apply_direct(
+            resolved, all_params, source_midi, state,
+            (scope_start_bar, scope_end_bar), verbose=verbose)
+        if done:
+            print("  Aplicado: " + " | ".join(done))
+        if missing:
+            print("  [AVISO] No aplicado (requiere regenerar, --engine dna): " + ", ".join(missing))
+    else:
+        print(f"  Cambios pedidos: {resolved['summary']}")
+        print(f"  [AVISO] '{'variation_engine' if resolved['variation_type'] else 'midi_dna_unified'}' "
+              "genera material nuevo; no es una edición del original.")
+        success = apply_mutation(resolved, source_midi, state, verbose=verbose)
 
     if not success:
         print(f"  ✗ No se generó el archivo de salida.")
@@ -1991,6 +2138,9 @@ def main():
                         help="Directorio para archivos de salida")
 
     # LLM
+    parser.add_argument("--engine", choices=["direct", "dna"], default="direct",
+                        help="direct: edita las notas originales (default). "
+                             "dna: regenera con midi_dna_unified.py")
     parser.add_argument("--no-llm",       action="store_true",
                         help="Usar solo diccionario semántico, sin LLM")
     parser.add_argument("--llm-provider", default="anthropic",

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 runner.py — Runner: ejecutor de pipelines de composición
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -804,12 +804,6 @@ def execute_step(step: PipelineStep, timeout: int, verbose: bool,
             cmd.append("--no-gui")
         if "--auto-generate" not in cmd and "--preset" not in cmd:
             cmd += ["--preset", "arch"]
-        # Eliminar argumentos posicionales que sean ficheros inexistentes
-        # (evita que tension_designer falle buscando obra.mid si no se genero)
-        import os as _os2
-        cmd = [t for t in cmd
-               if t.startswith('-') or not t.endswith('.mid')
-               or _os2.path.exists(t)]
 
     logger.write(f"  CMD: {' '.join(str(t) for t in cmd)}", echo=False)
 

@@ -2,7 +2,7 @@
 r"""
 latentscore_composer.py — Latentscore Composer: síntesis procedimental de
 audio ambiente desde texto o config
-(versión 1.1).
+(versión 1.2).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -10,6 +10,8 @@ Fundamento
 Motor de síntesis 100% numpy/scipy, integrado directamente desde
 latentscore (github.com/beatsbyprabal/latentscore).
 Sin dependencias externas salvo: numpy  scipy  soundfile
+Necesita intent_core.py (solo stdlib) en la misma carpeta: interpreta modo,
+tempo y carácter del texto ("funeral march", "nana triste").
 
 ────────────────────────────────────────────────────────────────────────────
 Modos de uso
@@ -156,6 +158,7 @@ from types import MappingProxyType
 from typing import Any, Callable, TypeAlias, cast
 
 import numpy as np
+import intent_core
 from scipy.signal import butter, decimate, lfilter  # type: ignore[import]
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3560,15 +3563,42 @@ def find_concepts(text_norm: str, concept_terms: dict):
     return out
 
 
-def _config_desde_vibe(texto: str) -> MusicConfig:
-    """Texto -> MusicConfig por coincidencia léxica con presets.
+def _parche_desde_intencion(it: dict) -> dict:
+    """Traduce la intención neutra de intent_core a campos de MusicConfig.
+    Los ambientes (lluvia, noche…) no tocan nada: de eso se ocupan los presets."""
+    escenas = {"lluvia", "noche", "tormenta", "amanecer", "jazz", "ambient"}
+    if not it["recognized"] or set(it["concepts"]) <= escenas:
+        return {}
+    patch: dict = {}
+    mode = {"phrygian": "minor", "phrygian_dominant": "minor", "lydian": "major"}.get(it["mode"], it["mode"])
+    if mode:
+        patch["mode"] = mode
+    if it["tempo"]:
+        bpm = it["tempo"]
+        patch["tempo"] = ("very_slow" if bpm <= 60 else "slow" if bpm <= 80 else
+                          "medium" if bpm <= 110 else "fast" if bpm <= 132 else "very_fast")
+    v, a = it["valence"], it["arousal"]
+    if v <= -0.7:    patch["brightness"] = "very_dark"
+    elif v <= -0.3:  patch["brightness"] = "dark"
+    elif v >= 0.7:   patch["brightness"] = "very_bright"
+    elif v >= 0.3:   patch["brightness"] = "bright"
+    if a <= -0.4:
+        patch.update(motion="slow", rhythm="none", attack="soft")
+    elif a >= 0.6:
+        patch.update(motion="fast", rhythm="kit_medium")
+    return patch
 
-    Heurística offline (NO un modelo semántico). Normaliza acentos, admite
-    sinónimos ES/EN y puntúa por número de coincidencias. Si ninguna palabra
-    coincide, avisa por stderr y devuelve la configuración neutra por defecto
-    (antes elegía silenciosamente el primer preset, "lluvia", para cualquier
-    texto desconocido).
+
+def _config_desde_vibe(texto: str) -> MusicConfig:
+    """Texto -> MusicConfig: preset por coincidencia léxica + ajuste por intención.
+
+    El preset (si alguna palabra coincide) fija el timbre; intent_core.py añade
+    modo, tempo, brillo y movimiento ("marcha fúnebre" → menor, muy lento,
+    oscuro). No es un modelo semántico: si no se entiende nada, avisa por stderr
+    y devuelve la configuración neutra.
     """
+    it = intent_core.interpret(texto)
+    ajuste = _parche_desde_intencion(it)
     texto_n = _normalizar_texto(texto)
     terms = {kw: [_normalizar_texto(w) for w in _PRESET_SINONIMOS.get(kw, (kw,))]
              for kw in _PRESETS}
@@ -3582,13 +3612,16 @@ def _config_desde_vibe(texto: str) -> MusicConfig:
         if sc > mejor_score:
             mejor_score, mejor, mejor_kw = sc, _PRESETS[kw], kw
     cfg = MusicConfig()
+    if mejor is None and ajuste:
+        print(f"  Vibe → sin preset; ajuste por intención {it['concepts']}: {ajuste}", file=sys.stderr)
+        return cfg.apply_patch(ajuste)
     if mejor is None:
         print(f"  AVISO: ninguna palabra de {texto!r} coincide con los presets "
               f"offline ({', '.join(_PRESETS)}); se usa la configuración neutra. "
               f"Usa --config o un LLM para texto libre.", file=sys.stderr)
         return cfg
     print(f"  Vibe → preset {mejor_kw!r} ({mejor_score} coincidencia(s))", file=sys.stderr)
-    return cfg.apply_patch(mejor)
+    return cfg.apply_patch({**mejor, **ajuste})
 
 
 # ══════════════════════════════════════════════════════════════════════════════

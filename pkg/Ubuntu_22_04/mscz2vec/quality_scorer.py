@@ -2,7 +2,7 @@
 """
 quality_scorer.py — Quality Scorer: evaluación multidimensional de calidad
 musical para MIDIs
-(versión 1.4).
+(versión 1.5).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -68,6 +68,9 @@ OPCIONES PRINCIPALES:
   --scale [RAÍZ:]NOMBRE    Colección declarada (whole_tone, D:dorian…)
   --context JSON           Informe de theme_transformer (un fichero)
   --voices auto|satb|texture  Reglas de voces (auto: solo si declaradas)
+  --no-gate                No penaliza material casi estático (por defecto, si la
+                           voz superior repite una altura en >60 % de los ataques,
+                           la puntuación global se reduce hasta ×0.5)
   --compat                 Reproduce v1.2
   --corpus DIR            Directorio de MIDIs de referencia
   --mode eval|rank        Modo de operación (default: eval)
@@ -205,7 +208,7 @@ except ImportError:
 #  CONSTANTES Y CONFIGURACIÓN
 # ══════════════════════════════════════════════════════════════════════════════
 
-VERSION = "1.4"
+VERSION = "1.5"
 
 PITCH_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 
@@ -405,6 +408,7 @@ class EvalContext:
     arc_weight_mode: str = "dynamic"             # dynamic | static | off
     # ── v1.3 ──────────────────────────────────────────────────────────────
     compat:          bool = False                # True = comportamiento v1.2
+    gate:            bool = True        # puerta contra material degenerado
     roles:           Optional[Dict] = None       # {'track': {ti: rol}, 'channel': {ch: rol}}
     scale_name:      Optional[str] = None        # colección declarada (--scale/--context)
     scale_root:      Optional[int] = None        # tónica declarada (None = detectada)
@@ -2672,6 +2676,23 @@ _EVALUATORS = {
 }
 
 
+def _material_factor(tonal_notes: list) -> Tuple[float, float]:
+    """
+    Puerta contra material degenerado: las dimensiones miden corrección, y una
+    sola nota repetida es "correctísima". Si la voz superior repite una misma
+    altura en más del 60 % de sus ataques, penaliza de forma lineal (hasta ×0.5).
+    Devuelve (factor, cuota de la altura dominante).
+    """
+    top: Dict[int, int] = {}
+    for n in tonal_notes:
+        top[n[0]] = max(n[2], top.get(n[0], 0))
+    if len(top) < 8:                       # demasiado poco para juzgar
+        return 1.0, 0.0
+    values = list(top.values())
+    share = max(values.count(v) for v in set(values)) / len(values)
+    return 1.0 - 0.5 * min(1.0, max(0.0, share - 0.6) / 0.4), share
+
+
 def evaluate_midi(midi_path: str,
                   ctx: EvalContext,
                   weights: Dict[str, float],
@@ -2749,6 +2770,14 @@ def evaluate_midi(midi_path: str,
 
     # Score compuesto
     abs_score, eff_weights = composite_score(results, weights)
+    if ctx.gate and not ctx.compat:
+        factor, share = _material_factor(tonal_notes)
+        meta["material_factor"] = round(factor, 3)
+        if factor < 0.999:
+            abs_score *= factor
+            warning = (f"material casi estático: una sola altura en el {share:.0%} de los "
+                       f"ataques de la voz superior; puntuación ×{factor:.2f} (--no-gate lo desactiva)")
+            meta["role_warnings"].append(warning)
     label = absolute_label(abs_score)
 
     # Percentil: preferir el del CorpusEvaluator (más preciso, kNN real)
@@ -3558,6 +3587,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compat", action="store_true",
                    help="comportamiento de v1.2 (sin filtro de percusión, sin nombres, "
                         "SATB heurístico)")
+    p.add_argument("--no-gate", action="store_true",
+                   help="no penalizar material casi estático (drones, pedales agudos)")
     p.add_argument("--fast", action="store_true",
                    help="Modo rápido: omite cálculos pesados (music21).")
     p.add_argument("--arc-weight-mode",
@@ -3686,6 +3717,7 @@ def main():
         verbose          = args.verbose,
         arc_weight_mode  = args.arc_weight_mode,
         compat           = args.compat,
+        gate             = not args.no_gate,
         voices           = args.voices,
     )
     try:

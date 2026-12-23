@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 r"""
 openmusic.py — Openmusic: text-to-Music con QA-MDT (Quality-Aware MDT)
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
-  Genera música de alta calidad a partir de texto. Un único fichero
-  autocontenido: no depende de ningún otro script del proyecto.
+  Genera música a partir de texto. Es un FRONTAL de QA-MDT: no depende de otros
+  scripts de la suite, pero compose/train necesitan el repositorio QA-MDT en el
+  PYTHONPATH (las clases del modelo se importan de ahí) y su checkpoint.
+  El modelo genera fragmentos de duración fija; para --duration mayores se
+  generan varios INDEPENDIENTES y se unen con fundido cruzado (--crossfade):
+  comparten prompt, pero no hay continuidad temática entre ellos.
+    python openmusic.py compose --prompt "..." --ckpt m.ckpt --duration 30 --crossfade 1.0
 
   ARQUITECTURA (QA-MDT):
     VAE mel ─► Latent Diffusion (MDT/DiT 28L) ─► HiFi-GAN vocoder
@@ -234,6 +239,8 @@ import argparse
 import textwrap
 import shutil
 import re
+import math
+import tempfile
 import time
 import importlib
 from pathlib import Path
@@ -592,7 +599,8 @@ class _PromptDataset:
         waveform = torch.zeros(1, int(self.cfg.get("duration", 10.24) * self.sr))
         return {
             "text":        text,
-            "fname":       text[:40].replace(" ", "_"),
+            # único por segmento: con el mismo prompt se sobrescribían entre sí
+            "fname":       f"seg{idx:03d}_" + re.sub(r"[^\w-]+", "_", text)[:30],
             "waveform":    waveform.float(),
             "log_mel_spec": log_mel.float(),
             "stft":        torch.zeros(self.target_len, self.n_mel).float(),
@@ -668,7 +676,15 @@ def _load_model(ckpt_path: str, config: dict, verbose: bool = False):
         print(f"  [model] Cargando checkpoint: {ckpt_path}")
 
     ckpt = torch.load(ckpt_path, map_location="cpu")
-    model.load_state_dict(ckpt["state_dict"], strict=False)
+    res = model.load_state_dict(ckpt["state_dict"], strict=False)
+    total = len(model.state_dict())
+    if res.missing_keys or res.unexpected_keys:
+        print(f"  [aviso] checkpoint: faltan {len(res.missing_keys)} pesos de {total}, "
+              f"sobran {len(res.unexpected_keys)}")
+    # con muchos pesos sin cargar el modelo genera ruido sin dar ningún error
+    if len(res.missing_keys) > 0.05 * total:
+        print("  [error] El checkpoint no corresponde a esta config (más del 5 % sin cargar).")
+        sys.exit(1)
     model.eval()
     model = model.cuda()
 
@@ -677,6 +693,41 @@ def _load_model(ckpt_path: str, config: dict, verbose: bool = False):
         print(f"  [model] {n:.1f}M parámetros cargados en GPU")
 
     return model
+
+
+def _segment_wavs(folder: Path, n_segs: int) -> list:
+    """Los WAV de ESTA ejecución, en orden de segmento (uno por segmento)."""
+    wavs = list(folder.rglob("*.wav"))
+    found = []
+    for i in range(n_segs):
+        match = sorted((p for p in wavs if f"seg{i:03d}_" in p.name),
+                       key=lambda p: p.stat().st_mtime)
+        if not match:
+            break
+        found.append(match[-1])
+    if len(found) == n_segs:
+        return found
+    if len(wavs) == n_segs:          # el backend no usa 'fname': orden de escritura
+        return sorted(wavs, key=lambda p: p.stat().st_mtime_ns)
+    print(f"  [error] Se esperaban {n_segs} segmentos y hay {len(wavs)} WAV en {folder}")
+    sys.exit(1)
+
+
+def _join_segments(paths: list, out_path: Path, duration: float, crossfade: float):
+    """Concatena con fundido de igual potencia y recorta a la duración pedida."""
+    import numpy as np
+    import soundfile as sf
+    audio, sr = sf.read(str(paths[0]), always_2d=True)
+    for p in paths[1:]:
+        seg, sr2 = sf.read(str(p), always_2d=True)
+        if sr2 != sr:
+            print(f"  [error] Frecuencias de muestreo distintas: {sr} y {sr2}")
+            sys.exit(1)
+        n = min(int(crossfade * sr), len(audio), len(seg))
+        t = np.linspace(0, np.pi / 2, n)[:, None]
+        mix = audio[len(audio) - n:] * np.cos(t) + seg[:n] * np.sin(t)
+        audio = np.concatenate([audio[:len(audio) - n], np.clip(mix, -1, 1), seg[n:]])
+    sf.write(str(out_path), audio[:int(duration * sr)], sr)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -867,7 +918,9 @@ def cmd_compose(args):
 
     audio_cfg = _audio_cfg_from_config(config)
     seg_dur   = audio_cfg["duration"]
-    n_segs    = max(1, round(duration / seg_dur))
+    xfade     = max(0.0, min(args.crossfade, seg_dur / 2))
+    # redondeo hacia ARRIBA contando el solape de los fundidos
+    n_segs    = max(1, math.ceil((duration - xfade) / (seg_dur - xfade) - 1e-6))
     prompts   = [full_prompt] * n_segs
 
     # ── Cargar modelo ─────────────────────────────────────────────────────────
@@ -896,7 +949,8 @@ def cmd_compose(args):
         else Path(f"openmusic_{int(time.time())}.wav")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    log_dir = str(out_path.parent)
+    # carpeta nueva por ejecución: nunca se recoge un WAV antiguo o ajeno
+    log_dir = tempfile.mkdtemp(prefix=out_path.stem + "_segmentos_", dir=str(out_path.parent))
     model.set_log_dir(log_dir, "openmusic", "compose")
 
     print(f"  [2/3] Generando ({d_steps} pasos DDIM)...")
@@ -914,17 +968,10 @@ def cmd_compose(args):
 
     # ── Localizar el WAV generado ─────────────────────────────────────────────
     print("  [3/3] Guardando resultado...")
-    wavs = sorted(Path(log_dir).rglob("*.wav"),
-                  key=lambda p: p.stat().st_mtime, reverse=True)
-
-    if not wavs:
-        print(f"  [warn] No se encontró .wav en {log_dir}")
-    else:
-        if str(wavs[0]) != str(out_path):
-            shutil.copy(str(wavs[0]), str(out_path))
-        print(f"\n  ✓ Audio guardado en: {out_path}")
-        if n_cand > 1:
-            print(f"    Candidatos adicionales en: {log_dir}")
+    wavs = _segment_wavs(Path(log_dir), n_segs)
+    _join_segments(wavs, out_path, duration, xfade)
+    print(f"\n  ✓ Audio guardado en: {out_path}  ({len(wavs)} segmento(s))")
+    print(f"    Segmentos sin unir en: {log_dir}")
     print()
 
 
@@ -1280,6 +1327,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Guidance scale CFG (default: valor del config, típico 3.5)")
     p.add_argument("--ddim-steps",  type=int, default=None, metavar="N",
                    help="Pasos DDIM (default: valor del config, típico 200)")
+    p.add_argument("--crossfade", type=float, default=0.5, metavar="SEG",
+                   help="Fundido entre segmentos en segundos (default: 0.5)")
     p.add_argument("--n-candidates", type=int, default=None, metavar="N",
                    help="Candidatos generados; se guarda el mejor (default: 3)")
     p.add_argument("--seed",        type=int, default=0,
