@@ -24,8 +24,8 @@ Novedades de v4 respecto a v3 (son independientes de --no-transforms):
   - Detección y corrección del compás: si el perfil de acentos indica otro
     metro que el declarado (p. ej. un vals en 3/4 exportado como 4/4), se
     corrige. Desactivable con --no-meter-detect.
-  - Transposición automática a la tonalidad con menos teclas negras (se
-    conserva la tonalidad original con --no-transpose).
+  - Transposición opcional a la tonalidad con menos teclas negras (se
+    pide con --transpose; por defecto se conserva la original).
   - Protección de la melodía: greedy y rejilla no eliminan notas de la línea
     melódica (comportamiento v3 con --no-protect-melody; necesario si se piden
     grados muy bajos a toda costa).
@@ -100,7 +100,7 @@ Opciones
     --soften-stretch F         Separación entre ataques, factor (defecto 1.25).
   Preparación v4
     --no-meter-detect          No corregir el compás declarado en el MIDI.
-    --no-transpose             No transportar a la tonalidad con menos negras.
+    --transpose                Transportar a la tonalidad con menos negras.
     --no-protect-melody        Permitir eliminar notas de la melodía.
     --no-retexture             No regenerar la mano izquierda ni adelgazar la MD.
     --retexture-max-grade N    Grado máximo al que se retexturiza (defecto 6).
@@ -123,7 +123,7 @@ Ejemplos de uso
       --no-protect-melody --no-additive
 
   # Conservar tonalidad y compás originales:
-  python piano_simplifier.py obra.mid --target-grade 3 --no-transpose --no-meter-detect
+  python piano_simplifier.py obra.mid --target-grade 3 --transpose --no-meter-detect
 
   # Respetar la textura original (sin retexturizar) o retexturizar hasta el grado 4:
   python piano_simplifier.py obra.mid --target-grade 3 --no-retexture
@@ -168,7 +168,7 @@ midi file io=in ext=mid required
 --soften-leap int default=7  # [solo --soften-bars] salto maximo (semitonos) tras reduce_melodic_leaps dentro de los compases suavizados…
 --soften-stretch float default=1.25  # [solo --soften-bars] factor de separacion entre ataques consecutivos dentro de los compases suavizados…
 --no-meter-detect bool default=false  # [v4] no corregir el metro declarado en el MIDI aunque el perfil de acentos indique otro (p.ej. un vals en…
---no-transpose bool default=false  # [v4] no transportar automaticamente a la tonalidad con menos teclas negras (se conserva la tonalidad original)
+--no-transpose bool default=false  # sin efecto desde v5 (no transportar es el defecto)
 --no-protect-melody bool default=false  # [v4] permitir que greedy/rejilla eliminen notas de la linea melodica (comportamiento v3; necesario si se…
 --no-retexture bool default=false  # [v4] no regenerar la mano izquierda como patron de acompañamiento regular ni adelgazar la MD a la melodia
 --retexture-max-grade int default=6  # [v4] target-grade maximo al que se aplica el retexturizado (def. 6; por encima se respeta la textura original)
@@ -189,7 +189,7 @@ midi file io=in ext=mid required
 #   · normalize_melody_durations — limpia duraciones de MIDI 'de interpretacion'
 #   · formula de dificultad de 7 factores (añade teclas negras e irregularidad
 #     ritmica: sin ellas el optimizador no podia 'ver' estas ganancias)
-#  Flags para desactivar: --no-meter-detect --no-transpose --no-protect-melody
+#  Flags para desactivar: --no-meter-detect --no-protect-melody
 #  --no-retexture --retexture-max-grade N
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -3683,8 +3683,7 @@ def main():
                      help="[v4] no corregir el metro declarado en el MIDI aunque el perfil de "
                           "acentos indique otro (p.ej. un vals en 3/4 exportado como 4/4)")
     ap.add_argument("--no-transpose", action="store_true",
-                     help="[v4] no transportar automaticamente a la tonalidad con menos teclas "
-                          "negras (se conserva la tonalidad original)")
+                     help="sin efecto desde v5: no transportar ya es el defecto")
     ap.add_argument("--no-protect-melody", action="store_true",
                      help="[v4] permitir que greedy/rejilla eliminen notas de la linea melodica "
                           "(comportamiento v3; necesario si se piden grados muy bajos a toda costa)")

@@ -183,7 +183,7 @@ Opciones
     --no-roll                   Omitir piano roll (solo metadatos y tensión)
     --model-dir DIR             Modelo entrenado (requerido para loss_curve,
                                 etc.)
-    --midi FILE                 MIDI a analizar (para latent_projection)
+    --midi FILE                 Reservado para latent_projection (aún no implementado)
 
 ────────────────────────────────────────────────────────────────────────────
 Parámetros (spec)
@@ -257,7 +257,7 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --tension-curve bool  default=false  # Mostrar curvas de tensión completas
 --no-roll       bool  default=false  # Omitir piano roll (solo metadatos y tensión)
 --model-dir     dir   io=in  # Modelo entrenado (requerido para loss_curve, etc.)
---midi          file  io=in ext=mid  # MIDI a analizar (para latent_projection)
+--midi          file  io=in ext=mid  # Reservado para latent_projection (aún no implementado)
 @end
 
 ────────────────────────────────────────────────────────────────────────────
@@ -3303,7 +3303,8 @@ def cmd_inspect(args):
     # Subcomandos que necesitan modelo entrenado (stubs por ahora)
     for w in ('loss_curve', 'role_quality', 'latent_projection', 'tension_response'):
         if w in what:
-            print(f"[inspect {w}] No implementado aún (disponible tras train).")
+            print(f"[inspect {w}] No implementado aún"
+                  + (" (--midi se ignora)." if args.midi else "."))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3767,7 +3768,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument('--model-dir',     metavar='DIR',
         help='Modelo entrenado (requerido para loss_curve, etc.)')
     p_ins.add_argument('--midi',          metavar='FILE',
-        help='MIDI a analizar (para latent_projection)')
+        help='Reservado para latent_projection (aún no implementado)')
     p_ins.set_defaults(func=cmd_inspect,
                        npz_file=None, roles=None,
                        tension_curve=False, no_roll=False,

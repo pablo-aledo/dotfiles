@@ -37,13 +37,13 @@ def load_notes(path, melody_track=None):
         for msg in trk:
             t += msg.time
             if msg.type == 'note_on' and msg.velocity > 0:
-                on.setdefault((msg.channel, msg.note), []).append(t)
+                on.setdefault((msg.channel, msg.note), []).append((t, msg.velocity))
             elif msg.type in ('note_off',) or (msg.type == 'note_on' and msg.velocity == 0):
                 key = (msg.channel, msg.note)
                 if on.get(key):
-                    start = on[key].pop(0)
+                    start, vel = on[key].pop(0)
                     notes.append({'trk': ti, 'ch': msg.channel, 'pitch': msg.note,
-                                  'on': start, 'off': t, 'vel': msg.velocity})
+                                  'on': start, 'off': t, 'vel': vel})
     notes.sort(key=lambda n: (n['on'], n['pitch']))
     return mid, tpb, notes
 
@@ -190,7 +190,12 @@ def main():
     if not notes:
         print('No se encontraron notas.'); sys.exit(1)
     phrases = detect_phrases(notes, tpb, args.phrase_gap, args.phrase_length)
+    before = [[n['vel'] for n in ph] for ph in phrases]
     changed, report = breathe(midi, tpb, notes, phrases, args)
+    if args.verbose:
+        for i, (ph, old) in enumerate(zip(phrases, before), 1):
+            print(f"  frase {i}: " + ', '.join(
+                f"{n['pitch']}@{n['on']} vel {v}→{n['vel']}" for n, v in zip(ph, old)))
     out = rebuild(midi, notes, args, phrases)
     outpath = args.output or (args.midi.rsplit('.', 1)[0] + '_breath.mid')
     out.save(outpath)

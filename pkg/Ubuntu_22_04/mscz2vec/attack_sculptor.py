@@ -103,7 +103,7 @@ def main():
     ap.add_argument('--beats-per-bar', type=int, default=4)
     ap.add_argument('--tempo', type=float, default=80)
     ap.add_argument('--output', '-o', default=None)
-    ap.add_argument('--report', default=None)
+    ap.add_argument('--report', default=None, help='guardar un resumen en JSON')
     args=ap.parse_args()
 
     mid, tpb, notes = read_notes(args.midi)
@@ -151,6 +151,12 @@ def main():
     print(f'  Acompañam. : ' + (f'pista {args.track}' if args.track is not None else f'< {args.split}'))
     print(f'  Notas cambiadas: {changed}')
     print(f'  → {outpath}\n')
+    if args.report:
+        import json
+        with open(args.report, 'w', encoding='utf-8') as fh:
+            json.dump({'input': args.midi, 'output': outpath, 'mode': args.mode,
+                       'bars': sorted(bars), 'notes_changed': changed},
+                      fh, ensure_ascii=False, indent=2)
 
 if __name__=='__main__':
     main()

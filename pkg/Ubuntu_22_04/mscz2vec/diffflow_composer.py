@@ -2077,7 +2077,7 @@ def cmd_round_trip(args):
         notes = note_lists.get(key, [])
         if not notes:
             continue
-        rolls[role] = conv.notes_to_roll(notes, tpb_raw, total_bars)
+        rolls[role] = conv.notes_to_roll(notes, mid.ticks_per_beat, total_bars)  # el conversor espera ticks por PULSO
 
     cfg = {'roles': list(rolls.keys()), 'resolution': args.resolution,
            'pitch_lo': 0, 'pitch_hi': 127}

@@ -956,6 +956,12 @@ def cmd_compose(args):
     print(f"  [2/3] Generando ({d_steps} pasos DDIM)...")
     t1 = time.time()
 
+    import random
+    import numpy as np
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
     with torch.no_grad():
         model.generate_sample(
             loader,

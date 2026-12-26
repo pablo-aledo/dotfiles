@@ -650,20 +650,21 @@ class PianoRollConverter:
         self.resolution  = resolution
         self.window_bars = window_bars
 
-    def notes_to_roll(self, notes, tpb_raw, n_bars) -> 'np.ndarray':
+    def notes_to_roll(self, notes, ticks_bar, n_bars) -> 'np.ndarray':
+        """ticks_bar: ticks MIDI de UN compás (no de un pulso)."""
         if SEPARATE_REPEATS:
-            notes = separate_repeats(notes, tpb_raw * 4, self.resolution)
-        return self._notes_to_roll_raw(notes, tpb_raw, n_bars)
+            notes = separate_repeats(notes, ticks_bar, self.resolution)
+        return self._notes_to_roll_raw(notes, ticks_bar, n_bars)
 
-    def _notes_to_roll_raw(self, notes, tpb_raw, n_bars) -> 'np.ndarray':
+    def _notes_to_roll_raw(self, notes, ticks_bar, n_bars) -> 'np.ndarray':
         import numpy as np
         roll = np.zeros((n_bars, self.resolution, PITCH_CLASSES), dtype=np.float32)
-        ticks_per_internal = tpb_raw * 4 / self.resolution
+        ticks_per_internal = ticks_bar / self.resolution
         for (start, end, pitch, vel, _) in notes:
-            bar_s    = int(start / (tpb_raw * 4))
-            tick_s   = int((start % (tpb_raw * 4)) / ticks_per_internal)
-            bar_e    = int(end   / (tpb_raw * 4))
-            tick_e   = int((end   % (tpb_raw * 4)) / ticks_per_internal)
+            bar_s    = int(start / (ticks_bar))
+            tick_s   = int((start % (ticks_bar)) / ticks_per_internal)
+            bar_e    = int(end   / (ticks_bar))
+            tick_e   = int((end   % (ticks_bar)) / ticks_per_internal)
             if bar_s >= n_bars:
                 continue
             if bar_s == bar_e:
@@ -991,7 +992,7 @@ def _prepare_one_midi(args_tuple):
     meta = {
         'source': stem, 'resolution': resolution, 'window_bars': window_bars,
         'total_bars': total_bars, 'n_windows': min_windows,
-        'roles': roles_found, 'tpb_raw': tpb_raw,
+        'roles': roles_found, 'tpb_raw': tpb_raw, 'roll_grid': ROLL_GRID,
         'pitch_lo': pitch_lo if pitch_lo is not None else 0,
         'pitch_hi': pitch_hi if pitch_hi is not None else 127,
         'n_pitch':  n_pitch,
@@ -2007,6 +2008,33 @@ class Trainer:
 #  COMANDO: train
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _datos_rejilla_antigua(data_dir) -> bool:
+    """
+    True si los .npz de data_dir proceden del conversor antiguo, que tomaba como
+    un compás del roll cuatro compases reales: las notas quedaban todas en el
+    primer cuarto de cada pieza. Se reconoce por el contenido (sin marca
+    'roll_grid' y ventanas vacías a partir de total_bars // 4 + 1).
+    """
+    import numpy as np
+    malos = vistos = 0
+    for path in sorted(Path(data_dir).glob('*.npz'))[:50]:
+        data = np.load(str(path), allow_pickle=True)
+        meta = json.loads(str(data['meta_json'][0]))
+        total = meta.get('total_bars', 0)
+        first_empty = total // 4 + 1
+        rolls = [data[k] for k in data.files if k.startswith('roll_')]
+        if meta.get('roll_grid') == ROLL_GRID or total < 8 or not rolls:
+            continue
+        if first_empty >= rolls[0].shape[0]:
+            continue
+        vistos += 1
+        malos += not any(r[first_empty:].any() for r in rolls)
+    return vistos > 0 and malos >= 0.8 * vistos
+
+
+ROLL_GRID = 2   # 2 = un compás del roll es un compás real
+
+
 def cmd_train(args):
     import torch
     from torch.utils.data import DataLoader, random_split
@@ -2022,6 +2050,10 @@ def cmd_train(args):
         print(f"[train] Roles deshabilitados : {', '.join(sorted(disabled))}")
         print(f"[train] Roles activos        : {', '.join(active_roles)}")
 
+    if _datos_rejilla_antigua(data_dir):
+        raise SystemExit(
+            "[train] ERROR: estos .npz se generaron con el conversor antiguo, que\n"
+            "        comprimía el tiempo 4 veces. Vuelve a ejecutar 'prepare'.")
     print("[train] Cargando dataset ...")
     dataset    = MidiRollDataset(str(data_dir), roles=active_roles)
     n_val      = max(1, int(len(dataset) * 0.1))
@@ -2086,6 +2118,7 @@ def cmd_train(args):
         'pitch_lo':         pitch_lo,
         'pitch_hi':         pitch_hi,
         'diffusion_steps':  args.diffusion_steps,
+        'roll_grid':        ROLL_GRID,
         'model_version':    'v3_direct',
     }
     with open(model_dir / Trainer.CONFIG_NAME, 'w') as f:
@@ -2110,6 +2143,10 @@ def _load_model_and_config(model_dir: Path):
 
     with open(cfg_path) as f:
         cfg = json.load(f)
+    if cfg.get('roll_grid') != ROLL_GRID:
+        print("[aviso] Este modelo se entrenó con la rejilla antigua (tiempo "
+              "comprimido 4 veces). Vuelve a ejecutar 'prepare' y 'train'.",
+              file=sys.stderr)
 
     model = _build_full_model(
         latent_dim        = cfg.get('latent_dim', 128),

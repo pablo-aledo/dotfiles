@@ -376,7 +376,7 @@ def run_models(S: Streams, ltm: Optional[Models], order: int = 3) -> dict:
         cand_deg = np.array([(((rr - tonic) % 12) * NQ + qq) for rr in range(12) for qq in range(NQ)])
         dm = [stm["cmov"].dist(h_mov)]
         dd = [stm["cdeg"].dist(h_cd)]
-        if ltm is not None:
+        if ltm is not None and not ltm.stats.get("no_harmony"):
             dm.append(ltm.ltm["cmov"].dist(h_mov))
             dd.append(ltm.ltm["cdeg"].dist(h_cd))
         Pm = _combine(dm, 72) if len(dm) > 1 else dm[0]
@@ -390,7 +390,7 @@ def run_models(S: Streams, ltm: Optional[Models], order: int = 3) -> dict:
     return {"mel": ev, "harm": cev}
 
 
-def train_ltm(streams: Sequence[Streams], order: int) -> Models:
+def train_ltm(streams: Sequence[Streams], order: int, harmony: bool = True) -> Models:
     M = Models(order)
     bar_mel, bar_harm = [], []
     for S in streams:
@@ -406,7 +406,7 @@ def train_ltm(streams: Sequence[Streams], order: int) -> Models:
                 M.ltm[v].update(h[v], toks[v])
                 h[v].append(toks[v])
         hm, hd = [], []
-        for j in range(1, len(S.chords)):
+        for j in range(1, len(S.chords) if harmony else 0):
             (_, ps), (_, cs) = S.chords[j - 1], S.chords[j]
             tonic = kb[min(S.chord_bar[j], len(kb) - 1)]
             pr, r, q = ps // NQ, cs // NQ, cs % NQ
@@ -452,7 +452,8 @@ def to_level(raw_bits: np.ndarray, stats: Optional[dict]) -> np.ndarray:
 
 def combine_level(C: dict, stats: Optional[dict]) -> np.ndarray:
     mel, har = _fill(C["mel_ic"]), _fill(C["harm_ic"])
-    has_h = not np.all(np.isnan(C["harm_ic"]))
+    has_h = (not (stats or {}).get("no_harmony")
+             and not np.all(np.isnan(C["harm_ic"])))
     raw = 0.6 * mel + 0.4 * har if has_h else mel
     return to_level(raw, stats)
 
@@ -815,15 +816,16 @@ def cmd_train(a) -> int:
     if not streams:
         print("[ERROR] sin MIDIs utilizables", file=sys.stderr)
         return 1
-    M = train_ltm(streams, a.order)
+    M = train_ltm(streams, a.order, harmony=not a.no_harmony)
+    M.stats = {"no_harmony": bool(a.no_harmony)}
     for S in streams:
         R = run_models(S, M, a.order)
         C = bar_curves(R, S.L["meta"]["n_bars"])
         mel, har = _fill(C["mel_ic"]), _fill(C["harm_ic"])
-        has_h = not np.all(np.isnan(C["harm_ic"]))
+        has_h = not a.no_harmony and not np.all(np.isnan(C["harm_ic"]))
         bar_raw += list((0.6 * mel + 0.4 * har) if has_h else mel)
     arr = np.array(bar_raw)
-    M.stats = {"bar_raw_mean": float(arr.mean()), "bar_raw_std": float(arr.std()),
+    M.stats = {"no_harmony": bool(a.no_harmony), "bar_raw_mean": float(arr.mean()), "bar_raw_std": float(arr.std()),
                "pieces": len(streams), "bars": len(arr)}
     M.save(a.output)
     print(f"  {len(streams)} piezas · {len(arr)} compases · media {arr.mean():.2f} bits (σ {arr.std():.2f})")

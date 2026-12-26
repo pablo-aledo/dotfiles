@@ -2,7 +2,13 @@
 r"""
 cycle_gan_style_transfer.py — Transferencia de estilo bidireccional entre dos
 corpus MIDI con CycleGAN: backend simbólico (sin GPU) y backend neural (torch)
-(versión 3.1; la descripción del parser aún dice «v3.0»).
+(versión 4.0).
+
+v4.0 — backend simbólico: transform y cycle usan por defecto --engine notes, que
+aplica a las notas la diferencia entre los perfiles de los dos corpus (no es una
+red adversaria). Hay que reentrenar los modelos .pkl anteriores. --bars,
+--candidates, --no-percussion y --export-fingerprint solo actúan con --engine dna.
+analyze y style-corpus siguen usando el mapeo sobre centroides.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -222,6 +228,7 @@ input                file  io=in required
 --model              file  io=in
 --model-dir          dir   io=in
 --direction          enum  default=AtoB values=AtoB|BtoA
+--engine             enum  default=notes values=notes|dna  # Solo symbolic: notes transforma; dna regenera
 --intensity          float default=1.0 typical=0..1
 --output             file  io=out
 --bars               int   min=0 unit=compases
@@ -239,6 +246,7 @@ input           file  io=in required
 --model         file  io=in required
 --backend       enum  default=symbolic values=symbolic|neural
 --direction     enum  default=AtoB values=AtoB|BtoA
+--engine             enum  default=notes values=notes|dna  # Solo symbolic: notes transforma; dna regenera
 --intensity     float default=1.0 typical=0..1
 --output-ab     file  io=out
 --output-aba    file  io=out
@@ -2146,6 +2154,31 @@ def cmd_train(args):
         _cmd_train_symbolic(args)
 
 
+def _corpus_files(directory):
+    return sorted(glob.glob(os.path.join(directory, "*.mid")) +
+                  glob.glob(os.path.join(directory, "*.midi")))
+
+
+def _transfer_notes(model, input_path, output_path, direction, intensity):
+    """
+    Lleva las notas de input_path del dominio de origen al de destino según la
+    diferencia entre los perfiles de ambos corpus (motor de style_transfer).
+    Si los dos corpus tienen el mismo perfil, la salida no cambia.
+    """
+    from style_transfer import notes_transform, ne_save
+    if not hasattr(model, 'profile_a'):
+        sys.exit("ERROR: el modelo es anterior a v4 y no guarda los perfiles de notas.\n"
+                 "       Vuelve a ejecutar 'train' (o usa --engine dna).")
+    src, dst = ((model.profile_a, model.profile_b) if direction == 'AtoB'
+                else (model.profile_b, model.profile_a))
+    song, report = notes_transform(
+        input_path, src, dst, strength=intensity,
+        dims=('rhythm', 'harmony', 'emotion', 'texture', 'dynamics'))
+    ne_save(song, output_path)
+    for line in report:
+        print(f"  {line}")
+
+
 def _cmd_train_symbolic(args):
     active_roles, pitch_lo, pitch_hi, resolution = _parse_roll_args(args)
     pca_dim = getattr(args, 'pca_dim', 0)
@@ -2173,6 +2206,10 @@ def _cmd_train_symbolic(args):
     model.domain_a_name = os.path.basename(args.domain_a.rstrip('/'))
     model.domain_b_name = os.path.basename(args.domain_b.rstrip('/'))
     model.fit(feats_a, feats_b, iters=args.iters, verbose=args.verbose)
+    # Perfiles de notas de cada dominio (los usa transform --engine notes)
+    from style_transfer import ne_profile
+    model.profile_a = ne_profile(_corpus_files(args.domain_a))
+    model.profile_b = ne_profile(_corpus_files(args.domain_b))
     model.save(_ensure_parent(args.model))
 
     if model.losses_history:
@@ -2277,6 +2314,13 @@ def cmd_transform(args):
 
 def _cmd_transform_symbolic(args):
     model = CycleGANSymbolic.load(args.model)
+
+    if args.engine == 'notes':
+        out_path = args.output or (
+            os.path.splitext(args.input)[0] + f"_cganv3_{args.direction}.mid")
+        _transfer_notes(model, args.input, out_path, args.direction, args.intensity)
+        print(f"  Salida    : {out_path}")
+        return
 
     # ── Vectorización ──────────────────────────────────────────────────────
     print("\n[1/4] Convirtiendo a piano roll centroide…")
@@ -2467,6 +2511,24 @@ def cmd_cycle(args):
     print("═" * 65)
     print("  CYCLE-GAN STYLE TRANSFER v3 — CYCLE CONSISTENCY")
     print("═" * 65)
+
+    if args.engine == 'notes':
+        from style_transfer import ne_load
+        model  = CycleGANSymbolic.load(args.model)
+        back   = 'BtoA' if args.direction == 'AtoB' else 'AtoB'
+        stem   = os.path.splitext(args.input)[0]
+        out_ab = args.output_ab or stem + "_ab.mid"
+        out_aba = args.output_aba or stem + "_aba.mid"
+        print(f"  [{args.direction}]")
+        _transfer_notes(model, args.input, out_ab, args.direction, args.intensity)
+        print(f"  [{back}]")
+        _transfer_notes(model, out_ab, out_aba, back, args.intensity)
+        notes = lambda p: {(n['start'], n['ch'], n['pitch']) for n in ne_load(p)['notes']}
+        a, b = notes(args.input), notes(out_aba)
+        print(f"\n  Salida G    : {out_ab}")
+        print(f"  Salida F∘G  : {out_aba}")
+        print(f"  Notas recuperadas tras el ciclo: {len(a & b)}/{len(a)}")
+        return
 
     if not HAS_DNA:
         # Fallback: medir consistencia de ciclo solo en feature space, sin generar MIDI
@@ -2803,6 +2865,8 @@ def build_parser():
     p_tf.add_argument('--model',              default=None)
     p_tf.add_argument('--model-dir',          default=None, dest='model_dir')
     p_tf.add_argument('--direction',          default='AtoB', choices=['AtoB', 'BtoA'])
+    p_tf.add_argument('--engine',             default='notes', choices=['notes', 'dna'],
+                      help='Solo symbolic. notes: transforma las notas; dna: regenera')
     p_tf.add_argument('--intensity',          type=float, default=1.0)
     p_tf.add_argument('--output',             default=None)
     p_tf.add_argument('--bars',               type=int,   default=None)
@@ -2823,6 +2887,8 @@ def build_parser():
     p_cy.add_argument('--model',         required=True)
     p_cy.add_argument('--backend',       default='symbolic', choices=['symbolic', 'neural'])
     p_cy.add_argument('--direction',     default='AtoB', choices=['AtoB', 'BtoA'])
+    p_cy.add_argument('--engine',             default='notes', choices=['notes', 'dna'],
+                      help='Solo symbolic. notes: transforma las notas; dna: regenera')
     p_cy.add_argument('--intensity',     type=float, default=1.0)
     p_cy.add_argument('--output-ab',     default=None, dest='output_ab')
     p_cy.add_argument('--output-aba',    default=None, dest='output_aba')

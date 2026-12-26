@@ -1459,6 +1459,10 @@ def cmd_sample(args):
     num_bars      = model_cfg['num_bars']
     frame_per_bar = model_cfg['frame_per_bar']
     pitch_range   = model_cfg.get('num_pitch', 50) - 2
+    out_bars      = num_bars if args.bars is None else args.bars
+    if not 1 <= out_bars <= num_bars:
+        print(f"[sample] Error: --bars debe estar entre 1 y {num_bars} "
+              f"(longitud del modelo)"); sys.exit(1)
 
     inst = _midi_to_instance(args.chord_midi, num_bars, frame_per_bar,
                               pitch_range, bpm=args.bpm)
@@ -1488,14 +1492,15 @@ def cmd_sample(args):
         prime_pitch  = torch.zeros(1, max(1, prime_frames), dtype=torch.long).to(device)
         prime_rhythm = torch.zeros(1, max(1, prime_frames), dtype=torch.long).to(device)
 
-    print(f"[sample] Generando {num_bars} compases  |  topk={args.topk}  |  "
+    print(f"[sample] Generando {out_bars} compases  |  topk={args.topk}  |  "
           f"prime={prime_frames} frames")
 
     with torch.no_grad():
         result = model.sampling(prime_rhythm, prime_pitch, chord, topk=args.topk)
 
     pitch_seq = result['pitch'][0].cpu().numpy()
-    _pitch_rhythm_to_midi(pitch_seq, chord_np[:num_bars * frame_per_bar],
+    pitch_seq = pitch_seq[:out_bars * frame_per_bar]
+    _pitch_rhythm_to_midi(pitch_seq, chord_np[:out_bars * frame_per_bar],
                           frame_per_bar, args.output, bpm=args.bpm)
 
     sample_str = []
@@ -1816,7 +1821,8 @@ def main():
     p.add_argument('--output',      default='sample_out.mid', metavar='FILE')
     p.add_argument('--topk',        type=int,   default=5,
                    help='Top-k muestreo (None = greedy)')
-    p.add_argument('--bars',        type=int,   default=8,   metavar='N')
+    p.add_argument('--bars',        type=int,   default=None, metavar='N',
+                   help='Compases a generar (máximo y defecto: los del modelo)')
     p.add_argument('--bpm',         type=float, default=120.0)
     p.add_argument('--prime-midi',  default=None, metavar='FILE',
                    help='MIDI de referencia para usar como seed inicial')

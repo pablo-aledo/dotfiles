@@ -653,6 +653,30 @@ def _find_script(name: str, plan_dir: Path) -> str | None:
     return found
 
 
+def _relocate_outputs(steps: list, plan_dir: Path, out_dir: Path, create: bool) -> None:
+    """Lleva a out_dir las salidas de cada paso y las entradas que las consumen."""
+    mapping = {}
+    for step in steps:
+        for out in step.output_files:
+            full = Path(out) if Path(out).is_absolute() else plan_dir / out
+            rel = (full.relative_to(plan_dir) if full.is_relative_to(plan_dir)
+                   else Path(full.name))
+            new = out_dir / rel
+            for old_p, new_p in ((full, new),
+                                 (full.with_suffix(".fingerprint.json"),
+                                  new.with_suffix(".fingerprint.json"))):
+                mapping[str(old_p)] = str(new_p)
+                if old_p.is_relative_to(plan_dir):
+                    mapping[str(old_p.relative_to(plan_dir))] = str(new_p)
+            mapping[out] = str(new)
+            if create:
+                new.parent.mkdir(parents=True, exist_ok=True)
+    for step in steps:
+        step.cmd          = [mapping.get(t, t) for t in step.cmd]
+        step.output_files = [mapping.get(t, t) for t in step.output_files]
+        step.input_files  = [mapping.get(t, t) for t in step.input_files]
+
+
 def _resolve_script_tokens(tokens: list[str], plan_dir: Path) -> list[str]:
     """
     Para cada token que parece un script .py, intenta resolverlo a ruta absoluta.
@@ -1412,6 +1436,10 @@ def main():
         except Exception as e:
             print(f"ERROR cargando {plan_path}: {e}")
             sys.exit(1)
+
+    if args.output_dir:
+        _relocate_outputs(steps, Path(plan_path).resolve().parent,
+                          Path(args.output_dir).resolve(), create=not (args.dry_run or args.list_steps))
 
     if not steps:
         print(f"  [warn] No se encontraron pasos en el plan ({fmt}).")

@@ -751,7 +751,7 @@ def _track_label(track):
     return None
 
 
-def assemble_midi(sequence, output_path, verbose=False):
+def assemble_midi(sequence, output_path, verbose=False, tempo_map=None):
     """
     Concatena una secuencia de ficheros MIDI en un único MIDI de salida,
     preservando TODAS las pistas de cada segmento.
@@ -827,10 +827,14 @@ def assemble_midi(sequence, output_path, verbose=False):
 
     # ── Segunda pasada: poblar eventos con offset correcto ───────────────────
     cursor_ticks = 0   # posición global en ticks (ref_tpb)
+    last_tempo_tick = 0
 
     for seg_idx, (path, mid) in enumerate(midis):
         seg_name  = Path(path).stem
         seg_tempo = _get_tempo(mid)
+        override = _tempo_override(tempo_map, path)
+        if override:
+            seg_tempo = mido.bpm2tempo(override)
         seg_tpb   = mid.ticks_per_beat
         scale     = ref_tpb / seg_tpb if seg_tpb != ref_tpb else 1.0
 
@@ -844,9 +848,9 @@ def assemble_midi(sequence, output_path, verbose=False):
                   f"{n_data} pistas | {seg_duration/ref_tpb:.1f} beats")
 
         # Evento de tempo: delta=0 salvo en el primero (que empieza en 0)
-        tempo_track.append(
-            mido.MetaMessage('set_tempo', tempo=seg_tempo, time=0)
-        )
+        tempo_track.append(mido.MetaMessage(
+            'set_tempo', tempo=seg_tempo, time=cursor_ticks - last_tempo_tick))
+        last_tempo_tick = cursor_ticks
 
         # Procesar TODAS las pistas (el mixer no tiene pista 0 pura de tempo)
         for t_idx, track in enumerate(mid.tracks):
@@ -913,6 +917,14 @@ def assemble_midi(sequence, output_path, verbose=False):
 # ══════════════════════════════════════════════════════════════════════════════
 #  MAIN
 # ══════════════════════════════════════════════════════════════════════════════
+
+def _tempo_override(tempo_map, path):
+    """BPM indicado para un fragmento (se compara por nombre de fichero)."""
+    for name, bpm in (tempo_map or {}).items():
+        if Path(name).name == Path(path).name and bpm > 0:
+            return bpm
+    return None
+
 
 def parse_tempo_map(s):
     """Parsea "file.mid:BPM, file2.mid:BPM" → dict"""
@@ -1055,6 +1067,13 @@ def main():
         print("\nERROR: se necesitan al menos 2 fragmentos con fingerprint.")
         print("  Genera los fragmentos con: midi_dna_unified.py ... --export-fingerprint")
         sys.exit(1)
+
+    tempo_map = parse_tempo_map(args.tempo_map)
+    for fp in fingerprints:
+        bpm = _tempo_override(tempo_map, fp['meta']['midi_file'])
+        if bpm:
+            fp['meta']['tempo_bpm'] = bpm
+            print(f"  ♩ Tempo forzado: {Path(fp['meta']['midi_file']).name} → {bpm:g} BPM")
 
     n = len(fingerprints)
 
@@ -1200,7 +1219,8 @@ def main():
     for s in sequence:
         print(f"    → {Path(s).name}")
 
-    ok = assemble_midi(sequence, args.output, verbose=args.verbose)
+    ok = assemble_midi(sequence, args.output, verbose=args.verbose,
+                       tempo_map=tempo_map)
 
     # ── Inyección de leitmotifs ───────────────────────────────────────────────
     if ok and args.leitmotif_schedule and Path(args.leitmotif_schedule).exists():

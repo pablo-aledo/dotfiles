@@ -314,7 +314,7 @@ def perform_midi(path: str, out_path: Optional[str] = None,
                  rubato: bool = True, dynamics: bool = True, pedal: bool = True,
                  vibrato: bool = True, humanize: bool = True,
                  lead_ms: float = 15.0, seed: int = 42,
-                 dry_run: bool = False) -> dict:
+                 dry_run: bool = False, verbose: bool = False) -> dict:
     """API pública. Devuelve estadísticas del renderizado."""
     rng = random.Random(seed)
     mid = read_midi(path)
@@ -337,6 +337,13 @@ def perform_midi(path: str, out_path: Optional[str] = None,
     # [3] warp temporal global
     warp = build_warp(phrases, total_ticks, tpb, intensity) if rubato \
         else TimeWarp(np.ones(total_ticks // tpb + 4), tpb)
+    if verbose:
+        for i, ph in enumerate(phrases, 1):
+            ratio = (warp(ph.end) - warp(ph.start)) / max(1, ph.end - ph.start)
+            peak = ph.notes[ph.peak_idx]
+            print(f"  frase {i:3d}: cc.{ph.start // bar_ticks + 1}-{ph.end // bar_ticks + 1}  "
+                  f"{len(ph.notes)} notas  pico={peak.pitch} (c.{peak.start // bar_ticks + 1})  "
+                  f"curva de tiempo ×{ratio:.3f}")
 
     us_per_beat = mid.tempo_map[0][1]
     lead_ticks = int(lead_ms / 1000 * 1e6 / us_per_beat * tpb * intensity)
@@ -515,7 +522,7 @@ def main():
             rubato=not args.no_rubato, dynamics=not args.no_dynamics,
             pedal=not args.no_pedal, vibrato=not args.no_vibrato,
             humanize=not args.no_humanize, lead_ms=args.lead,
-            seed=args.seed, dry_run=args.dry_run)
+            seed=args.seed, dry_run=args.dry_run, verbose=args.verbose)
     except Exception as e:
         print(f"[ERROR] {e}", file=sys.stderr)
         return 1

@@ -1211,6 +1211,14 @@ def cmd_prepare(args):
         print(f"    {role:<16} {stats[role]} archivos")
     print("═" * 60)
 
+    if args.report:
+        report_path = output_dir / 'prepare_report.json'
+        with open(report_path, 'w', encoding='utf-8') as fh:
+            json.dump({'input_dir': str(input_dir), 'midi_files': len(midi_files),
+                       'resolution': resolution, 'window_bars': window_bars,
+                       'stats': stats}, fh, indent=2, ensure_ascii=False)
+        print(f"[prepare] Informe: {report_path}")
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  DATASET

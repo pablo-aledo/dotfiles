@@ -74,6 +74,9 @@ Opciones
     --epochs N (300)   --batch-size N (16)   --lr F (1e-4)   --patience N (50)
     --latent-dim N     Dimensión del espacio latente (defecto 128).
     --style-dim N      Dimensión del vector de estilo (defecto 16).
+    --codec-epochs N     Etapa 1: épocas del codec (defecto: igual que --epochs).
+                         Después se congela, se normaliza el latente y se
+                         entrena la difusión (etapa 2, --epochs).
     --diffusion-steps N  Pasos T del proceso de difusión (defecto 1000).
     --pos-weight F     Peso de las notas activas en la BCE (defecto 5.0).
     --decoder-dropout F  Dropout entre bloques del decoder (defecto 0.1; subir a
@@ -150,6 +153,7 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 --data-dir        dir   io=in required
 --model-dir       dir   io=in required
 --epochs          int   default=300 min=0 unit=épocas
+--codec-epochs    int   default=None min=1 unit=épocas  # Etapa 1 (codec); None = igual que --epochs
 --batch-size      int   default=16 min=0
 --lr              float default=0.0001
 --latent-dim      int   default=128  # Dimensión del espacio latente
@@ -533,20 +537,21 @@ class PianoRollConverter:
         self.resolution  = resolution
         self.window_bars = window_bars
 
-    def notes_to_roll(self, notes, tpb_raw, n_bars) -> 'np.ndarray':
+    def notes_to_roll(self, notes, ticks_bar, n_bars) -> 'np.ndarray':
+        """ticks_bar: ticks MIDI de UN compás (no de un pulso)."""
         if SEPARATE_REPEATS:
-            notes = separate_repeats(notes, tpb_raw * 4, self.resolution)
-        return self._notes_to_roll_raw(notes, tpb_raw, n_bars)
+            notes = separate_repeats(notes, ticks_bar, self.resolution)
+        return self._notes_to_roll_raw(notes, ticks_bar, n_bars)
 
-    def _notes_to_roll_raw(self, notes, tpb_raw, n_bars) -> 'np.ndarray':
+    def _notes_to_roll_raw(self, notes, ticks_bar, n_bars) -> 'np.ndarray':
         import numpy as np
         roll = np.zeros((n_bars, self.resolution, PITCH_CLASSES), dtype=np.float32)
-        ticks_per_internal = tpb_raw * 4 / self.resolution
+        ticks_per_internal = ticks_bar / self.resolution
         for (start, end, pitch, vel, _) in notes:
-            bar_s    = int(start / (tpb_raw * 4))
-            tick_s   = int((start % (tpb_raw * 4)) / ticks_per_internal)
-            bar_e    = int(end   / (tpb_raw * 4))
-            tick_e   = int((end   % (tpb_raw * 4)) / ticks_per_internal)
+            bar_s    = int(start / (ticks_bar))
+            tick_s   = int((start % (ticks_bar)) / ticks_per_internal)
+            bar_e    = int(end   / (ticks_bar))
+            tick_e   = int((end   % (ticks_bar)) / ticks_per_internal)
             if bar_s >= n_bars:
                 continue
             if bar_s == bar_e:
@@ -718,7 +723,7 @@ def _prepare_one_midi(args_tuple):
     meta = {
         'source': stem, 'resolution': resolution, 'window_bars': window_bars,
         'total_bars': total_bars, 'n_windows': min_windows,
-        'roles': roles_found, 'tpb_raw': tpb_raw,
+        'roles': roles_found, 'tpb_raw': tpb_raw, 'roll_grid': ROLL_GRID,
     }
     save_dict['meta_json'] = np.array([json.dumps(meta)])
     out_path = Path(output_dir) / f"{stem}.npz"
@@ -1212,11 +1217,39 @@ def _build_full_model(latent_dim: int, style_dim: int, tension_dim: int,
         def forward(self, z):
             return self.proj(z)
 
+    class _NormEncoder(nn.Module):
+        """Encoder cuya salida tiene media 0 y varianza 1 tras ajustar el codec."""
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+            self.register_buffer('z_mean', torch.zeros(latent_dim))
+            self.register_buffer('z_std', torch.ones(()))
+
+        def forward(self, x):
+            mu, logvar = self.inner(x)
+            return ((mu - self.z_mean) / self.z_std,
+                    logvar - 2.0 * torch.log(self.z_std))
+
+    class _NormDecoder(nn.Module):
+        """Deshace la normalización antes de decodificar."""
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+            self.register_buffer('z_mean', torch.zeros(latent_dim))
+            self.register_buffer('z_std', torch.ones(()))
+
+        def forward(self, z):
+            return self.inner(z * self.z_std + self.z_mean)
+
+        def decode_probs(self, z):
+            return self.inner.decode_probs(z * self.z_std + self.z_mean)
+
     class _DiffusionComposer(nn.Module):
         def __init__(self):
             super().__init__()
-            self.encoder      = encoder
-            self.decoder      = decoder
+            self.encoder      = _NormEncoder(encoder)
+            self.decoder      = _NormDecoder(decoder)
+            self.stage        = 'diffusion'    # 'codec' | 'diffusion'
             self.denoiser     = denoiser
             self.schedule     = schedule
             self.style_proj   = _StyleProjector()
@@ -1243,55 +1276,49 @@ def _build_full_model(latent_dim: int, style_dim: int, tension_dim: int,
             tension  : (B, tension_dim)
             t        : (B,) opcional; si None se muestrea aleatoriamente
 
+            stage='codec'     : solo reconstrucción + KL (entrena encoder/decoder).
+            stage='diffusion' : codec congelado; solo predicción de ruido.
             Devuelve : loss (escalar), dict de métricas
             """
             import torch
+            import torch.nn.functional as F
             B      = x.size(0)
             device = x.device
+            zero   = torch.zeros((), device=device)
 
-            # 1. Codificar → z₀
-            mu, logvar = self.encoder(x)
-            z0 = self.reparametrize(mu, logvar)
+            if self.stage == 'codec':
+                mu, logvar = self.encoder(x)
+                z0 = self.reparametrize(mu, logvar)
+                kl_loss = -0.5 * (1 + logvar - mu ** 2 - logvar.exp()).sum(dim=-1).mean()
+                kl_loss = kl_loss.clamp(max=100.0)
+                logits  = self.decoder(z0)
+                pw      = torch.tensor(self.pos_weight, device=device)
+                recon   = F.binary_cross_entropy_with_logits(
+                    logits, x, pos_weight=pw, reduction='mean')
+                sparse  = torch.relu(torch.sigmoid(logits).mean() - x.mean() * 2.0)
+                loss    = 0.0001 * kl_loss + 2.0 * recon + 5.0 * sparse
+                return loss, {'diff': 0.0, 'kl': kl_loss.item(),
+                              'recon': recon.item(), 'sparse': sparse.item()}
 
-            # 2. Calcular z_style desde z₀
-            z_style = self.style_proj(mu.detach())
-
-            # 3. Muestrear t aleatorio y añadir ruido
+            self.encoder.eval()
+            self.decoder.eval()
+            with torch.no_grad():
+                mu, logvar = self.encoder(x)
+                z0 = mu
+                if self.training:
+                    z0 = mu + (0.5 * logvar).exp() * torch.randn_like(mu)
+                recon = F.binary_cross_entropy_with_logits(
+                    self.decoder(mu), x,
+                    pos_weight=torch.tensor(self.pos_weight, device=device))
+            z_style = self.style_proj(mu)
             if t is None:
                 t = torch.randint(0, self.n_steps, (B,), device=device)
             self.schedule.to(device)
             z_t, eps_real = self.schedule.q_sample(z0, t)
-
-            # 4. Red de denoising predice el ruido
             eps_pred = self.denoiser(z_t, t, context, tension, z_style)
-
-            # 5. Loss de difusión y KL
-            diff_loss = torch.nn.functional.mse_loss(eps_pred, eps_real)
-            # KL clampado: evita explosiones en las primeras épocas cuando el
-            # encoder aún no ha aprendido a producir varianzas estables.
-            kl_loss   = -0.5 * (1 + logvar - mu ** 2 - logvar.exp()).sum(dim=-1).mean()
-            kl_loss   = kl_loss.clamp(max=100.0)   # nunca más de 100 por batch
-
-            # 6. Loss de reconstrucción con pos_weight moderado.
-            # El decoder ahora produce logits directamente (sin Sigmoid final),
-            # por lo que usamos BCEWithLogits sin necesidad de invertir sigmoid.
-            recon_logits = self.decoder(z0)   # logits (B, N_ROLES, res, 128)
-            pw           = torch.tensor(self.pos_weight, device=device)
-            recon_loss   = torch.nn.functional.binary_cross_entropy_with_logits(
-                recon_logits, x, pos_weight=pw, reduction='mean')
-
-            # 7. Sparsity loss sobre probabilidades (sigmoid de logits)
-            recon_probs    = torch.sigmoid(recon_logits)
-            density_target = x.mean()
-            density_pred   = recon_probs.mean()
-            sparsity_loss  = torch.relu(density_pred - density_target * 2.0).mean()
-
-            loss = diff_loss + 0.0001 * kl_loss + 2.0 * recon_loss + 5.0 * sparsity_loss
-
-            return loss, {'diff': diff_loss.item(),
-                          'kl':   kl_loss.item(),
-                          'recon': recon_loss.item(),
-                          'sparse': sparsity_loss.item()}
+            diff_loss = F.mse_loss(eps_pred, eps_real)
+            return diff_loss, {'diff': diff_loss.item(), 'kl': zero.item(),
+                               'recon': recon.item(), 'sparse': 0.0}
 
         @torch.no_grad()
         def sample(self, context, tension, z_style,
@@ -1624,6 +1651,115 @@ class Trainer:
 #  COMANDO: train
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _datos_rejilla_antigua(data_dir) -> bool:
+    """
+    True si los .npz de data_dir proceden del conversor antiguo, que tomaba como
+    un compás del roll cuatro compases reales: las notas quedaban todas en el
+    primer cuarto de cada pieza. Se reconoce por el contenido (sin marca
+    'roll_grid' y ventanas vacías a partir de total_bars // 4 + 1).
+    """
+    import numpy as np
+    malos = vistos = 0
+    for path in sorted(Path(data_dir).glob('*.npz'))[:50]:
+        data = np.load(str(path), allow_pickle=True)
+        meta = json.loads(str(data['meta_json'][0]))
+        total = meta.get('total_bars', 0)
+        first_empty = total // 4 + 1
+        rolls = [data[k] for k in data.files if k.startswith('roll_')]
+        if meta.get('roll_grid') == ROLL_GRID or total < 8 or not rolls:
+            continue
+        if first_empty >= rolls[0].shape[0]:
+            continue
+        vistos += 1
+        malos += not any(r[first_empty:].any() for r in rolls)
+    return vistos > 0 and malos >= 0.8 * vistos
+
+
+ROLL_GRID = 2   # 2 = un compás del roll es un compás real
+
+
+def _entrenar_codec(model, train_loader, val_loader, model_dir, epochs, lr,
+                    patience, resume=False):
+    """
+    Etapa 1: entrena encoder/decoder solos, mide media y desviación del latente
+    y lo deja congelado. La difusión (etapa 2) aprende sobre ese espacio fijo.
+    """
+    import torch
+    path   = Path(model_dir) / 'codec.pt'
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    model.to(device)
+
+    if resume and path.exists():
+        state = torch.load(str(path), map_location=device)
+        model.encoder.load_state_dict(state['encoder'])
+        model.decoder.load_state_dict(state['decoder'])
+        print(f"[codec] Reutilizando {path}")
+    else:
+        params = list(model.encoder.parameters()) + list(model.decoder.parameters())
+        opt    = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
+        model.stage = 'codec'
+        best, best_state, stale = float('inf'), None, 0
+        for epoch in range(epochs):
+            losses = {}
+            for phase, loader in (('train', train_loader), ('val', val_loader)):
+                model.train(phase == 'train')
+                total, n = 0.0, 0
+                with torch.set_grad_enabled(phase == 'train'):
+                    for batch in loader:
+                        loss, _ = model(batch['x'].to(device),
+                                        batch['context'].to(device),
+                                        batch['tension'].to(device))
+                        if not torch.isfinite(loss):
+                            continue
+                        if phase == 'train':
+                            opt.zero_grad()
+                            loss.backward()
+                            torch.nn.utils.clip_grad_norm_(params, 0.5)
+                            opt.step()
+                        total += loss.item()
+                        n += 1
+                losses[phase] = total / n if n else float('nan')
+            better = losses['val'] < best
+            if better:
+                best, stale = losses['val'], 0
+                # solo el codec: el denoiser tiene capas Lazy aún sin inicializar
+                best_state = [{k: v.detach().clone() for k, v in m.state_dict().items()}
+                              for m in (model.encoder, model.decoder)]
+            else:
+                stale += 1
+            print(f"  [codec] ep {epoch+1:>4}/{epochs}  train={losses['train']:.4f}"
+                  f"  val={losses['val']:.4f}{'  ◀ mejor' if better else ''}")
+            if stale >= patience:
+                print(f"  [codec] Early stopping tras {epoch+1} épocas.")
+                break
+        if best_state is None:
+            raise SystemExit("[codec] ERROR: la pérdida nunca fue finita.")
+        model.encoder.load_state_dict(best_state[0])
+        model.decoder.load_state_dict(best_state[1])
+
+        # Estadísticas del latente (el codec aún está sin normalizar)
+        model.eval()
+        with torch.no_grad():
+            mus = torch.cat([model.encoder(b['x'].to(device))[0] for b in train_loader])
+        mean = mus.mean(dim=0)
+        std  = (mus - mean).pow(2).mean().sqrt().clamp(min=1e-6)
+        sample = next(iter(train_loader))
+        antes  = model.decoder(model.encoder(sample['x'].to(device))[0])
+        for module in (model.encoder, model.decoder):
+            module.z_mean.copy_(mean)
+            module.z_std.copy_(std)
+        with torch.no_grad():
+            despues = model.decoder(model.encoder(sample['x'].to(device))[0])
+        assert torch.allclose(antes, despues, atol=1e-3), "la normalización altera el codec"
+        torch.save({'encoder': model.encoder.state_dict(),
+                    'decoder': model.decoder.state_dict()}, _ensure_parent(path))
+        print(f"[codec] Latente normalizado (std original {std.item():.4f}) → {path}")
+
+    for module in (model.encoder, model.decoder):
+        module.requires_grad_(False)
+    model.stage = 'diffusion'
+
+
 def cmd_train(args):
     import torch
     from torch.utils.data import DataLoader, random_split
@@ -1632,6 +1768,10 @@ def cmd_train(args):
     model_dir = Path(args.model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
 
+    if _datos_rejilla_antigua(data_dir):
+        raise SystemExit(
+            "[train] ERROR: estos .npz se generaron con el conversor antiguo, que\n"
+            "        comprimía el tiempo 4 veces. Vuelve a ejecutar 'prepare'.")
     print("[train] Cargando dataset ...")
     dataset    = MidiRollDataset(str(data_dir))
     n_val      = max(1, int(len(dataset) * 0.1))
@@ -1668,7 +1808,13 @@ def cmd_train(args):
         decoder_dropout   = args.decoder_dropout,
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    codec_epochs = args.codec_epochs if args.codec_epochs is not None else args.epochs
+    _entrenar_codec(model, train_loader, val_loader, model_dir, codec_epochs,
+                    args.lr, args.patience, resume=args.resume)
+
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=args.lr, weight_decay=1e-4)
     trainer   = Trainer(model, optimizer, model_dir, patience=args.patience)
     trainer._resume = args.resume
 
@@ -1684,6 +1830,7 @@ def cmd_train(args):
         'diffusion_steps':  args.diffusion_steps,
         'pos_weight':       args.pos_weight,
         'decoder_dropout':  args.decoder_dropout,
+        'roll_grid':        ROLL_GRID,
     }
     with open(model_dir / Trainer.CONFIG_NAME, 'w') as f:
         json.dump(cfg, f, indent=2)
@@ -1720,6 +1867,10 @@ def _load_model_and_config(model_dir: Path):
         decoder_dropout   = cfg.get('decoder_dropout', 0.1),
     )
     state = torch.load(str(model_path), map_location='cpu')
+    if 'encoder.z_mean' not in state['model_state']:
+        raise SystemExit(
+            "ERROR: este modelo es anterior al arreglo del tiempo y al entrenamiento\n"
+            "       en dos etapas. Vuelve a ejecutar 'prepare' y 'train'.")
     model.load_state_dict(state['model_state'])
     model.train(False)
     return model, cfg
@@ -2735,6 +2886,8 @@ def build_parser():
     p_train.add_argument('--data-dir',         required=True, metavar='DIR')
     p_train.add_argument('--model-dir',        required=True, metavar='DIR')
     p_train.add_argument('--epochs',           type=int,   default=300)
+    p_train.add_argument('--codec-epochs',     type=int,   default=None,
+                         help='Épocas de la etapa 1 (codec). Defecto: igual que --epochs')
     p_train.add_argument('--batch-size',       type=int,   default=16)
     p_train.add_argument('--lr',               type=float, default=1e-4)
     p_train.add_argument('--latent-dim',       type=int,   default=128,

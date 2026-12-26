@@ -1,7 +1,12 @@
 r"""
 style_transfer.py — Style Transfer: transferencia de estilo: aplica el ADN de
 un MIDI a otro
-(versión 1.1).
+(versión 2.0).
+
+v2.0 — motor por defecto «notes»: transforma las notas existentes en vez de
+  regenerar la pieza. --preserve, --blend-melody, --stretch-melody, --bars,
+  --candidates, --no-percussion y --export-fingerprint solo actúan con
+  --engine dna.
 
 v1.1 — correcciones de la preservación melódica:
   · contour: el redondeo a escala ya no se acumula (antes cada paso se
@@ -41,7 +46,13 @@ ESTRATEGIAS DE PRESERVACIÓN MELÓDICA:
 ────────────────────────────────────────────────────────────────────────────
 Opciones
 ────────────────────────────────────────────────────────────────────────────
-  --strength F       Intensidad global de transferencia 0-1 (default: 0.7)
+  --engine E         notes (default): transforma las notas del contenido según
+                     la diferencia de perfil con el estilo; con el mismo MIDI
+                     como contenido y estilo la salida no cambia.
+                     dna: regenera la pieza a partir del ADN (comportamiento
+                     de la v1; no preserva las notas).
+  --strength F       Intensidad global de transferencia 0-1 (default: 0.7).
+                     En notes, tónica, modo y textura se aplican si F ≥ 0.5.
   --transfer DIMS    Dimensiones a transferir (default: todas)
                      rhythm harmony emotion texture dynamics key
   --no-KEY-transfer  Atajo para desactivar dimensiones individuales
@@ -77,6 +88,7 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 [*]
 content              file  io=in ext=mid required  # MIDI de contenido (tu idea melódica)
 style                file  io=in ext=mid required  # MIDI de estilo (el ADN a transferir)
+--engine             enum  default=notes values=notes|dna  # notes: transforma las notas; dna: regenera
 --strength           float default=0.7 min=0 max=1 typical=0..1  # Intensidad global de…
 --transfer           list  of=enum values=rhythm|harmony|emotion|texture|dynamics|key
 --no-rhythm          bool  default=false  # No transferir ritmo
@@ -124,6 +136,7 @@ import copy
 import math
 
 import numpy as np
+import mido
 
 try:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -682,6 +695,411 @@ def _blend_melodies(mel_a, mel_b, alpha, key_obj, bpb=4):
     return sorted(result, key=lambda x: x[0])
 
 
+def _ensure_parent(path):
+    """Contrato de la suite: toda salida crea su directorio padre."""
+    d = os.path.dirname(os.path.abspath(path))
+    if d:
+        os.makedirs(d, exist_ok=True)
+    return path
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  MOTOR DE NOTAS (--engine notes, por defecto)
+#
+#  No regenera la pieza: transforma sus notas según la DIFERENCIA entre el
+#  perfil de origen y el de destino. Si ambos perfiles coinciden, la salida
+#  tiene exactamente las mismas notas que la entrada.
+#
+#    key      transporte a la tónica del destino
+#    harmony  cambio de modo mayor↔menor (grados 3, 6 y 7)
+#    rhythm   swing/rejilla (deformación monótona dentro del pulso) y articulación
+#    texture  patrón de acompañamiento del destino sobre los acordes del origen
+#    emotion  tempo y arco dinámico a lo largo de la pieza
+#    dynamics distribución de velocidades (transporte por cuantiles)
+#
+#  Límite conocido: no inventa figuras ni acordes que no estén en la entrada
+#  (para regenerar a partir del «ADN» está --engine dna).
+# ══════════════════════════════════════════════════════════════════════════════
+
+NOTE_DIMS = ('rhythm', 'harmony', 'emotion', 'texture', 'dynamics', 'key')
+_PC_NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B']
+_KS_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+_KS_MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+
+
+def ne_load(path):
+    """MIDI → dict con eventos absolutos por pista y lista de notas editables."""
+    mid = mido.MidiFile(path)
+    tpb = mid.ticks_per_beat
+    notes, others, tempos, beats_per_bar = [], [], [], None
+    for ti, track in enumerate(mid.tracks):
+        t, pending, keep = 0, {}, []
+        for msg in track:
+            t += msg.time
+            if msg.type == 'note_on' and msg.velocity > 0:
+                pending.setdefault((msg.channel, msg.note), []).append((t, msg.velocity))
+                continue
+            if msg.type in ('note_off', 'note_on'):
+                stack = pending.get((msg.channel, msg.note))
+                if stack:
+                    start, vel = stack.pop(0)
+                    notes.append({'track': ti, 'ch': msg.channel, 'pitch': msg.note,
+                                  'start': start, 'end': max(t, start + 1), 'vel': vel})
+                continue
+            if msg.type == 'set_tempo':
+                tempos.append((t, msg.tempo))
+                continue
+            if msg.type == 'time_signature' and beats_per_bar is None:
+                beats_per_bar = msg.numerator * 4.0 / msg.denominator
+            keep.append((t, msg))
+        for (ch, pitch), stack in pending.items():          # notas sin note_off
+            for start, vel in stack:
+                notes.append({'track': ti, 'ch': ch, 'pitch': pitch, 'start': start,
+                              'end': start + tpb, 'vel': vel})
+        others.append(keep)
+    notes.sort(key=lambda n: (n['start'], n['pitch']))
+    return {'mid': mid, 'tpb': tpb, 'notes': notes, 'others': others,
+            'tempos': sorted(tempos) or [(0, 500000)],
+            'bar': (beats_per_bar or 4.0) * tpb}
+
+
+def ne_save(song, path):
+    """Escribe el MIDI conservando todos los mensajes que no son notas ni tempo."""
+    out = mido.MidiFile(ticks_per_beat=song['tpb'], type=song['mid'].type)
+    for ti, keep in enumerate(song['others']):
+        events = [(t, 1, m) for t, m in keep if m.type != 'end_of_track']
+        if ti == 0:
+            events += [(t, 1, mido.MetaMessage('set_tempo', tempo=us))
+                       for t, us in song['tempos']]
+        for n in song['notes']:
+            if n['track'] != ti:
+                continue
+            events.append((n['start'], 2, mido.Message(
+                'note_on', channel=n['ch'], note=n['pitch'], velocity=n['vel'])))
+            events.append((n['end'], 0, mido.Message(
+                'note_off', channel=n['ch'], note=n['pitch'], velocity=0)))
+        events.sort(key=lambda e: (e[0], e[1]))
+        track, last = mido.MidiTrack(), 0
+        for t, _, m in events:
+            track.append(m.copy(time=int(t - last)))
+            last = t
+        out.tracks.append(track)
+    out.save(_ensure_parent(path))
+
+
+def _ne_streams(notes):
+    streams = {}
+    for n in notes:
+        if n['ch'] != 9:
+            streams.setdefault((n['track'], n['ch']), []).append(n)
+    return streams
+
+
+def _ne_polyphony(ns):
+    return len(ns) / max(1, len({n['start'] for n in ns}))
+
+
+def ne_roles(notes, bar):
+    """(melodía, acompañamiento acórdico) como claves (pista, canal) o None."""
+    streams = _ne_streams(notes)
+    if not streams:
+        return None, None
+    mean = lambda ns: sum(n['pitch'] for n in ns) / len(ns)
+    melody = max(streams, key=lambda k: mean(streams[k]) / _ne_polyphony(streams[k]) ** 0.5)
+    def harmonic(ns):
+        # acordes en bloque, o arpegio (≥3 alturas distintas por compás, no grave)
+        if _ne_polyphony(ns) >= 1.8:
+            return True
+        if mean(ns) < 46:
+            return False
+        bars = {}
+        for n in ns:
+            bars.setdefault(n['start'] // bar, set()).add(n['pitch'] % 12)
+        return float(np.median([len(v) for v in bars.values()])) >= 3
+
+    chordal = [k for k in streams if k != melody and harmonic(streams[k])]
+    return melody, (max(chordal, key=lambda k: (_ne_polyphony(streams[k]),
+                                                len(streams[k]))) if chordal else None)
+
+
+def ne_key(notes):
+    """(tónica 0-11, 'major'|'minor') por Krumhansl-Schmuckler."""
+    hist = np.zeros(12)
+    for n in notes:
+        if n['ch'] != 9:
+            hist[n['pitch'] % 12] += n['end'] - n['start']
+    if not hist.any():
+        return 0, 'major'
+    scores = [(np.corrcoef(hist, np.roll(prof, t))[0, 1], t, mode)
+              for mode, prof in (('major', _KS_MAJOR), ('minor', _KS_MINOR))
+              for t in range(12)]
+    _, tonic, mode = max(scores)
+    return tonic, mode
+
+
+def _ne_bar_patterns(song, stream):
+    """Patrón de cada compás: tupla de (posición, duración, voces) en 1/12 de pulso."""
+    unit, bar = song['tpb'] / 12.0, song['bar']
+    bars = {}
+    for n in stream:
+        bars.setdefault(int((n['start'] + unit / 2) // bar), []).append(n)
+    patterns = []
+    for b, ns in sorted(bars.items()):
+        pitches = sorted({n['pitch'] for n in ns})
+        onsets = {}
+        for n in ns:
+            pos = int(round((n['start'] - b * bar) / unit))
+            rank = pitches.index(n['pitch']) / max(1, len(pitches) - 1)
+            dur = max(1, int(round((n['end'] - n['start']) / unit)))
+            onsets.setdefault(pos, []).append((round(rank, 2), dur))
+        patterns.append(tuple((pos, max(d for _, d in v), tuple(sorted(r for r, _ in v)))
+                              for pos, v in sorted(onsets.items())))
+    return patterns
+
+
+def ne_profile(paths):
+    """Perfil de estilo (dict serializable) de uno o varios MIDIs."""
+    vels, phases, legato, arcs, keys, tempos, patterns = [], [], [], [], [], [], []
+    for path in paths:
+        try:
+            song = ne_load(path)
+        except Exception as e:                 # un MIDI corrupto no tumba el corpus
+            print(f"[aviso] No se pudo leer {path}: {e}", file=sys.stderr)
+            continue
+        pitched = [n for n in song['notes'] if n['ch'] != 9]
+        if not pitched:
+            continue
+        melody, chordal = ne_roles(song['notes'], song['bar'])
+        streams = _ne_streams(song['notes'])
+        vels += [n['vel'] for n in pitched]
+        mel = streams[melody]
+        phases += [int(round((n['start'] % song['tpb']) * 12 / song['tpb'])) % 12
+                   for n in mel]
+        ratios = [(a['end'] - a['start']) / (b['start'] - a['start'])
+                  for a, b in zip(mel, mel[1:]) if b['start'] > a['start']]
+        legato.append(float(np.median(np.clip(ratios, 0.1, 1.0))) if ratios else 1.0)
+        bars = {}
+        for n in pitched:
+            bars.setdefault(int(n['start'] // song['bar']), []).append(n['vel'])
+        curve = [np.mean(bars[b]) for b in sorted(bars)]
+        arcs.append(np.interp(np.linspace(0, 1, 16), np.linspace(0, 1, len(curve)),
+                              curve) / np.mean(curve))
+        keys.append(ne_key(song['notes']))
+        tempos.append(mido.tempo2bpm(song['tempos'][0][1]))
+        if chordal:
+            patterns += _ne_bar_patterns(song, streams[chordal])
+    if not vels:
+        raise ValueError(f"Sin notas afinadas en: {', '.join(map(str, paths))}")
+    count = np.bincount(phases, minlength=12) / len(phases)
+    grid = sorted({0} | {i for i in range(12) if count[i] >= 0.08})
+    common = lambda xs: max(sorted(set(xs)), key=xs.count)
+    tonic, mode = common(keys)
+    return {'vel': sorted(int(v) for v in vels), 'grid': grid,
+            'legato': float(np.median(legato)),
+            'arc': [float(x) for x in np.mean(arcs, axis=0)],
+            'tonic': int(tonic), 'mode': mode, 'tempo': float(np.median(tempos)),
+            'pattern': common(patterns) if patterns else None}
+
+
+def _ne_cdf(values):
+    vals, counts = np.unique(values, return_counts=True)
+    return vals.astype(float), (np.cumsum(counts) - counts / 2.0) / counts.sum()
+
+
+def _ne_velocity(v, src, dst):
+    sv, sp = _ne_cdf(src['vel'])
+    dv, dp = _ne_cdf(dst['vel'])
+    return float(np.interp(np.interp(v, sv, sp), dp, dv))
+
+
+def _ne_anchors(src, dst, strength):
+    """Puntos (fase_origen, fase_destino) en [0, 12] de la deformación del pulso."""
+    if src['grid'] == dst['grid']:
+        return None
+    targets = [p for p in dst['grid'] if p]
+    if not targets:
+        return None
+    anchors = [(0.0, 0.0)]
+    for p in src['grid']:
+        if p and p not in dst['grid']:
+            q = min(targets, key=lambda x: abs(x - p))
+            q = p + strength * (q - p)
+            if abs(q - p) <= 3 and anchors[-1][1] < q < 12:
+                anchors.append((float(p), float(q)))
+        elif p and anchors[-1][1] < p:
+            anchors.append((float(p), float(p)))
+    anchors.append((12.0, 12.0))
+    return anchors if any(a != b for a, b in anchors) else None
+
+
+def _ne_warp(t, tpb, anchors):
+    if anchors is None:
+        return t
+    beat, rest = divmod(t, tpb)
+    phase = np.interp(rest * 12.0 / tpb, [a for a, _ in anchors], [b for _, b in anchors])
+    return int(round(beat * tpb + phase * tpb / 12.0))
+
+
+def _ne_retexture(song, stream_key, choose):
+    """Sustituye el patrón del acompañamiento; choose(compás) → patrón o None."""
+    unit, bar = song['tpb'] / 12.0, song['bar']
+    bars = {}
+    for n in song['notes']:
+        if (n['track'], n['ch']) == stream_key:
+            bars.setdefault(int((n['start'] + unit / 2) // bar), []).append(n)
+    new, removed, changed = [], set(), 0
+    arpeggiated = _ne_polyphony([n for ns in bars.values() for n in ns]) < 1.8
+    for b, ns in bars.items():
+        pattern = choose(b)
+        if pattern is None:
+            continue
+        vel = int(np.median([n['vel'] for n in ns]))
+        for pos, dur, ranks in pattern:
+            start = int(round(b * bar + pos * unit))
+            if start >= (b + 1) * bar:
+                continue
+            chord = ns if arpeggiated else \
+                [n for n in ns if n['start'] <= start + unit / 2 < n['end']]
+            if not chord:                        # último ataque anterior (o el primero)
+                prev = [n['start'] for n in ns if n['start'] <= start]
+                ref = max(prev) if prev else min(n['start'] for n in ns)
+                chord = [n for n in ns if n['start'] == ref]
+            pitches = sorted({n['pitch'] for n in chord})
+            for i in sorted({int(round(r * (len(pitches) - 1))) for r in ranks}):
+                new.append(dict(ns[0], pitch=pitches[i], vel=vel, start=start, fixed=True,
+                                end=int(round(min(start + dur * unit, (b + 1) * bar)))))
+        removed.update(id(n) for n in ns)
+        changed += 1
+    song['notes'] = [n for n in song['notes'] if id(n) not in removed] + new
+    song['notes'].sort(key=lambda n: (n['start'], n['pitch']))
+    return changed
+
+
+def notes_transform(content_path, src, dst_a, dst_b=None, alpha=None,
+                    dims=NOTE_DIMS, strength=1.0):
+    """
+    Transforma content_path del perfil `src` hacia `dst_a` (o una mezcla
+    dst_a↔dst_b según alpha(compás) ∈ [0,1]). Devuelve (song, informe).
+    """
+    dst_b = dst_b or dst_a
+    alpha = alpha or (lambda bar: 0.0)
+    strength = float(min(1.0, max(0.0, strength)))
+    song = ne_load(content_path)
+    tpb, bar = song['tpb'], song['bar']
+    dims = set(dims)
+    on = strength >= 0.5                       # dimensiones discretas (todo o nada)
+    pick = lambda b: dst_b if alpha(b) >= 0.5 else dst_a
+    lerp = lambda fa, fb, b: (1 - alpha(b)) * fa + alpha(b) * fb
+    n_bars = 1 + max((int(n['start'] // bar) for n in song['notes']), default=0)
+    report = []
+
+    melody, chordal = ne_roles(song['notes'], song['bar'])
+    if 'texture' in dims:
+        if chordal is None or src['pattern'] is None:
+            report.append('texture : sin acompañamiento acórdico reconocible → sin cambios')
+        else:
+            def choose(b):
+                p = pick(b)['pattern']
+                return p if on and p is not None and p != src['pattern'] else None
+            k = _ne_retexture(song, chordal, choose)
+            report.append(f'texture : patrón de acompañamiento cambiado en {k} compases')
+
+    tonic, mode = ne_key(song['notes'])
+    moved = moded = 0
+    for n in song['notes']:
+        if n['ch'] == 9 or not on:
+            continue
+        d = pick(int(n['start'] // bar))
+        shift = ((d['tonic'] - src['tonic'] + 6) % 12) - 6 if 'key' in dims else 0
+        pitch = n['pitch']
+        if 'harmony' in dims and d['mode'] != src['mode'] and mode == src['mode']:
+            degree = (pitch - tonic) % 12
+            if d['mode'] == 'minor' and degree in (4, 9, 11):
+                pitch -= 1
+                moded += 1
+            elif d['mode'] == 'major' and degree in (3, 8, 10):
+                pitch += 1
+                moded += 1
+        moved += bool(shift)
+        n['pitch'] = int(min(127, max(0, pitch + shift)))
+    if 'key' in dims:
+        report.append(f'key     : {moved} notas transportadas')
+    if 'harmony' in dims:
+        modes = '/'.join(sorted({pick(b)['mode'] for b in range(n_bars)}))
+        report.append(f'harmony : {moded} notas cambian de modo ({mode} → {modes})')
+
+    if 'rhythm' in dims:
+        cache = {}
+        def anchors(t):
+            b = int(t // bar)
+            if b not in cache:
+                a1 = _ne_anchors(src, dst_a, strength)
+                a2 = _ne_anchors(src, dst_b, strength)
+                cache[b] = a2 if alpha(b) >= 0.5 else a1
+            return cache[b]
+        warped = 0
+        streams = _ne_streams(song['notes'])
+        nxt = {}
+        for ns in streams.values():
+            starts = sorted({n['start'] for n in ns})
+            for n in ns:
+                i = int(np.searchsorted(starts, n['start'], side='right'))
+                nxt[id(n)] = starts[i] if i < len(starts) else None
+        for n in song['notes']:
+            if n.get('fixed'):            # ya trae el ritmo del destino
+                continue
+            b = int(n['start'] // bar)
+            ratio = lerp(dst_a['legato'], dst_b['legato'], b) / src['legato']
+            ratio = 1.0 + strength * (min(1.5, max(0.5, ratio)) - 1.0)
+            start, end = n['start'], n['end']
+            if abs(ratio - 1.0) > 1e-6 and n['ch'] != 9:
+                new_end = int(round(start + (end - start) * ratio))
+                limit = nxt.get(id(n))
+                if limit is not None and end <= limit:     # no crear solapes nuevos
+                    new_end = min(new_end, limit)
+                end = max(start + 1, new_end)
+            s2 = _ne_warp(start, tpb, anchors(start))
+            warped += s2 != start
+            n['start'], n['end'] = s2, max(s2 + 1, _ne_warp(end, tpb, anchors(end)))
+        report.append(f'rhythm  : {warped} ataques desplazados (rejilla '
+                      f'{src["grid"]} → '
+                      f'{" / ".join(sorted({str(pick(b)["grid"]) for b in range(n_bars)}))}, '
+                      f'en 1/12 de pulso)')
+
+    for n in song['notes']:
+        if n['ch'] == 9:
+            continue
+        b = int(n['start'] // bar)
+        v = float(n['vel'])
+        if 'dynamics' in dims:
+            q = lerp(_ne_velocity(n['vel'], src, dst_a), _ne_velocity(n['vel'], src, dst_b), b)
+            v += strength * (q - n['vel'])
+        if 'emotion' in dims:
+            x = b / max(1, n_bars - 1)
+            grid = np.linspace(0, 1, 16)
+            r = lerp(np.interp(x, grid, dst_a['arc']), np.interp(x, grid, dst_b['arc']), b)
+            v *= (r / np.interp(x, grid, src['arc'])) ** strength
+        n['vel'] = int(min(127, max(1, round(v))))
+
+    if 'emotion' in dims:
+        old = song['tempos']
+        points = sorted({t for t, _ in old} | {0} | {int(b * bar) for b in range(n_bars)})
+        new = []
+        for t in points:
+            us = next((u for when, u in reversed(old) if when <= t), 500000)
+            b = int(t // bar)
+            ratio = lerp(dst_a['tempo'], dst_b['tempo'], b) / src['tempo']
+            us = int(round(us / (1.0 + strength * (ratio - 1.0))))
+            if not new or new[-1][1] != us:
+                new.append((t, us))
+        song['tempos'] = new
+        report.append(f'emotion : tempo {mido.tempo2bpm(old[0][1]):.0f} → '
+                      f'{mido.tempo2bpm(new[0][1]):.0f} BPM y arco dinámico')
+    if 'dynamics' in dims:
+        report.append('dynamics: velocidades remapeadas por cuantiles')
+    return song, report
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  MAIN
 # ══════════════════════════════════════════════════════════════════════════════
@@ -694,6 +1112,9 @@ def main():
     )
     parser.add_argument('content', help='MIDI de contenido (tu idea melódica)')
     parser.add_argument('style',   help='MIDI de estilo (el ADN a transferir)')
+    parser.add_argument('--engine', choices=['notes', 'dna'], default='notes',
+                        help='notes: transforma las notas existentes (default). '
+                             'dna: regenera la pieza a partir del ADN')
     parser.add_argument('--strength',     type=float, default=0.7,
                         help='Intensidad global de transferencia 0-1 (default: 0.7)')
     parser.add_argument('--transfer',     nargs='+',
@@ -744,10 +1165,27 @@ def main():
     if args.no_dynamics: transfer_dims.discard('dynamics')
     if args.no_key:      transfer_dims.discard('key')
 
+    if args.engine == 'notes':
+        ignored = [flag for flag, used in [
+            ('--preserve', args.preserve), ('--stretch-melody', args.stretch_melody),
+            ('--blend-melody', args.blend_melody != 0.5), ('--bars', args.bars),
+            ('--candidates', args.candidates != 3), ('--no-percussion', args.no_percussion),
+            ('--export-fingerprint', args.export_fingerprint)] if used]
+        if ignored:
+            print(f"[aviso] Solo con --engine dna, se ignoran: {' '.join(ignored)}")
+        song, report = notes_transform(
+            args.content, ne_profile([args.content]), ne_profile([args.style]),
+            dims=transfer_dims, strength=args.strength)
+        ne_save(song, args.output)
+        for line in report:
+            print(f"  {line}")
+        print(f"  Transferencia completada: {args.output}")
+        return
+
     preserve_strats = set(args.preserve) if args.preserve else {'contour', 'motif', 'scale'}
 
     print("═" * 65)
-    print("  STYLE TRANSFER v1.0")
+    print("  STYLE TRANSFER v2.0 (motor dna)")
     print("═" * 65)
     print(f"  Contenido : {os.path.basename(args.content)}")
     print(f"  Estilo    : {os.path.basename(args.style)}")

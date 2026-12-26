@@ -1882,12 +1882,23 @@ def main():
     if args.verbose:
         print(f"╠══ [2] Separando melodía / armonía...")
 
+    # Un canal forzado como armonía no puede aportar melodía
+    melody_pool = [n for n in info.notes
+                   if args.harmony_ch is None or n[4] != args.harmony_ch
+                   or args.harmony_ch == args.melody_ch]
     melody_notes, ch_classification = extract_skyline(
-        info.notes, tonic_pc, mode,
+        melody_pool or info.notes, tonic_pc, mode,
         forced_melody_ch=args.melody_ch,
         verbose=args.verbose,
     )
     harmony_notes = extract_harmony_notes(info.notes, melody_notes, ch_classification)
+    if args.harmony_ch is not None:
+        forced = [n for n in info.notes if n[4] == args.harmony_ch]
+        if forced:
+            harmony_notes = forced
+        else:
+            print(f"[AVISO] --harmony-ch {args.harmony_ch}: no hay notas en ese canal; "
+                  f"se usa la detección automática.", file=sys.stderr)
 
     if args.verbose:
         print(f"║  Melodía: {len(melody_notes)} notas  |  "

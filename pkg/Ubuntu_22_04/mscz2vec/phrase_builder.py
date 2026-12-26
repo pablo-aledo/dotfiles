@@ -1235,6 +1235,37 @@ def phrase_to_midi(
 #  CLI
 # ══════════════════════════════════════════════════════════════════════════════
 
+def export_annotated_musicxml(result: PhraseResult, path: str) -> None:
+    """MusicXML con el nombre y la cadencia de cada sección anotados."""
+    from music21 import chord, clef, expressions, meter, note, stream, tempo
+    part = stream.Part()
+    part.insert(0, clef.TrebleClef())
+    eighths = round(result.beats_per_bar * 2)
+    num, den = (eighths // 2, 4) if eighths % 2 == 0 else (eighths, 8)
+    part.insert(0, meter.TimeSignature(f"{num}/{den}"))
+    part.insert(0, tempo.MetronomeMark(number=result.tempo))
+
+    by_offset: Dict[float, list] = {}
+    for n in result.all_notes:
+        by_offset.setdefault(round(n.offset * 4) / 4, []).append(n)
+    offsets = sorted(by_offset)
+    for i, off in enumerate(offsets):
+        group = by_offset[off]
+        dur = max(0.25, round(max(n.duration for n in group) * 4) / 4)
+        if i + 1 < len(offsets):
+            dur = min(dur, offsets[i + 1] - off)
+        pitches = sorted({n.pitch for n in group})
+        element = (note.Note(pitches[0]) if len(pitches) == 1
+                   else chord.Chord(pitches))
+        element.quarterLength = dur
+        part.insert(off, element)
+    for s in result.sections:
+        part.insert(s.start_beat, expressions.TextExpression(
+            f"{s.name} ({s.cadence_type})"))
+    part.makeRests(fillGaps=True, inPlace=True)
+    stream.Score([part]).write("musicxml", fp=path)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="phrase_builder.py",
@@ -1376,6 +1407,14 @@ def main():
                 out_path = Path(args.output)
             mid.save(str(out_path))
             print(f"[OK] Guardado: {out_path}  ({len(result.all_notes)} notas)")
+
+            if args.annotate:
+                xml_path = out_path.with_suffix(".musicxml")
+                if MUSIC21_OK:
+                    export_annotated_musicxml(result, str(xml_path))
+                    print(f"[OK] MusicXML guardado: {xml_path}")
+                else:
+                    print("[AVISO] --annotate requiere music21 (pip install music21)")
 
             # ── Exportar JSON ─────────────────────────────────────────────────
             if args.report:

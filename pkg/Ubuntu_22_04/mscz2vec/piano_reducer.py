@@ -646,6 +646,42 @@ def limit_polyphony(notes: List[dict], max_voices: int, prefer='top') -> List[di
     return sorted(kept, key=lambda n: (n['tick'], n['pitch']))
 
 
+def limit_total_polyphony(rh: List[dict], lh: List[dict], max_total: int):
+    """
+    Limita las voces simultáneas sumando ambas manos. Se protegen primero la
+    más aguda (melodía) y la más grave (bajo); caen antes las voces interiores.
+    """
+    if max_total <= 0:
+        return rh, lh
+    items = [(dict(n), hand) for hand, notes in enumerate((rh, lh)) for n in notes]
+    items.sort(key=lambda x: (x[0]['tick'], -x[0]['pitch']))
+    kept, sounding = [], []
+    for note, hand in items:
+        t = note['tick']
+        sounding = [x for x in sounding if x[0]['tick'] + x[0]['duration'] > t]
+        entry = (note, hand)
+        kept.append(entry)
+        sounding.append(entry)
+        while len(sounding) > max_total:
+            by_pitch = sorted(sounding, key=lambda x: x[0]['pitch'])
+            inner = by_pitch[1:-1]
+            if inner:
+                worst = min(inner, key=lambda x: x[0]['tick'])
+            else:
+                worst = by_pitch[0]
+            sounding.remove(worst)
+            if worst[0]['tick'] >= t:
+                kept.remove(worst)
+            else:
+                worst[0]['duration'] = max(1, t - worst[0]['tick'])
+    out = ([], [])
+    for note, hand in kept:
+        out[hand].append(note)
+    for notes in out:
+        notes.sort(key=lambda n: (n['tick'], n['pitch']))
+    return out
+
+
 def fix_octaves(notes: List[dict], is_rh: bool, force: bool = True) -> List[dict]:
     """
     [P2] Transpone notas fuera del rango pianístico por octavas.
@@ -1043,6 +1079,12 @@ def reduce(tracks: Dict[str, List[dict]], tpb: int, args) -> Tuple[List[dict], L
     # ── 10. Humanización dinámica ───────────────────────────────────────────
     rh, lh = humanize_dynamics(rh, lh)
     report['steps'].append("Humanización dinámica aplicada")
+
+    # ── 11. Límite de polifonía total (tras los pasos que añaden notas) ──────
+    before = len(rh) + len(lh)
+    rh, lh = limit_total_polyphony(rh, lh, args.max_polyphony)
+    report['steps'].append(f"Polifonía total ≤{args.max_polyphony}: "
+                           f"-{before - len(rh) - len(lh)} notas")
 
     # ── Stats finales ───────────────────────────────────────────────────────
     report['stats'] = {

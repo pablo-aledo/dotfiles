@@ -594,12 +594,15 @@ class CounterexampleEvolver:
                  mutation_rate=0.35, crossover_rate=0.6,
                  n_generations=6, top_n=3,
                  attraction=1.0, repulsion=1.2, musical_weight=0.3,
-                 verbose=False, vec_reference=None):
+                 verbose=False, vec_reference=None, source_paths=None):
 
         if not EVOLVER_OK:
             raise ImportError("evolver.py no encontrado. Colócalo en el mismo directorio.")
 
         self.source_dnas    = source_dnas
+        self.source_paths   = list(source_paths or [])
+        self.cache          = {}
+        self.last_error     = ''
         self.params_base    = params_base
         self.vec_desired    = vec_desired
         self.vec_rejected   = vec_rejected
@@ -623,60 +626,56 @@ class CounterexampleEvolver:
         # Extraer key_obj del primer DNA fuente
         self.key_obj = getattr(source_dnas[0], 'key_obj', None)
 
-    # ── Población inicial ─────────────────────────────────────────────────────
+    # ── Genotipos (misma representación y operadores que evolver.py) ──────────
+
+    def _variar(self, genes):
+        """Muta un genotipo con los operadores de evolver (siempre al menos uno)."""
+        n_bars = self.params_base['bars']
+        n_src  = len(self.source_paths)
+        ops = [
+            (self.mut_rate,       lambda g: evolver_mod.mutate_curve(g, n_bars)),
+            (self.mut_rate,       evolver_mod.mutate_scalars),
+            (self.mut_rate * 0.5, evolver_mod.mutate_tempo),
+            (self.mut_rate * 0.4, lambda g: evolver_mod.mutate_key(g, self.key_obj)),
+            (self.mut_rate * 0.5, lambda g: evolver_mod.mutate_tension(g, n_bars)),
+            (self.mut_rate,       lambda g: evolver_mod.mutate_seed_roles(g, n_src)),
+        ]
+        changed = False
+        for prob, op in ops:
+            if random.random() < prob:
+                genes, changed = op(genes), True
+        return genes if changed else evolver_mod.mutate_seed_roles(genes, n_src)
 
     def _seed_population(self):
-        pop = []
-        for i in range(self.pop_size):
-            dnas = [copy.deepcopy(random.choice(self.source_dnas))
-                    for _ in range(max(1, len(self.source_dnas)))]
-            params = copy.deepcopy(self.params_base)
-            params['seed'] = self.params_base.get('seed', 42) + i * 7
+        base = evolver_mod.base_genes(
+            self.source_dnas, self.params_base.get('mode', 'auto'),
+            self.params_base['bars'], self.params_base.get('seed', 42))
+        base['tempo'] = float(self.params_base.get('tempo') or base['tempo'])
+        pop = [evolver_mod.Individual(copy.deepcopy(base), 'base')]
+        while len(pop) < self.pop_size:
+            genes = self._variar(copy.deepcopy(base))
             if random.random() < 0.3:
-                params['mode'] = random.choice([
+                genes['mode'] = random.choice([
                     'harmony_melody', 'rhythm_melody', 'full_blend', 'emotion'])
-            ind = evolver_mod.Individual(dnas, params)
-            ind.generation = 0
-            pop.append(ind)
+            pop.append(evolver_mod.Individual(genes, 'random'))
         return pop
 
-    # ── Crossover y mutación (delegados a evolver) ────────────────────────────
-
     def _crossover(self, parent_a, parent_b):
-        child = parent_a.clone()
+        genes = copy.deepcopy(parent_a.genes)
         if random.random() < self.cross_rate:
-            op = random.choice(['contour', 'harmony', 'rhythm'])
-            for i in range(min(len(child.dna_list), len(parent_b.dna_list))):
-                da = child.dna_list[i]
-                db = parent_b.dna_list[i]
-                if op == 'contour':
-                    child.dna_list[i] = evolver_mod.crossover_contour(da, db)
-                elif op == 'harmony':
-                    child.dna_list[i] = evolver_mod.crossover_harmony(da, db)
-                elif op == 'rhythm':
-                    child.dna_list[i] = evolver_mod.crossover_rhythm(da, db)
-        return child
+            op = random.choice(['roles', 'curves', 'scalars'])
+            if op == 'roles':
+                genes = evolver_mod.crossover_roles(genes, parent_b.genes)
+            elif op == 'curves':
+                genes = evolver_mod.crossover_curves(
+                    genes, parent_b.genes, self.params_base['bars'])
+            else:
+                genes = evolver_mod.crossover_scalars(genes, parent_b.genes)
+        return evolver_mod.Individual(genes, 'child')
 
     def _mutate(self, individual):
-        ind = individual.clone()
-        n_bars = ind.params.get('bars', 16)
-        if random.random() < self.mut_rate:
-            for i in range(len(ind.dna_list)):
-                op = random.choice(['melody', 'rhythm', 'key', 'emotion', 'none'])
-                if op == 'melody':
-                    ind.dna_list[i] = evolver_mod.mutate_melody(ind.dna_list[i], rate=0.15)
-                elif op == 'rhythm':
-                    ind.dna_list[i] = evolver_mod.mutate_rhythm(ind.dna_list[i], rate=0.2)
-                elif op == 'key':
-                    ind.dna_list[i] = evolver_mod.mutate_key(ind.dna_list[i])
-                elif op == 'emotion':
-                    ind.dna_list[i] = evolver_mod.mutate_emotional_curve(ind.dna_list[i])
-        if random.random() < self.mut_rate * 0.5:
-            ind.params = evolver_mod.mutate_tempo(ind.params)
-        if random.random() < self.mut_rate * 0.4:
-            ind.params = evolver_mod.mutate_params_mt(ind.params, n_bars)
-        ind.params['seed'] = random.randint(1, 99999)
-        return ind
+        return evolver_mod.Individual(
+            self._variar(copy.deepcopy(individual.genes)), individual.origin)
 
     # ── Evaluación con fitness dirigido ───────────────────────────────────────
 
@@ -684,71 +683,36 @@ class CounterexampleEvolver:
         """
         Genera el MIDI del individuo y calcula su fitness dirigido.
         Devuelve (fitness, midi_path, vec, sim_desired, sim_rejected).
+        El mismo genotipo produce el mismo MIDI, así que se cachea.
         """
-        # Generar MIDI usando la misma lógica que evolver
-        gen = ind.generation
-        uid = abs(hash(frozenset(str(ind.params).encode()))) % 100000
-        out_path = os.path.join(self.output_dir, f"gen{gen:02d}_{uid:05d}.mid")
-
-        temp_midis = []
-        for i, dna in enumerate(ind.dna_list):
-            tmp = os.path.join(self.output_dir, f"_tmp_gen{gen}_{uid}_src{i}.mid")
-            evolver_mod._write_dna_as_midi(dna, tmp)
-            temp_midis.append(tmp)
-
-        if not temp_midis:
-            return 0.0, None, None, 0.0, 0.0
-
-        p = ind.params
-        cmd = [sys.executable, self.mixer_script] + temp_midis
-        cmd += ['--output', out_path]
-        cmd += ['--bars', str(p.get('bars', 16))]
-        cmd += ['--mode', p.get('mode', 'auto')]
-        cmd += ['--seed', str(p.get('seed', 42))]
-        cmd += ['--surprise', str(p.get('surprise', 0.08))]
-        cmd += ['--rhythm_strength', str(p.get('rhythm_strength', 1.0))]
-        if p.get('tempo'):
-            cmd += ['--tempo', str(p['tempo'])]
-        if p.get('no_percussion'):
-            cmd += ['--no-percussion']
-        for mt_key in ['mt_density', 'mt_harmony_complexity', 'mt_register', 'mt_swing']:
-            val = p.get(mt_key)
-            if val:
-                cmd += ['--' + mt_key.replace('_', '-'), val]
-
+        key = ind.key()
+        if key in self.cache:
+            return self.cache[key]
+        fail = (0.0, None, None, 0.0, 0.0)
+        out_path = os.path.join(self.output_dir, f"gen{ind.generation:02d}_{key}.mid")
+        settings = {'bars': self.params_base['bars'],
+                    'no_percussion': self.params_base.get('no_percussion', False)}
+        cmd = evolver_mod.build_command(
+            ind.genes, out_path, self.mixer_script, self.source_paths, settings)
         if self.verbose:
             print(f"    CMD: {' '.join(cmd[:6])} … [{len(cmd)} args]")
-
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            if result.returncode != 0:
-                if self.verbose:
-                    print(f"    ⚠ Error: {result.stderr[-200:]}")
-                for t in temp_midis:
-                    try: os.remove(t)
-                    except: pass
-                return 0.0, None, None, 0.0, 0.0
-        except (subprocess.TimeoutExpired, Exception) as e:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
+            return fail
+        if result.returncode != 0 or not os.path.exists(out_path):
+            self.last_error = result.stderr[-400:]
             if self.verbose:
-                print(f"    ⚠ {type(e).__name__}: {e}")
-            for t in temp_midis:
-                try: os.remove(t)
-                except: pass
-            return 0.0, None, None, 0.0, 0.0
-
-        for t in temp_midis:
-            try: os.remove(t)
-            except: pass
-
-        if not os.path.exists(out_path):
-            return 0.0, None, None, 0.0, 0.0
-
+                print(f"    ⚠ Error: {self.last_error}")
+            return fail
         fitness, vec, sim_d, sim_r = _score_midi_for_fitness(
             out_path, self.vec_desired, self.vec_rejected,
             self.attraction, self.repulsion, self.musical_weight, self.key_obj,
             vec_reference=self.vec_reference
         )
-        return fitness, out_path, vec, sim_d, sim_r
+        self.cache[key] = (fitness, out_path, vec, sim_d, sim_r)
+        return self.cache[key]
 
     def _evaluate_population(self, population, generation):
         print(f"  Evaluando {len(population)} individuos (gen {generation})…")
@@ -786,8 +750,14 @@ class CounterexampleEvolver:
         deduped = []
         for entry in self.best_ever:
             path = entry[1].midi_path
-            if path not in seen:
-                seen.add(path)
+            # deduplicar por contenido: genotipos distintos pueden sonar igual
+            try:
+                with open(path, 'rb') as fh:
+                    huella = fh.read()
+            except OSError:
+                huella = path
+            if huella not in seen:
+                seen.add(huella)
                 deduped.append(entry)
         self.best_ever = deduped[:self.top_n * 3]
 
@@ -805,6 +775,9 @@ class CounterexampleEvolver:
 
         population = self._seed_population()
         self._evaluate_population(population, generation=0)
+        if not any(ind.midi_path for ind in population):
+            raise SystemExit("ERROR: el mezclador no generó ningún candidato.\n"
+                             + self.last_error)
         population.sort(key=lambda ind: -ind.fitness)
         self._update_best(population)
 
@@ -867,8 +840,7 @@ def export_results(evolver_obj, top_n, output_dir):
         print(f"  #{rank}  fitness={fitness:.4f}  "
               f"sim_deseado={sim_d:.3f}  sim_rechazado={sim_r:.3f}")
         print(f"      gen={ind.generation}  "
-              f"modo={ind.params.get('mode','?')}  "
-              f"seed={ind.params.get('seed','?')}")
+              f"modo={ind.genes['mode']}  seed={ind.genes['seed']}")
         print(f"      → {dest}")
     return exported
 
@@ -1252,8 +1224,19 @@ def main():
         repulsion      = args.repulsion,
         musical_weight = args.musical_weight,
         verbose        = args.verbose,
+        source_paths   = [args.reference],
     )
     ce.run()
+    # ¿Ha servido de algo evolucionar? Comparar con la propia referencia.
+    base_fit = _score_midi_for_fitness(
+        args.reference, vec_desired, vec_rejected, args.attraction,
+        args.repulsion, args.musical_weight, ce.key_obj, vec_reference=vec_ref)[0]
+    best_fit = ce.best_ever[0][0] if ce.best_ever else 0.0
+    print(f"\n  Referencia sin tocar: fitness={base_fit:.3f}  |  "
+          f"mejor candidato: {best_fit:.3f}")
+    if best_fit <= base_fit:
+        print("  [AVISO] Ningún candidato mejora a la referencia: el mezclador no "
+              "alcanza la dirección pedida con este material.")
 
     # ── Exportar resultados ───────────────────────────────────────────────────
     exported = export_results(ce, args.top, args.output_dir)

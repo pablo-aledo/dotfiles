@@ -126,7 +126,7 @@ Ejemplos de uso
       muscriptor_transcribe.py transcribe audio.wav -f json -o eventos.json
       muscriptor_transcribe.py transcribe audio.wav -f jsonl -o - > eventos.jsonl
       muscriptor_transcribe.py transcribe audio.wav -m large -d cuda
-      muscriptor_transcribe.py transcribe audio.wav --instruments "piano,cello"
+      muscriptor_transcribe.py transcribe audio.wav --instruments "acoustic_piano,cello"
       muscriptor_transcribe.py list-instruments
 """
 

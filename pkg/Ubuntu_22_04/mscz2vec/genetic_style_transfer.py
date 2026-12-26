@@ -1123,13 +1123,225 @@ def _velocity_shape_multiplier(position: float, shape_val: float) -> float:
         return 0.7 + 0.6 * math.sin(math.pi * position)
 
 
+def _resolve_overlaps(notes: list) -> list:
+    """
+    Evita solapes de la misma altura y canal (cortarían notas o las dejarían
+    colgadas). Las notas originales tienen prioridad: una anterior se recorta al
+    empezar la siguiente; una añadida que choque con cualquier otra se descarta.
+    Cada nota es [on, off, canal, altura, velocidad, añadida].
+    """
+    kept: dict = {}
+    for n in sorted(notes, key=lambda x: (x[5], x[0])):
+        same = kept.setdefault((n[2], n[3]), [])
+        if n[5]:
+            if any(n[0] < o[1] and o[0] < n[1] for o in same):
+                continue
+        elif same and same[-1][1] > n[0]:
+            same[-1][1] = n[0]
+        same.append(n)
+    return [n for lst in kept.values() for n in lst if n[1] > n[0]]
+
+
+def _build_track(others: list, notes: list, end_tick: int) -> "mido.MidiTrack":
+    """Serializa eventos en tiempo ABSOLUTO: offs, después el resto, después ons."""
+    events = [(tick, 1, msg) for tick, msg in others]
+    for on, off, ch, pitch, vel, _ in _resolve_overlaps(notes):
+        events.append((on, 2, mido.Message("note_on", channel=ch, note=pitch, velocity=vel)))
+        events.append((off, 0, mido.Message("note_off", channel=ch, note=pitch, velocity=0)))
+    events.sort(key=lambda e: (e[0], e[1]))
+    track = mido.MidiTrack()
+    last = 0
+    for tick, _, msg in events:
+        track.append(msg.copy(time=tick - last))
+        last = tick
+    track.append(mido.MetaMessage("end_of_track", time=max(0, end_tick - last)))
+    return track
+
+
+def _transform_midi(mid, params_at, collect_log: bool = False) -> tuple:
+    """
+    Motor único de transformación. `params_at(tick, track_idx, role)` devuelve
+    los parámetros vigentes. Cada nota se trata como un par on/off en tiempo
+    absoluto, de modo que ningún operador desplaza a las demás.
+    """
+    tpb = mid.ticks_per_beat or 480
+    rng = random.Random(42)
+    event_log: list = []
+
+    all_notes = [m.note for t in mid.tracks for m in t
+                 if m.type == "note_on" and m.velocity > 0]
+    tonal_root, tonal_mode = detect_tonality(all_notes)
+    scale_pcs = scale_notes_set(tonal_root, tonal_mode)
+    track_stats = get_track_stats(mid)
+    track_roles = [detect_track_role(t, track_stats) for t in mid.tracks]
+
+    # Emparejar note_on/note_off por pista
+    parsed = []   # (notas, otros mensajes, tick final)
+    for track in mid.tracks:
+        tick, notes, others, pending = 0, [], [], {}
+        for msg in track:
+            tick += msg.time
+            if msg.type == "note_on" and msg.velocity > 0:
+                note = [tick, None, msg]
+                notes.append(note)
+                pending.setdefault((msg.channel, msg.note), []).append(note)
+            elif msg.type in ("note_on", "note_off"):
+                queue = pending.get((msg.channel, msg.note))
+                if queue:
+                    queue.pop(0)[1] = tick
+            elif msg.type != "end_of_track":
+                others.append((tick, msg))
+        for note in notes:
+            if note[1] is None:
+                note[1] = tick
+        parsed.append((notes, others, tick))
+
+    total_ticks = max([end for _, _, end in parsed] + [1])
+    durations = [off - on for notes, _, _ in parsed for on, off, _ in notes]
+    subdiv_threshold = float(np.median(durations)) if durations else tpb
+
+    new_mid = mido.MidiFile(type=mid.type, ticks_per_beat=tpb)
+    bass_notes: list = []
+
+    for ti, (notes, others, end_tick) in enumerate(parsed):
+        role = track_roles[ti] if ti < len(track_roles) else "accompaniment"
+
+        out_others = []
+        for tick, msg in others:
+            if msg.type == "set_tempo":
+                factor = float(params_at(tick, ti, role).get("tempo_factor", 1.0))
+                tempo = int(np.clip(msg.tempo / max(factor, 0.01), 60_000, 4_000_000))
+                msg = msg.copy(tempo=tempo)
+            out_others.append((tick, msg))
+
+        out: list = []
+        recent: list = []
+        for on, off, msg in notes:
+            p = params_at(on, ti, role)
+            thin = float(p.get("density_thin", 0.0))
+            if thin > 0 and rng.random() < thin:
+                if collect_log:
+                    event_log.append({
+                        "op": "density_thin", "tick": on, "note_orig": msg.note,
+                        "vel_orig": msg.velocity, "action": "eliminated"})
+                continue
+
+            shift = (int(round(p.get("pitch_shift", 0))) +
+                     int(round(p.get("register_shift", 0))))
+            pitch = msg.note + shift
+            remap_lo = float(p.get("register_remap_low", 0.0))
+            remap_hi = float(p.get("register_remap_high", 1.0))
+            if remap_lo > 0.0 or remap_hi < 1.0:
+                lo, hi = int(remap_lo * 127), int(remap_hi * 127)
+                if hi > lo:
+                    pitch = int(np.clip(lo + (pitch - 21) / 87.0 * (hi - lo), lo, hi))
+            pitch = int(np.clip(pitch, 0, 127))
+            modal = float(p.get("modal_remap", 0.0))
+            if modal > 0 and rng.random() < modal:
+                pitch = nearest_scale_note(pitch, scale_pcs)
+            recent = (recent + [pitch])[-8:]
+
+            shape = _velocity_shape_multiplier(on / total_ticks,
+                                               float(p.get("velocity_shape", 0.0)))
+            vel = int(np.clip(msg.velocity * float(p.get("velocity_scale", 1.0)) * shape
+                              + int(round(p.get("velocity_offset", 0))), 1, 127))
+
+            start = on
+            quant = float(p.get("quantize_strength", 0.0))
+            grid = tpb // 4
+            if quant > 0 and grid > 0:
+                start = max(0, int(round(on + quant * (round(on / grid) * grid - on))))
+            dur = max(1, off - on)
+
+            subdiv = float(p.get("note_subdivision", 0.0))
+            if subdiv > 0 and rng.random() < subdiv and dur > subdiv_threshold * 0.8:
+                parts = rng.choice([2, 2, 4])
+                parts = max(1, min(parts, dur // max(1, tpb // 8)))
+                if parts > 1:
+                    bounds = [start + i * dur // parts for i in range(parts + 1)]
+                    out += [[a, b, msg.channel, pitch, vel, False]
+                            for a, b in zip(bounds, bounds[1:])]
+                    if collect_log:
+                        event_log.append({
+                            "op": "note_subdivision", "tick": on,
+                            "note_orig": msg.note, "note_new": pitch,
+                            "vel_orig": msg.velocity, "vel_new": vel,
+                            "n_parts": parts, "part_dur_ticks": dur // parts,
+                            "action": f"subdivided_into_{parts}"})
+                    continue
+
+            out.append([start, start + dur, msg.channel, pitch, vel, False])
+            if collect_log:
+                applied = []
+                if pitch != msg.note:
+                    applied.append(f"pitch:{msg.note}->{pitch}")
+                if vel != msg.velocity:
+                    applied.append(f"vel:{msg.velocity}->{vel}")
+                if start != on:
+                    applied.append("quant")
+                event_log.append({
+                    "op": "note_on", "tick": on, "track": ti, "channel": msg.channel,
+                    "note_orig": msg.note, "note_new": pitch,
+                    "vel_orig": msg.velocity, "vel_new": vel,
+                    "time_orig": on, "time_new": start,
+                    "ops_applied": applied, "action": "transformed"})
+
+            added_end = start + min(dur, tpb // 2)
+            double = float(p.get("density_double", 0.0))
+            if double > 0 and rng.random() < double:
+                interval = rng.choice([3, 4, 7, -3, -4])
+                doubled = int(np.clip(pitch + interval, 0, 127))
+                out.append([start, added_end, msg.channel, doubled, max(1, vel - 20), True])
+                if collect_log:
+                    event_log.append({
+                        "op": "density_double", "tick": on, "note_base": pitch,
+                        "note_doubled": doubled, "interval": interval,
+                        "action": "added_harmony"})
+
+            harm = float(p.get("harmony_density", 0.0))
+            if harm > 0 and rng.random() < harm:
+                chord = infer_chord(recent, tonal_root, tonal_mode)
+                cands = [pitch + d for d in range(-12, 13)
+                         if d and (pitch + d) % 12 in chord and 0 <= pitch + d <= 127]
+                if cands:
+                    extra = min(cands, key=lambda x: abs(x - pitch))
+                    out.append([start, added_end, msg.channel, extra,
+                                int(np.clip(vel * 0.7, 1, 127)), True])
+                    if collect_log:
+                        event_log.append({
+                            "op": "harmony_density", "tick": on, "note_base": pitch,
+                            "note_harmony": extra, "chord_pcs": chord,
+                            "action": "added_chord_tone"})
+
+            bass = float(p.get("bass_ostinato_prob", 0.0))
+            if bass > 0 and rng.random() < bass:
+                low = int(np.clip(pitch - rng.choice([12, 19, 24]), 0, 55))
+                bass_vel = int(np.clip(vel * 0.75, 30, 100))
+                bass_notes.append([start, start + tpb // 2, 2, low, bass_vel, True])
+                if collect_log:
+                    event_log.append({
+                        "op": "bass_ostinato", "tick": on, "note_trigger": pitch,
+                        "note_bass": low, "vel_bass": bass_vel, "action": "added_bass"})
+
+        last_off = max([n[1] for n in out] + [end_tick])
+        new_mid.tracks.append(_build_track(out_others, out, last_off))
+
+    if bass_notes:
+        program = [(0, mido.Message("program_change", channel=2, program=32))]
+        new_mid.tracks.append(
+            _build_track(program, bass_notes, max(n[1] for n in bass_notes)))
+        if new_mid.type == 0:
+            new_mid.type = 1
+
+    return new_mid, event_log
+
+
 def apply_transforms(midi_path: str, params: dict,
                      output_path: str,
                      verbose: bool = False,
                      collect_log: bool = False) -> "bool | tuple[bool, list[dict]]":
     """
-    Aplica el dict de transformaciones (v2) a un MIDI y guarda el resultado.
-    Incluye los 4 nuevos operadores estructurales.
+    Aplica el dict de transformaciones a un MIDI y guarda el resultado.
 
     Si collect_log=True retorna (ok, event_log) donde event_log es una lista
     de dicts describiendo cada transformación aplicada nota a nota.
@@ -1140,340 +1352,27 @@ def apply_transforms(midi_path: str, params: dict,
         print(f"  [ERROR] No se pudo leer {midi_path}: {e}")
         return (False, []) if collect_log else False
 
-    event_log: list[dict] = []  # solo se rellena si collect_log=True
+    track_params = params.get("_track_params")
 
-    # Extraer parámetros
-    pitch_shift    = int(round(params.get("pitch_shift", 0)))
-    tempo_factor   = float(params.get("tempo_factor", 1.0))
-    vel_scale      = float(params.get("velocity_scale", 1.0))
-    vel_offset     = int(round(params.get("velocity_offset", 0)))
-    thin_prob      = float(params.get("density_thin", 0.0))
-    double_prob    = float(params.get("density_double", 0.0))
-    quant_strength = float(params.get("quantize_strength", 0.0))
-    reg_shift      = int(round(params.get("register_shift", 0)))
-    subdiv_prob    = float(params.get("note_subdivision", 0.0))
-    remap_lo       = float(params.get("register_remap_low", 0.0))
-    remap_hi       = float(params.get("register_remap_high", 1.0))
-    bass_prob      = float(params.get("bass_ostinato_prob", 0.0))
-    vel_shape      = float(params.get("velocity_shape", 0.0))
-    modal_strength = float(params.get("modal_remap", 0.0))        # v3.0
-    harm_density   = float(params.get("harmony_density", 0.0))    # v3.0
-
-    # v3.0 — parámetros per-track (si existen en el dict)
-    track_params: Optional[list[dict]] = params.get("_track_params", None)
-
-    total_shift = pitch_shift + reg_shift
-    tpb = mid.ticks_per_beat or 480
-    rng = random.Random(42)
-
-    # v3.0 — Detectar tonalidad del MIDI para modal_remap y harmony_density
-    all_notes_global: list[int] = []
-    for track in mid.tracks:
-        for msg in track:
-            if msg.type == "note_on" and msg.velocity > 0:
-                all_notes_global.append(msg.note)
-    tonal_root, tonal_mode = detect_tonality(all_notes_global)
-    scale_pcs = scale_notes_set(tonal_root, tonal_mode)
-
-    # v3.0 — Detectar rol de cada pista
-    track_stats = get_track_stats(mid)
-    track_roles = [detect_track_role(t, track_stats) for t in mid.tracks]
-
-    # Pre-calcular duración total para position-based transforms
-    total_ticks = 0
-    for track in mid.tracks:
-        t = 0
-        for msg in track:
-            t += msg.time
-        total_ticks = max(total_ticks, t)
-    total_ticks = max(total_ticks, 1)
-
-    # Primer pase: recopilar note_on/note_off para calcular duraciones (necesario para subdivide)
-    # Estructura: channel+note → (abs_tick_on, velocity)
-    pending_on: dict[tuple, tuple] = {}
-    note_durations: dict[tuple, list] = {}  # (ch, note, abs_tick_on) → dur_ticks
-
-    for track in mid.tracks:
-        abs_tick = 0
-        for msg in track:
-            abs_tick += msg.time
-            if msg.type == "note_on" and msg.velocity > 0:
-                key = (msg.channel, msg.note)
-                pending_on[key] = (abs_tick, msg.velocity)
-            elif msg.type in ("note_off",) or (msg.type == "note_on" and msg.velocity == 0):
-                key = (msg.channel, msg.note)
-                if key in pending_on:
-                    on_tick, vel = pending_on.pop(key)
-                    dur = abs_tick - on_tick
-                    note_durations.setdefault(key, []).append((on_tick, dur))
-
-    # Determinar umbral de "nota larga" para subdivisión (mediana de duraciones)
-    all_durs = [d for lst in note_durations.values() for _, d in lst]
-    subdiv_threshold = float(np.median(all_durs)) if all_durs else tpb
-
-    new_mid = mido.MidiFile(ticks_per_beat=tpb)
-    bass_track = mido.MidiTrack()  # pista de bajo ostinato (MEJORA 1c)
-
-    # ── Primer track de bajo si bass_prob > 0 ───────────────────────────
-    has_bass_notes = False
-
-    for track_idx, track in enumerate(mid.tracks):
-        new_track = mido.MidiTrack()
-        new_mid.tracks.append(new_track)
-
-        # v3.0 — aplicar parámetros diferenciados por rol de pista
-        role = track_roles[track_idx] if track_idx < len(track_roles) else "accompaniment"
-        if track_params and track_idx < len(track_params):
-            tp = track_params[track_idx]
+    def params_at(tick: int, track_idx: int, role: str) -> dict:
+        if track_params and track_idx < len(track_params) and track_params[track_idx]:
+            return {**params, **track_params[track_idx]}
+        p = dict(params)
+        scale = p.get("velocity_scale", 1.0)
+        if role == "bass":
+            p["velocity_scale"] = scale * 0.85
+            p["note_subdivision"] = p.get("note_subdivision", 0.0) * 0.3
+            p["modal_remap"] = p.get("modal_remap", 0.0) * 0.5
+            p["harmony_density"] = 0.0
+        elif role == "melody":
+            p["velocity_scale"] = scale * 1.05
         else:
-            tp = {}
+            p["velocity_scale"] = scale * 0.9
+            p["note_subdivision"] = p.get("note_subdivision", 0.0) * 0.6
+            p["harmony_density"] = p.get("harmony_density", 0.0) * 0.5
+        return p
 
-        # Override por rol: si hay _track_params explícitos los usamos,
-        # si no, aplicar ajustes heurísticos según el rol detectado
-        eff_vel_scale  = float(tp.get("velocity_scale",  vel_scale))
-        eff_vel_offset = int(round(tp.get("velocity_offset", vel_offset)))
-        eff_subdiv     = float(tp.get("note_subdivision",   subdiv_prob))
-        eff_thin       = float(tp.get("density_thin",        thin_prob))
-        eff_modal      = float(tp.get("modal_remap",         modal_strength))
-        eff_harm       = float(tp.get("harmony_density",     harm_density))
-        eff_shift      = int(round(tp.get("pitch_shift",     total_shift)))
-
-        # Ajustes heurísticos por rol cuando no hay override explícito
-        if not tp:
-            if role == "bass":
-                eff_vel_scale  = vel_scale * 0.85
-                eff_subdiv     = subdiv_prob * 0.3   # bajo: menos subdivisión
-                eff_modal      = modal_strength * 0.5
-                eff_harm       = 0.0                 # bajo: no añadir armonías
-            elif role == "melody":
-                eff_vel_scale  = vel_scale * 1.05
-                eff_harm       = harm_density        # melodía: puede añadir notas de acorde
-                eff_modal      = modal_strength
-            else:  # accompaniment
-                eff_vel_scale  = vel_scale * 0.9
-                eff_subdiv     = subdiv_prob * 0.6
-                eff_harm       = harm_density * 0.5
-
-        abs_tick = 0
-        pending_doubles = []
-        recent_notes: list[int] = []   # ventana para inferir acorde activo
-
-        for msg in track:
-            abs_tick += msg.time
-            position = abs_tick / total_ticks  # posición 0-1 en la pieza
-
-            # ── Tempo ────────────────────────────────────────────────────────
-            if msg.type == "set_tempo":
-                new_tempo = int(msg.tempo / max(tempo_factor, 0.01))
-                new_tempo = int(np.clip(new_tempo, 60_000, 4_000_000))
-                new_track.append(msg.copy(tempo=new_tempo))
-                continue
-
-            if msg.type in ("note_on", "note_off"):
-                # ── Density thinning ─────────────────────────────────────────
-                if msg.type == "note_on" and msg.velocity > 0 and eff_thin > 0:
-                    if rng.random() < eff_thin:
-                        if collect_log:
-                            event_log.append({
-                                "op": "density_thin", "tick": abs_tick,
-                                "note_orig": msg.note, "vel_orig": msg.velocity,
-                                "action": "eliminated",
-                            })
-                        continue
-
-                # ── Pitch shift + register remap ─────────────────────────────
-                new_note = msg.note + eff_shift
-                # Register remap: comprime/expande el rango de alturas (MEJORA 1b)
-                if remap_lo > 0.0 or remap_hi < 1.0:
-                    lo_midi = int(remap_lo * 127)
-                    hi_midi = int(remap_hi * 127)
-                    if hi_midi > lo_midi:
-                        # Remap lineal del rango original (21-108) al nuevo rango
-                        orig_range = 87.0
-                        new_range = hi_midi - lo_midi
-                        remapped = lo_midi + (new_note - 21) / orig_range * new_range
-                        new_note = int(np.clip(remapped, lo_midi, hi_midi))
-                new_note = int(np.clip(new_note, 0, 127))
-
-                # ── Modal remap (MEJORA B): ajustar a la escala detectada ───────
-                if eff_modal > 0 and msg.type == "note_on" and msg.velocity > 0:
-                    if rng.random() < eff_modal:
-                        new_note = nearest_scale_note(new_note, scale_pcs)
-
-                # Mantener ventana de notas recientes para inferencia de acorde
-                if msg.type == "note_on" and msg.velocity > 0:
-                    recent_notes.append(new_note)
-                    if len(recent_notes) > 8:
-                        recent_notes.pop(0)
-
-                # ── Velocity transform + shape ───────────────────────────────
-                if msg.type == "note_on" and msg.velocity > 0:
-                    shape_mult = _velocity_shape_multiplier(position, vel_shape)
-                    new_vel = int(msg.velocity * eff_vel_scale * shape_mult + eff_vel_offset)
-                    new_vel = int(np.clip(new_vel, 1, 127))
-                else:
-                    new_vel = msg.velocity
-
-                # ── Quantización ─────────────────────────────────────────────
-                time = msg.time
-                quant_applied = False
-                if quant_strength > 0 and time > 0:
-                    grid = tpb // 4
-                    if grid > 0:
-                        nearest = round(time / grid) * grid
-                        old_time = time
-                        time = int(time + quant_strength * (nearest - time))
-                        time = max(0, time)
-                        quant_applied = (time != old_time)
-
-                # ── Note subdivision (MEJORA 1a) ──────────────────────────────
-                # Subdivide notas largas en N notas más cortas (aumenta densidad)
-                if (msg.type == "note_on" and msg.velocity > 0
-                        and eff_subdiv > 0 and rng.random() < eff_subdiv):
-                    # Buscar duración de esta nota
-                    key = (msg.channel, msg.note)
-                    note_dur = subdiv_threshold
-                    for on_t, dur in note_durations.get(key, []):
-                        if abs(on_t - abs_tick) < tpb // 2:
-                            note_dur = dur
-                            break
-                    if note_dur > subdiv_threshold * 0.8:
-                        n_parts = rng.choice([2, 2, 4])  # mayoría en 2
-                        part_dur = max(tpb // 8, int(note_dur / n_parts))
-                        if collect_log:
-                            event_log.append({
-                                "op": "note_subdivision", "tick": abs_tick,
-                                "note_orig": msg.note, "note_new": new_note,
-                                "vel_orig": msg.velocity, "vel_new": new_vel,
-                                "n_parts": n_parts, "part_dur_ticks": part_dur,
-                                "action": f"subdivided_into_{n_parts}",
-                            })
-                        # Emitir N nota_on / nota_off cortos
-                        first = True
-                        for _ in range(n_parts):
-                            on_t = time if first else 0
-                            first = False
-                            on_msg = mido.Message("note_on", channel=msg.channel,
-                                                   note=new_note, velocity=new_vel, time=on_t)
-                            off_msg = mido.Message("note_off", channel=msg.channel,
-                                                    note=new_note, velocity=0, time=part_dur)
-                            new_track.append(on_msg)
-                            new_track.append(off_msg)
-                        continue  # no añadir el mensaje original
-
-                # ── Logging de transformaciones básicas ───────────────────────
-                if collect_log and msg.type == "note_on" and msg.velocity > 0:
-                    ops_applied = []
-                    if total_shift != 0:
-                        ops_applied.append(f"pitch:{msg.note}->{new_note}({total_shift:+d}st)")
-                    if msg.velocity != new_vel:
-                        ops_applied.append(f"vel:{msg.velocity}->{new_vel}")
-                    if quant_applied:
-                        ops_applied.append(f"quant")
-                    event_log.append({
-                        "op": "note_on",
-                        "tick": abs_tick,
-                        "track": mid.tracks.index(track),
-                        "channel": msg.channel,
-                        "note_orig": msg.note,
-                        "note_new": new_note,
-                        "vel_orig": msg.velocity,
-                        "vel_new": new_vel,
-                        "time_orig": msg.time,
-                        "time_new": time,
-                        "ops_applied": ops_applied,
-                        "action": "transformed",
-                    })
-
-                new_msg = msg.copy(note=new_note, velocity=new_vel, time=time)
-                new_track.append(new_msg)
-
-                # ── Density doubling ──────────────────────────────────────────
-                if (msg.type == "note_on" and msg.velocity > 0
-                        and double_prob > 0 and rng.random() < double_prob):
-                    interval = rng.choice([3, 4, 7, -3, -4])
-                    doubled = int(np.clip(new_note + interval, 0, 127))
-                    new_track.append(mido.Message("note_on", channel=msg.channel,
-                                                   note=doubled, velocity=max(1, new_vel - 20),
-                                                   time=0))
-                    pending_doubles.append(
-                        mido.Message("note_off", channel=msg.channel,
-                                     note=doubled, velocity=0, time=tpb // 2))
-                    if collect_log:
-                        event_log.append({
-                            "op": "density_double", "tick": abs_tick,
-                            "note_base": new_note, "note_doubled": doubled,
-                            "interval": interval, "action": "added_harmony",
-                        })
-
-                # ── Harmony density (MEJORA B): nota del acorde activo ────────
-                if (msg.type == "note_on" and msg.velocity > 0
-                        and eff_harm > 0 and rng.random() < eff_harm):
-                    chord_pcs = infer_chord(recent_notes, tonal_root, tonal_mode)
-                    # Elegir una nota del acorde que no sea la actual
-                    chord_candidates = [
-                        new_note + delta
-                        for delta in range(-12, 13)
-                        if (new_note + delta) % 12 in chord_pcs
-                        and delta != 0
-                        and 0 <= new_note + delta <= 127
-                    ]
-                    if chord_candidates:
-                        # Preferir el intervalo más cercano
-                        harm_note = min(chord_candidates, key=lambda n: abs(n - new_note))
-                        harm_vel  = int(np.clip(new_vel * 0.7, 1, 127))
-                        new_track.append(mido.Message("note_on", channel=msg.channel,
-                                                       note=harm_note, velocity=harm_vel,
-                                                       time=0))
-                        pending_doubles.append(
-                            mido.Message("note_off", channel=msg.channel,
-                                         note=harm_note, velocity=0, time=tpb // 2))
-                        if collect_log:
-                            event_log.append({
-                                "op": "harmony_density", "tick": abs_tick,
-                                "note_base": new_note, "note_harmony": harm_note,
-                                "chord_pcs": chord_pcs, "action": "added_chord_tone",
-                            })
-
-                # ── Bass ostinato (MEJORA 1c) ─────────────────────────────────
-                # Añade notas de bajo en el canal 2 (programa 32 = fingered bass)
-                if (msg.type == "note_on" and msg.velocity > 0
-                        and bass_prob > 0 and rng.random() < bass_prob):
-                    bass_note = int(np.clip(new_note - rng.choice([12, 19, 24]), 0, 55))
-                    bass_vel  = int(np.clip(new_vel * 0.75, 30, 100))
-                    bass_track.append(mido.Message("note_on", channel=2,
-                                                    note=bass_note, velocity=bass_vel, time=0))
-                    bass_track.append(mido.Message("note_off", channel=2,
-                                                    note=bass_note, velocity=0, time=tpb // 2))
-                    has_bass_notes = True
-                    if collect_log:
-                        event_log.append({
-                            "op": "bass_ostinato", "tick": abs_tick,
-                            "note_trigger": new_note, "note_bass": bass_note,
-                            "vel_bass": bass_vel, "action": "added_bass",
-                        })
-
-                # Insertar doubles pendientes
-                if pending_doubles and msg.type == "note_off":
-                    for d in pending_doubles:
-                        new_track.append(d)
-                    pending_doubles.clear()
-
-            else:
-                new_track.append(msg)
-
-        for d in pending_doubles:
-            new_track.append(d)
-
-    # Añadir pista de bajo si tiene contenido
-    if has_bass_notes and len(bass_track) > 0:
-        setup = mido.MidiTrack()
-        setup.append(mido.Message("program_change", channel=2, program=32, time=0))
-        for msg in bass_track:
-            setup.append(msg)
-        setup.append(mido.MetaMessage("end_of_track", time=0))
-        new_mid.tracks.append(setup)
-
+    new_mid, event_log = _transform_midi(mid, params_at, collect_log)
     try:
         new_mid.save(_ensure_parent(output_path))
         return (True, event_log) if collect_log else True
@@ -1496,192 +1395,30 @@ def apply_transforms_segmented(midi_path: str,
         print(f"  [ERROR] No se pudo leer {midi_path}: {e}")
         return False
 
-    tpb = mid.ticks_per_beat or 480
     n_segs = len(seg_params)
+    total_ticks = max([sum(m.time for m in t) for t in mid.tracks] + [1])
+    neutral = neutral_params()
 
-    total_ticks = 0
-    for track in mid.tracks:
-        t = 0
-        for msg in track:
-            t += msg.time
-        total_ticks = max(total_ticks, t)
-    total_ticks = max(total_ticks, 1)
+    def params_at(tick: int, track_idx: int, role: str) -> dict:
+        pos = tick / total_ticks * n_segs
+        lo = int(min(pos, n_segs - 1))
+        hi = min(lo + 1, n_segs - 1)
+        frac = pos - lo
+        p = {name: seg_params[lo].get(name, neutral[name]) * (1 - frac) +
+                   seg_params[hi].get(name, neutral[name]) * frac
+             for name in TRANSFORM_PARAM_NAMES}
+        if role == "bass":
+            p["velocity_scale"] *= 0.85
+            p["note_subdivision"] *= 0.3
+            p["harmony_density"] = 0.0
+        elif role == "melody":
+            p["velocity_scale"] *= 1.05
+        else:
+            p["velocity_scale"] *= 0.9
+            p["note_subdivision"] *= 0.6
+        return p
 
-    def interp_params(tick: int) -> dict:
-        pos   = tick / total_ticks * n_segs
-        seg_lo = int(min(pos, n_segs - 1))
-        seg_hi = min(seg_lo + 1, n_segs - 1)
-        t      = pos - seg_lo
-        p_lo   = seg_params[seg_lo]
-        p_hi   = seg_params[seg_hi]
-        return {name: p_lo.get(name, neutral_params()[name]) * (1 - t) +
-                       p_hi.get(name, neutral_params()[name]) * t
-                for name in TRANSFORM_PARAM_NAMES}
-
-    # Build by delegating to apply_transforms with interpolated params per message
-    # For simplicity we use a combined params dict that encodes segmented info
-    # via the _track_params slot for the first segment, then override per-note.
-    # Full implementation: reconstruct MIDI tick by tick.
-    rng_g = random.Random(42)
-    all_notes_g: list[int] = []
-    for tr in mid.tracks:
-        for m in tr:
-            if m.type == "note_on" and m.velocity > 0:
-                all_notes_g.append(m.note)
-    tonal_root_g, tonal_mode_g = detect_tonality(all_notes_g)
-    scale_pcs_g = scale_notes_set(tonal_root_g, tonal_mode_g)
-    track_stats_g = get_track_stats(mid)
-    track_roles_g = [detect_track_role(t, track_stats_g) for t in mid.tracks]
-
-    pending_on_d: dict = {}
-    note_durations_g: dict = {}
-    for tr in mid.tracks:
-        at = 0
-        for m in tr:
-            at += m.time
-            if m.type == "note_on" and m.velocity > 0:
-                pending_on_d[(m.channel, m.note)] = at
-            elif m.type in ("note_off",) or (m.type == "note_on" and m.velocity == 0):
-                key = (m.channel, m.note)
-                if key in pending_on_d:
-                    on_t = pending_on_d.pop(key)
-                    note_durations_g.setdefault(key, []).append((on_t, at - on_t))
-    all_durs_g = [d for lst in note_durations_g.values() for _, d in lst]
-    subdiv_thresh_g = float(np.median(all_durs_g)) if all_durs_g else tpb
-
-    new_mid = mido.MidiFile(ticks_per_beat=tpb)
-    bass_tr = mido.MidiTrack()
-    has_bass = False
-
-    for ti, track in enumerate(mid.tracks):
-        new_tr = mido.MidiTrack()
-        new_mid.tracks.append(new_tr)
-        role = track_roles_g[ti] if ti < len(track_roles_g) else "accompaniment"
-        abs_tick = 0
-        pd = []
-        recent_n: list[int] = []
-
-        for msg in track:
-            abs_tick += msg.time
-            p = interp_params(abs_tick)
-
-            if role == "bass":
-                p["velocity_scale"] = p.get("velocity_scale", 1.0) * 0.85
-                p["note_subdivision"] = p.get("note_subdivision", 0.0) * 0.3
-                p["harmony_density"] = 0.0
-            elif role == "melody":
-                p["velocity_scale"] = p.get("velocity_scale", 1.0) * 1.05
-            else:
-                p["velocity_scale"] = p.get("velocity_scale", 1.0) * 0.9
-                p["note_subdivision"] = p.get("note_subdivision", 0.0) * 0.6
-
-            if msg.type == "set_tempo":
-                tf = float(p.get("tempo_factor", 1.0))
-                nt = int(np.clip(msg.tempo / max(tf, 0.01), 60_000, 4_000_000))
-                new_tr.append(msg.copy(tempo=nt))
-                continue
-
-            if msg.type in ("note_on", "note_off"):
-                thin = float(p.get("density_thin", 0.0))
-                if msg.type == "note_on" and msg.velocity > 0 and thin > 0:
-                    if rng_g.random() < thin:
-                        continue
-
-                ts = int(round(p.get("pitch_shift", 0))) + int(round(p.get("register_shift", 0)))
-                nn = int(np.clip(msg.note + ts, 0, 127))
-                if float(p.get("modal_remap", 0.0)) > 0 and msg.type == "note_on" and msg.velocity > 0:
-                    if rng_g.random() < p["modal_remap"]:
-                        nn = nearest_scale_note(nn, scale_pcs_g)
-
-                if msg.type == "note_on" and msg.velocity > 0:
-                    recent_n.append(nn)
-                    if len(recent_n) > 8:
-                        recent_n.pop(0)
-                    sm = _velocity_shape_multiplier(abs_tick / total_ticks,
-                                                     float(p.get("velocity_shape", 0.0)))
-                    nv = int(np.clip(msg.velocity * float(p.get("velocity_scale", 1.0)) * sm
-                                     + float(p.get("velocity_offset", 0.0)), 1, 127))
-                else:
-                    nv = msg.velocity
-
-                time = msg.time
-                qs = float(p.get("quantize_strength", 0.0))
-                if qs > 0 and time > 0:
-                    grid = tpb // 4
-                    if grid > 0:
-                        nt2 = round(time / grid) * grid
-                        time = max(0, int(time + qs * (nt2 - time)))
-
-                subdiv = float(p.get("note_subdivision", 0.0))
-                if msg.type == "note_on" and msg.velocity > 0 and subdiv > 0:
-                    if rng_g.random() < subdiv:
-                        key = (msg.channel, msg.note)
-                        nd = next((d for ot, d in note_durations_g.get(key, [])
-                                   if abs(ot - abs_tick) < tpb // 2), subdiv_thresh_g)
-                        if nd > subdiv_thresh_g * 0.8:
-                            np2 = rng_g.choice([2, 2, 4])
-                            pd2 = max(tpb // 8, int(nd / np2))
-                            first2 = True
-                            for _ in range(np2):
-                                ot3 = time if first2 else 0
-                                first2 = False
-                                new_tr.append(mido.Message("note_on", channel=msg.channel,
-                                                            note=nn, velocity=nv, time=ot3))
-                                new_tr.append(mido.Message("note_off", channel=msg.channel,
-                                                            note=nn, velocity=0, time=pd2))
-                            continue
-
-                new_tr.append(msg.copy(note=nn, velocity=nv, time=time))
-
-                dp = float(p.get("density_double", 0.0))
-                if msg.type == "note_on" and msg.velocity > 0 and dp > 0 and rng_g.random() < dp:
-                    iv = rng_g.choice([3, 4, 7, -3, -4])
-                    dbl = int(np.clip(nn + iv, 0, 127))
-                    new_tr.append(mido.Message("note_on", channel=msg.channel,
-                                               note=dbl, velocity=max(1, nv-20), time=0))
-                    pd.append(mido.Message("note_off", channel=msg.channel,
-                                           note=dbl, velocity=0, time=tpb // 2))
-
-                hd = float(p.get("harmony_density", 0.0))
-                if msg.type == "note_on" and msg.velocity > 0 and hd > 0 and rng_g.random() < hd:
-                    cpcs = infer_chord(recent_n, tonal_root_g, tonal_mode_g)
-                    cands = [nn + d for d in range(-12, 13)
-                              if (nn + d) % 12 in cpcs and d != 0 and 0 <= nn + d <= 127]
-                    if cands:
-                        hn = min(cands, key=lambda x: abs(x - nn))
-                        new_tr.append(mido.Message("note_on", channel=msg.channel,
-                                                    note=hn, velocity=int(np.clip(nv*0.7,1,127)),
-                                                    time=0))
-                        pd.append(mido.Message("note_off", channel=msg.channel,
-                                               note=hn, velocity=0, time=tpb // 2))
-
-                bp = float(p.get("bass_ostinato_prob", 0.0))
-                if msg.type == "note_on" and msg.velocity > 0 and bp > 0 and rng_g.random() < bp:
-                    bn = int(np.clip(nn - rng_g.choice([12, 19, 24]), 0, 55))
-                    bv = int(np.clip(nv * 0.75, 30, 100))
-                    bass_tr.append(mido.Message("note_on", channel=2, note=bn, velocity=bv, time=0))
-                    bass_tr.append(mido.Message("note_off", channel=2, note=bn, velocity=0,
-                                                time=tpb // 2))
-                    has_bass = True
-
-                if pd and msg.type == "note_off":
-                    for d in pd:
-                        new_tr.append(d)
-                    pd.clear()
-            else:
-                new_tr.append(msg)
-
-        for d in pd:
-            new_tr.append(d)
-
-    if has_bass and len(bass_tr) > 0:
-        setup = mido.MidiTrack()
-        setup.append(mido.Message("program_change", channel=2, program=32, time=0))
-        for msg in bass_tr:
-            setup.append(msg)
-        setup.append(mido.MetaMessage("end_of_track", time=0))
-        new_mid.tracks.append(setup)
-
+    new_mid, _ = _transform_midi(mid, params_at)
     try:
         new_mid.save(_ensure_parent(output_path))
         return True
@@ -2585,6 +2322,82 @@ def mode_train(args):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  UTILIDADES DE PARÁMETROS (modos verbose · apply · block)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def predict_for_midi(model, midi_path: str, vec: dict) -> np.ndarray:
+    """Predicción con la misma vectorización (global o segmentada) del entrenamiento."""
+    n_segs = getattr(model, "n_segments", 1)
+    if n_segs <= 1:
+        return model.predict(vec_to_array(vec))
+    segs = vectorize_midi_segmented(midi_path, n_segs)
+    x = segmented_vecs_to_array(segs) if segs else np.tile(vec_to_array(vec), n_segs)
+    return model.predict(x)
+
+
+def midi_note_name(note: int) -> str:
+    """Número MIDI → nombre con octava (60 = C4)."""
+    names = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+    return f"{names[note % 12]}{note // 12 - 1}"
+
+
+def _check_param_name(name: str) -> str:
+    if name not in PARAM_RANGES:
+        raise ValueError(f"parámetro desconocido '{name}'. "
+                         f"Válidos: {', '.join(TRANSFORM_PARAM_NAMES)}")
+    return name
+
+
+def parse_params_string(text: str) -> dict:
+    """
+    "nombre=valor, nombre=valor" → dict completo; lo no indicado queda neutro.
+    Lanza ValueError ante nombres desconocidos o valores fuera de rango.
+    """
+    params = neutral_params()
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        name, sep, raw = item.partition("=")
+        if not sep:
+            raise ValueError(f"'{item}' no tiene el formato nombre=valor")
+        name = _check_param_name(name.strip())
+        try:
+            val = float(raw)
+        except ValueError:
+            raise ValueError(f"valor no numérico en '{item}'")
+        lo, hi = PARAM_RANGES[name]
+        if not lo <= val <= hi:
+            raise ValueError(f"{name}={val:g} fuera de rango [{lo:g}, {hi:g}]")
+        params[name] = val
+    return params
+
+
+def parse_block_list(text: str) -> set:
+    """"op1, op2" → conjunto de nombres de parámetros validados."""
+    return {_check_param_name(n.strip()) for n in text.split(",") if n.strip()}
+
+
+def print_params_table(params: dict, title: str = "Parámetros",
+                       blocked: Optional[set] = None) -> None:
+    """Tabla de parámetros: bloqueados en gris, activos resaltados."""
+    blocked = blocked or set()
+    neutral = neutral_params()
+    print(f"\n  {c('bold')}{title}:{c('reset')}")
+    print(f"  {'─'*62}")
+    for name in TRANSFORM_PARAM_NAMES:
+        val = params.get(name, neutral[name])
+        if name in blocked:
+            col, note = c("gray"), "bloqueado"
+        elif abs(val - neutral[name]) > 1e-4:
+            col, note = c("green"), "activo"
+        else:
+            col, note = "", "neutro"
+        print(f"  {col}{name:<24}: {val:+8.3f}  {note}{c('reset') if col else ''}")
+    print(f"  {'─'*62}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  MODO TRANSFORM (v3 — soporta segmentos y per-track)
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -2758,8 +2571,11 @@ def mode_verbose(args):
         if vec is None:
             print(f"  {c('red')}ERROR: No se pudo vectorizar el MIDI.{c('reset')}")
             sys.exit(1)
-        params_norm = model.predict(vec_to_array(vec))
+        params_norm = predict_for_midi(model, input_path, vec)
         params = denormalize_params(params_norm, intensity=args.intensity)
+        if getattr(model, "n_segments", 1) > 1:
+            print(f"  {c('yellow')}Aviso: modelo segmentado; verbose usa la intensidad "
+                  f"global, sin la rampa por sección de transform.{c('reset')}")
     else:
         print(f"  {c('red')}ERROR: Especifica --model o --params{c('reset')}")
         sys.exit(1)
@@ -2829,6 +2645,10 @@ def mode_verbose(args):
                   f"base={midi_note_name(ev['note_base'])}  "
                   f"armonía={midi_note_name(ev['note_doubled'])}  "
                   f"intervalo={ev['interval']:+d}st{c('reset')}")
+        elif ev["op"] == "harmony_density":
+            print(f"  {c('blue')}  t={tick:6d}  ACORDE  "
+                  f"base={midi_note_name(ev['note_base'])}  "
+                  f"añadida={midi_note_name(ev['note_harmony'])}{c('reset')}")
         elif ev["op"] == "bass_ostinato":
             print(f"  {c('yellow')}  t={tick:6d}  BAJO  "
                   f"trigger={midi_note_name(ev['note_trigger'])}  "
@@ -3026,7 +2846,7 @@ def mode_block(args):
     x = vec_to_array(vec)
 
     # ── Predecir y bloquear ───────────────────────────────────────────────
-    params_norm = model.predict(x)
+    params_norm = predict_for_midi(model, input_path, vec)
     params_full = denormalize_params(params_norm, intensity=args.intensity)
 
     # Para cada parámetro bloqueado, reemplazar por su valor neutro
@@ -3064,7 +2884,22 @@ def mode_block(args):
         Path(input_path).parent / f"{Path(input_path).stem}_blocked.mid")
 
     print(f"\n  Aplicando (sin {', '.join(sorted(blocked)) or 'ningún bloqueo'})...")
-    ok = apply_transforms(input_path, params_blocked, output_path)
+    n_segs = getattr(model, "n_segments", 1)
+
+    def _apply(path: str, omit: set) -> bool:
+        if n_segs <= 1:
+            chosen = params_blocked if omit else params_full
+            return apply_transforms(input_path, chosen, path)
+        seg_list = []
+        for si in range(n_segs):
+            seg = denormalize_params(
+                params_norm,
+                intensity=args.intensity * (0.6 + 0.4 * si / (n_segs - 1)))
+            seg.update({name: neutral[name] for name in omit})
+            seg_list.append(seg)
+        return apply_transforms_segmented(input_path, seg_list, path)
+
+    ok = _apply(output_path, blocked)
     if not ok:
         print(f"  {c('red')}ERROR al aplicar.{c('reset')}")
         sys.exit(1)
@@ -3072,7 +2907,7 @@ def mode_block(args):
     # ── Comparación vectorial con y sin bloqueos ──────────────────────────
     import tempfile
     tmp_full = tempfile.mktemp(suffix=".mid")
-    apply_transforms(input_path, params_full, tmp_full)
+    _apply(tmp_full, set())
 
     vec_in      = vectorize_midi(input_path)
     vec_full    = vectorize_midi(tmp_full)
@@ -3093,7 +2928,7 @@ def mode_block(args):
             if diff < 0.01:
                 continue
             w = FITNESS_WEIGHTS[i]
-            sign = "+" if (x_blocked[i] - x_full[i]) >= 0 else ""
+            sign = ""
             impact_col = c("red") if diff * w > 0.05 else c("yellow") if diff > 0.05 else c("gray")
             print(f"  {dim:<26}: {x_in[i]:7.3f}  {x_full[i]:9.3f}  "
                   f"{x_blocked[i]:10.3f}  "

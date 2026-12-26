@@ -2,7 +2,11 @@
 r"""
 style_blender.py — Style Blender: fusión dinámica de dos estilos a lo largo de
 una obra
-(versión 1.0).
+(versión 2.0).
+
+v2.0 — motor por defecto «notes» (el de style_transfer): la mezcla A↔B se aplica
+compás a compás sobre las notas del contenido. --engine dna recupera la
+regeneración a partir del ADN de la v1.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -55,6 +59,8 @@ Opciones
   --blend-from-curves Leer curva de tensión de un .curves.json
   --blend-from-narrator Leer secciones de un obra_plan.json
   --section-blend STR Valor de blend por sección "A:0.0, B:0.8, ..."
+  --engine E          notes (default) | dna. --preserve, --bars, --candidates,
+                      --no-percussion y --export-fingerprint: solo dna.
   --blend-dims DIMS   Dimensiones a mezclar (default: todas)
   --preserve STRATS   Preservación melódica: contour motif scale intervals
   --bars N            Compases de salida (default: auto desde contenido)
@@ -85,6 +91,7 @@ style_b               file  io=in ext=mid required  # MIDI de estilo B (blend=1.
 --blend-from-curves   file  io=in ext=json excludes=--blend-curve,--blend-preset,--blend-from-narrator
 --blend-from-narrator file  io=in excludes=--blend-curve,--blend-preset,--blend-from-curves
 --section-blend       str    # Con --blend-from-narrator: "A:0.0, B:0.8, C:0.4"
+--engine              enum  default=notes values=notes|dna  # notes: transforma las notas; dna: regenera
 --blend-dims          list  of=enum values=rhythm|harmony|emotion|texture|melody
 --preserve            list  of=enum values=contour|intervals|motif|scale  # Estrategias de…
 --bars                int   min=0 unit=compases
@@ -181,6 +188,10 @@ try:
         snap_to_style_scale,
         transpose_to_style_key,
         _blend_melodies,
+        ne_load,
+        ne_save,
+        ne_profile,
+        notes_transform,
     )
 except ImportError as e:
     print(f"ERROR importando style_transfer: {e}")
@@ -862,6 +873,72 @@ def print_blend_report(blend_curve, dna_a, dna_b, n_bars):
 #  CLI
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _curve_from_args(args, n_bars):
+    """Curva de blend (un valor 0-1 por compás) según las opciones."""
+    if args.blend_curve:
+        blend_curve = build_blend_curve_from_string(args.blend_curve, n_bars)
+        print(f"  ✓ Curva manual con {len(args.blend_curve.split(','))} puntos")
+
+    elif args.blend_preset:
+        fn = BLEND_PRESETS[args.blend_preset]
+        blend_curve = fn(n_bars)
+        print(f"  ✓ Preset '{args.blend_preset}'")
+
+    elif args.blend_from_curves:
+        blend_curve = build_blend_curve_from_curves_json(args.blend_from_curves, n_bars)
+        print(f"  ✓ Curva desde {os.path.basename(args.blend_from_curves)}")
+
+    elif args.blend_from_narrator:
+        if not args.section_blend:
+            print("ERROR: --blend-from-narrator requiere --section-blend")
+            sys.exit(1)
+        blend_curve = build_blend_curve_from_narrator(
+            args.blend_from_narrator, args.section_blend, n_bars)
+        print(f"  ✓ Curva desde {os.path.basename(args.blend_from_narrator)}")
+
+    else:
+        # Default: gradual A→B
+        blend_curve = BLEND_PRESETS["gradual"](n_bars)
+        print("  ✓ Preset por defecto: 'gradual'")
+    return blend_curve
+
+
+def _run_notes_engine(args):
+    """Mezcla A↔B sobre las notas existentes (motor de style_transfer)."""
+    ignored = [flag for flag, used in [
+        ('--preserve', args.preserve), ('--bars', args.bars),
+        ('--candidates', args.candidates != 2), ('--no-percussion', args.no_percussion),
+        ('--export-fingerprint', args.export_fingerprint)] if used]
+    if ignored:
+        print(f"[aviso] Solo con --engine dna, se ignoran: {' '.join(ignored)}")
+
+    song = ne_load(args.content)
+    n_bars = max(1, int(math.ceil(max(x['end'] for x in song['notes']) / song['bar'])))
+    curve = _curve_from_args(args, n_bars)
+    alpha = lambda bar: float(curve[min(bar, len(curve) - 1)])
+
+    wanted = set(args.blend_dims or ['rhythm', 'harmony', 'emotion', 'texture'])
+    dims = wanted & {'rhythm', 'harmony', 'emotion', 'texture'}
+    if 'emotion' in wanted:
+        dims.add('dynamics')
+    if 'melody' in wanted and args.blend_dims:
+        print("[aviso] 'melody' no tiene efecto con el motor notes: la melodía se conserva")
+
+    out, report = notes_transform(
+        args.content, ne_profile([args.content]), ne_profile([args.style_a]),
+        ne_profile([args.style_b]), alpha=alpha, dims=dims)
+    ne_save(out, args.output)
+    for line in report:
+        print(f"  {line}")
+    print(f"  Alpha medio: {np.mean(curve):.2f}  |  {n_bars} compases")
+    print(f"  → MIDI: {args.output}")
+    if args.export_blend_curve:
+        curve_path = args.output.replace(".mid", ".blend_curve.json")
+        with open(_ensure_parent(curve_path), "w") as f:
+            json.dump({"n_bars": n_bars, "blend_curve": curve.tolist()}, f, indent=2)
+        print(f"  → Curva de blend: {curve_path}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="STYLE BLENDER — Fusión dinámica de dos estilos",
@@ -871,6 +948,10 @@ def main():
     parser.add_argument("content",  help="MIDI de contenido (tu idea melódica)")
     parser.add_argument("style_a",  help="MIDI de estilo A (blend=0.0)")
     parser.add_argument("style_b",  help="MIDI de estilo B (blend=1.0)")
+
+    parser.add_argument("--engine", choices=["notes", "dna"], default="notes",
+                        help="notes: transforma las notas existentes (default). "
+                             "dna: regenera a partir del ADN")
 
     # Curva de blend
     g_curve = parser.add_mutually_exclusive_group()
@@ -925,6 +1006,10 @@ def main():
     print(f"  Estilo A  : {os.path.basename(args.style_a)}  (blend=0.0)")
     print(f"  Estilo B  : {os.path.basename(args.style_b)}  (blend=1.0)")
 
+    if args.engine == 'notes':
+        _run_notes_engine(args)
+        return
+
     # ── [1] Extraer melodía del contenido ─────────────────────────────────────
     print("\n[1/4] Extrayendo melodía del contenido…")
     original_melody, content_tempo, content_ts = extract_raw_melody(
@@ -962,31 +1047,7 @@ def main():
     # ── [4] Construir curva de blend ───────────────────────────────────────────
     print("\n[3/4] Construyendo curva de blend…")
 
-    if args.blend_curve:
-        blend_curve = build_blend_curve_from_string(args.blend_curve, n_bars)
-        print(f"  ✓ Curva manual con {len(args.blend_curve.split(','))} puntos")
-
-    elif args.blend_preset:
-        fn = BLEND_PRESETS[args.blend_preset]
-        blend_curve = fn(n_bars)
-        print(f"  ✓ Preset '{args.blend_preset}'")
-
-    elif args.blend_from_curves:
-        blend_curve = build_blend_curve_from_curves_json(args.blend_from_curves, n_bars)
-        print(f"  ✓ Curva desde {os.path.basename(args.blend_from_curves)}")
-
-    elif args.blend_from_narrator:
-        if not args.section_blend:
-            print("ERROR: --blend-from-narrator requiere --section-blend")
-            sys.exit(1)
-        blend_curve = build_blend_curve_from_narrator(
-            args.blend_from_narrator, args.section_blend, n_bars)
-        print(f"  ✓ Curva desde {os.path.basename(args.blend_from_narrator)}")
-
-    else:
-        # Default: gradual A→B
-        blend_curve = BLEND_PRESETS["gradual"](n_bars)
-        print("  ✓ Preset por defecto: 'gradual'")
+    blend_curve = _curve_from_args(args, n_bars)
 
     # Mostrar informe de la curva
     if args.verbose:
