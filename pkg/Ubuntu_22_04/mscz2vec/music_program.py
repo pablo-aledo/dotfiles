@@ -2,14 +2,14 @@
 """
 music_program.py — Music Program: reescribe un MIDI como un PROGRAMA corto y
 legible que lo genera nota a nota (inducción de programas con criterio MDL)
-(versión 1.0).
+(versión 1.1).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
 ────────────────────────────────────────────────────────────────────────────
 grammar_induce captura REPETICIÓN (a la altura que sea) y pattern_discovery
 traslaciones de conjuntos de puntos. Aquí la pieza se escribe como código con
-las operaciones que usa un compositor: repetir, transportar, secuenciar,
+las operaciones que usa un compositor: repetir, transportar (real o tonal), secuenciar,
 aumentar/disminuir, invertir, retrogradar, canon y desfase. Lo que ninguna
 regla explica queda como notas literales: el RESIDUO, es decir, las decisiones
 singulares de la pieza (o aquello que este lenguaje no sabe expresar).
@@ -57,7 +57,16 @@ Tiempos y duraciones en PULSOS (negras), enteros o fracciones (3/2). C4 = 60.
   every A v1 @16 C4 period=4 times=6 step=2       # secuencia: +2 st cada vez
   canon A @0 C4 voices=v1,v2,v3 delay=2 interval=7
   phase A @0 C4 voices=v1,v2 periods=3,25/8 times=8 interval=0
+  degrees B = 0:0:1 1:1:1 2:2:1        # ataque:GRADOS:duración
+  every B v1 @24 C4 scale=C period=4 times=3 step=1   # C D E, D E F, E F G
+  play  B v1 @36 A3 scale=Am           # el mismo motivo en modo menor
   note v1 @40 F#4 1/2                  # nota literal (residuo)
+
+Un motivo «degrees» se mide en grados de la escala de cada aparición, y sus
+step/interval/invert también: es la transposición TONAL. Escalas: C, Db … B
+(mayor) y Cm … Bm (menor armónica; la menor natural es el relativo mayor). No
+admite notas ajenas a la escala. «scale=» describe las alturas usadas, no
+afirma que la pieza esté en esa tonalidad (un motivo corto cabe en varias).
 
 Transformaciones (siempre en este orden): retro invierte el tiempo del motivo;
 invert refleja los semitonos; stretch=k multiplica ataques y duraciones.
@@ -82,6 +91,7 @@ Ejemplos:
   python music_program.py verify canon.mprog canon.mid
   python music_program.py report obra.mid --residual-midi singular.mid --control
   python music_program.py compress humana.mid --grid 1/4 --tol 0.75
+  python music_program.py compress obra.mid --ops stretch,invert,retro   # sin grados
 
 Códigos de salida: 0 ok · 1 error · 3 (verify) las notas difieren.
 Dependencias: mido, numpy. Fichero autocontenido.
@@ -97,7 +107,7 @@ midi      file  io=in ext=mid required
 --min-notes           int   default=3 min=2  # notas mínimas de un motivo
 --max-notes           int   default=64 min=2 advanced
 --min-transform-notes int   default=5 min=2  # mínimo para invert/retro/stretch
---ops     str   default=stretch,invert,retro  format="stretch,invert,retro | none"
+--ops     str   default=stretch,invert,retro,diatonic  format="stretch,invert,retro,diatonic | none"
 --tol     float default=1.0 min=0.5 max=1.0  # fracción de notas exigida (resto: drop)
 --grid    str   format="1/4"  # cuantiza antes (CON pérdida); en pulsos
 --window  int   default=200 min=8 advanced  # vecinos explorados por SIA
@@ -109,7 +119,7 @@ midi      file  io=in ext=mid required
 --min-notes           int   default=3 min=2
 --max-notes           int   default=64 min=2 advanced
 --min-transform-notes int   default=5 min=2
---ops     str   default=stretch,invert,retro
+--ops     str   default=stretch,invert,retro,diatonic
 --tol     float default=1.0 min=0.5 max=1.0
 --grid    str
 --window  int   default=200 min=8 advanced
@@ -145,6 +155,25 @@ DRUM = 9
 
 class ProgramError(Exception):
     pass
+
+
+# escalas para los motivos en grados: «C» = Do mayor, «Am» = La menor ARMÓNICA
+# (la menor natural es la misma colección que su relativo mayor)
+SCALES = {NAMES[t] + ("" if kind == "" else "m"): (t, steps)
+          for kind, steps in (("", (0, 2, 4, 5, 7, 9, 11)), ("m", (0, 2, 3, 5, 7, 8, 11)))
+          for t in range(12)}
+
+
+def to_degree(pitch, scale):
+    """Altura MIDI -> índice diatónico en la escala, o None si no pertenece."""
+    tonic, steps = SCALES[scale]
+    octave, rel = divmod(pitch - tonic, 12)
+    return 7 * (octave + 2) + steps.index(rel) if rel in steps else None
+
+
+def from_degree(q, scale):
+    tonic, steps = SCALES[scale]
+    return tonic + 12 * (q // 7 - 2) + steps[q % 7]
 
 
 # ──────────────────────────────── MIDI ─────────────────────────────────────
@@ -262,25 +291,29 @@ def transform(shape, retro=False, invert=False, stretch=Fraction(1)):
 
 
 class Play:
-    __slots__ = ("voice", "t", "p", "retro", "invert", "stretch", "drop")
+    __slots__ = ("voice", "t", "p", "retro", "invert", "stretch", "scale", "drop")
 
-    def __init__(self, voice, t, p, retro=False, invert=False, stretch=Fraction(1), drop=()):
+    def __init__(self, voice, t, p, retro=False, invert=False, stretch=Fraction(1), scale=None, drop=()):
+        # p es una altura MIDI o, si hay escala, un índice diatónico
         self.voice, self.t, self.p = voice, t, p
-        self.retro, self.invert, self.stretch, self.drop = retro, invert, stretch, tuple(drop)
+        self.retro, self.invert, self.stretch, self.scale = retro, invert, stretch, scale
+        self.drop = tuple(drop)
 
     @property
     def tr(self):
-        return (self.retro, self.invert, self.stretch)
-
-    def extra_cost(self):
-        return int(self.retro) + int(self.invert) + int(self.stretch != 1) + len(self.drop)
+        return (self.retro, self.invert, self.stretch, self.scale)
 
     def notes(self, shape):
         f = transform(shape, self.retro, self.invert, self.stretch)
         if f is None:
             raise ProgramError(f"stretch={self.stretch} produce tiempos no enteros en ticks")
-        return [(self.voice, self.t + o, self.p + s, d)
+        pitch = (lambda x: x) if self.scale is None else (lambda x: from_degree(x, self.scale))
+        return [(self.voice, self.t + o, pitch(self.p + s), d)
                 for i, (o, s, d) in enumerate(f) if i + 1 not in self.drop]
+
+
+def tr_cost(tr):
+    return int(tr[0]) + int(tr[1]) + int(tr[2] != 1) + int(tr[3] is not None)
 
 
 # ──────────────────────────────── búsqueda ─────────────────────────────────
@@ -362,8 +395,9 @@ def normalize(points):
 
 
 def candidates(idx, piece, min_notes, max_notes, window):
-    """-> dict {(shape, drum, pitch_base_percusión): nº de veces propuesta}."""
-    found = Counter()
+    """-> ({(shape, drum, pitch_base_percusión): nº de veces propuesta},
+           {misma clave: una altura real de su primera nota})."""
+    found, example = Counter(), {}
     tpb = piece.tpb
     by_voice = defaultdict(list)
     for v, t, p, d in idx.pts:
@@ -375,7 +409,9 @@ def candidates(idx, piece, min_notes, max_notes, window):
             return
         shape, _, p0 = normalize(points)
         drum = piece.voices[v][1] == DRUM
-        found[(shape, drum, p0 if drum else 0)] += weight
+        key = (shape, drum, p0 if drum else 0)
+        found[key] += weight
+        example.setdefault(key, p0)
 
     bar = bar_ticks(piece)
     for v, notes in by_voice.items():
@@ -428,7 +464,44 @@ def candidates(idx, piece, min_notes, max_notes, window):
             run.append(n)
             end = max(end or 0, n[0] + n[2])
         add(run, vi, 3)
-    return found
+    return found, example
+
+
+def degree_candidates(cands, example, min_notes):
+    """Traduce los candidatos cromáticos a grados en cada escala que los contiene."""
+    out = Counter()
+    for (shape, drum, _), weight in cands.items():
+        if drum or len(shape) < min_notes:
+            continue
+        p0 = example[(shape, drum, 0)]
+        forms = set()
+        for scale in SCALES:
+            q = [to_degree(p0 + st, scale) for _, st, _ in shape]
+            if None not in q:
+                forms.add(tuple((o, x - q[0], d) for (o, _, d), x in zip(shape, q)))
+        for f in forms:
+            out[f] += weight
+    return out
+
+
+def degree_views(piece, idx):
+    """Una vista por escala: las notas de la escala con la altura sustituida por su grado.
+    -> [(escala, Index, ids_en_idx)], las escalas que más notas contienen primero."""
+    main = {pt: i for i, pt in enumerate(idx.pts)}
+    pitched = [pt for pt in idx.pts if not idx.drum[pt[0]]]
+    views = []
+    for scale in SCALES:
+        notes, back = [], {}
+        for v, t, p, d in pitched:
+            q = to_degree(p, scale)
+            if q is not None:
+                notes.append((v, t, q, d, 1))
+                back[(v, t, q, d)] = main[(v, t, p, d)]
+        if notes:
+            view = Index(Piece(piece.tpb, piece.voices, notes))
+            views.append((scale, view, np.array([back[pt] for pt in view.pts], dtype=np.int64)))
+    views.sort(key=lambda x: -len(x[2]))
+    return views
 
 
 def bar_ticks(piece):
@@ -445,7 +518,7 @@ def pick_instances(shape, occs, covered, min_tnotes, exact):
     for tr, (ids, anchors) in occs.items():
         fresh = (ids >= 0) & ~covered[np.where(ids >= 0, ids, 0)]
         count = fresh.sum(axis=1)
-        extra = int(tr[0]) + int(tr[1]) + int(tr[2] != 1)
+        extra = tr_cost(tr)
         gain = C_NOTE * count - (C_PLAY + extra + (L - count))
         ok = gain > 0
         if exact:
@@ -474,28 +547,28 @@ def pick_instances(shape, occs, covered, min_tnotes, exact):
             continue
         used.update(mine)
         v, t, p = (int(x) for x in anchors[r])
-        chosen.append((Play(v, t, p, tr[0], tr[1], tr[2], drop), mine))
+        chosen.append((Play(v, t, p, *tr, drop=drop), mine))
         total += gain
     if len(chosen) < 2:
         return 0, []
     return total - C_NOTE * L, chosen
 
 
-def induce(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=("stretch", "invert", "retro"),
+def induce(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=("stretch", "invert", "retro", "diatonic"),
            tol=1.0, window=200):
-    """-> (motivos [(nombre, shape, [sentencias])], ids libres)."""
+    """-> (motivos [(nombre, shape, [sentencias], en_grados)], índice, notas cubiertas)."""
     idx = Index(piece)
     covered = np.zeros(len(idx.pts), dtype=bool)
     if len(idx.pts) < 2 * min_notes:
         return [], idx, covered
-    cands = candidates(idx, piece, min_notes, max_notes, window)
+    cands, example = candidates(idx, piece, min_notes, max_notes, window)
     ranked = sorted(cands, key=lambda c: (-cands[c] * (len(c[0]) - 1), -len(c[0]), c))[:6000]
 
     trs = []
     for retro in ([False, True] if "retro" in ops else [False]):
         for inv in ([False, True] if "invert" in ops else [False]):
             for s in (STRETCHES if "stretch" in ops else STRETCHES[:1]):
-                trs.append((retro, inv, s))
+                trs.append((retro, inv, s, None))
 
     def search(cand, which):
         shape, drum, base = cand
@@ -503,7 +576,7 @@ def induce(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=("stretch", "inve
         for tr in which:
             if drum and tr[1]:
                 continue
-            f = transform(shape, *tr)
+            f = transform(shape, *tr[:3])
             if f is None:
                 continue
             sig = tuple(sorted(f))
@@ -515,17 +588,47 @@ def induce(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=("stretch", "inve
                 res[tr] = occ
         return res
 
+    def search_degrees(shape, views):
+        """Apariciones en todas las escalas; cada conjunto de notas, una sola vez."""
+        seen, res, chromatic = set(), {}, set()
+        for inv in ([False, True] if "invert" in ops else [False]):
+            f = transform(shape, invert=inv)
+            for scale, view, back in views:
+                occ = view.occurrences(f, False, tol)
+                if occ is None:
+                    continue
+                ids = np.where(occ[0] >= 0, back[np.maximum(occ[0], 0)], -1)
+                rows = []
+                for r, row in enumerate(ids.tolist()):
+                    key = tuple(sorted(row))
+                    if key not in seen:
+                        seen.add(key)
+                        rows.append(r)
+                        if min(row) >= 0:
+                            chromatic.add(tuple((idx.p[row] - idx.p[row[0]]).tolist()))
+                if rows:
+                    res[(False, inv, Fraction(1), scale)] = (ids[rows], occ[1][rows])
+        # si todas las apariciones son iguales en semitonos, el motivo cromático es más barato
+        return res if len(chromatic) > 1 or tol < 1 else {}
+
     # Cola perezosa: cota superior optimista, luego ganancia real (solo puede bajar).
     heap = []
-    for n, cand in enumerate(ranked):
+
+    def push(n, cand, occs):
         L = len(cand[0])
-        which = trs if L >= min_tnotes else trs[:1]
-        occs = search(cand, which)
         total = sum(len(o[0]) for o in occs.values())
-        if total < 2:
-            continue
-        bound = min(total * (C_NOTE * L - C_PLAY), C_NOTE * len(idx.pts)) - C_NOTE * L
-        heapq.heappush(heap, (-bound, -L, n, cand, occs))
+        if total >= 2:
+            bound = min(total * (C_NOTE * L - C_PLAY), C_NOTE * len(idx.pts)) - C_NOTE * L
+            heapq.heappush(heap, (-bound, -L, n, cand, occs))
+
+    for n, cand in enumerate(ranked):
+        push(n, cand, search(cand, trs if len(cand[0]) >= min_tnotes else trs[:1]))
+    if "diatonic" in ops:
+        degrees = degree_candidates(cands, example, min_tnotes)
+        order = sorted(degrees, key=lambda c: (-degrees[c] * (len(c) - 1), -len(c), c))[:2000]
+        views = degree_views(piece, idx)
+        for n, shape in enumerate(order, len(ranked)):
+            push(n, (shape, False, "degrees"), search_degrees(shape, views))
 
     motifs = []
     while heap:
@@ -538,11 +641,11 @@ def induce(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=("stretch", "inve
             continue
         for _, ids in chosen:
             covered[ids] = True
-        motifs.append((cand[0], [p for p, _ in chosen]))
+        motifs.append((cand[0], [p for p, _ in chosen], cand[2] == "degrees"))
 
     out = []
-    for i, (shape, plays) in enumerate(sorted(motifs, key=lambda m: min((p.t, p.voice) for p in m[1]))):
-        out.append((motif_name(i), shape, fold(plays)))
+    for i, (shape, plays, deg) in enumerate(sorted(motifs, key=lambda m: min((p.t, p.voice) for p in m[1]))):
+        out.append((motif_name(i), shape, fold(plays), deg))
     return out, idx, covered
 
 
@@ -642,21 +745,21 @@ def fold(plays):
 
 def expand(kind, a):
     """Sentencia -> lista de Play."""
-    r, i, s = a["tr"]
+    r, i, s, sc = a["tr"]
     if kind == "play":
-        return [Play(a["voice"], a["t"], a["p"], r, i, s, a.get("drop", ()))]
+        return [Play(a["voice"], a["t"], a["p"], r, i, s, sc, a.get("drop", ()))]
     if kind == "every":
-        return [Play(a["voice"], a["t"] + k * a["period"], a["p"] + k * a["step"], r, i, s)
+        return [Play(a["voice"], a["t"] + k * a["period"], a["p"] + k * a["step"], r, i, s, sc)
                 for k in range(a["times"])]
     if kind == "canon":
-        return [Play(v, a["t"] + k * a["delay"], a["p"] + k * a["interval"], r, i, s)
+        return [Play(v, a["t"] + k * a["delay"], a["p"] + k * a["interval"], r, i, s, sc)
                 for k, v in enumerate(a["voices"])]
-    return [Play(v, a["t"] + k * per, a["p"] + j * a["interval"], r, i, s)
+    return [Play(v, a["t"] + k * per, a["p"] + j * a["interval"], r, i, s, sc)
             for j, (v, per) in enumerate(zip(a["voices"], a["periods"])) for k in range(a["times"])]
 
 
 def stm_cost(kind, a):
-    extra = int(a["tr"][0]) + int(a["tr"][1]) + int(a["tr"][2] != 1)
+    extra = tr_cost(a["tr"])
     base = {"play": C_PLAY, "every": 4 + int(a.get("step", 0) != 0),
             "canon": 4 + len(a.get("voices", [])), "phase": 4 + 2 * len(a.get("voices", []))}[kind]
     return base + extra + len(a.get("drop", ()))
@@ -685,23 +788,25 @@ def to_program(piece, motifs, idx, covered, source=""):
 
     def trs(tr):
         return ("" if not tr[0] else " retro") + ("" if not tr[1] else " invert") + \
-               ("" if tr[2] == 1 else f" stretch={tr[2]}")
+               ("" if tr[2] == 1 else f" stretch={tr[2]}") + ("" if tr[3] is None else f" scale={tr[3]}")
 
-    for name, shape, stms in motifs:
+    for name, shape, stms, deg in motifs:
         lines.append("")
-        lines.append(f"motif {name} = " + " ".join(f"{q(o)}:{s}:{q(d)}" for o, s, d in shape))
+        head_word = "degrees" if deg else "motif"
+        lines.append(f"{head_word} {name} = " + " ".join(f"{q(o)}:{s}:{q(d)}" for o, s, d in shape))
         for kind, a in stms:
+            ref = pname(a["p"] if a["tr"][3] is None else from_degree(a["p"], a["tr"][3]))
             if kind == "play":
-                txt = f"play  {name} {vn(a['voice'])} @{q(a['t'])} {pname(a['p'])}{trs(a['tr'])}"
+                txt = f"play  {name} {vn(a['voice'])} @{q(a['t'])} {ref}{trs(a['tr'])}"
                 if a["drop"]:
                     txt += " drop=" + ",".join(map(str, a["drop"]))
             elif kind == "every":
-                txt = (f"every {name} {vn(a['voice'])} @{q(a['t'])} {pname(a['p'])}{trs(a['tr'])}"
+                txt = (f"every {name} {vn(a['voice'])} @{q(a['t'])} {ref}{trs(a['tr'])}"
                        f" period={q(a['period'])} times={a['times']}"
                        + (f" step={a['step']}" if a["step"] else ""))
             else:
                 voices = ",".join(vn(v) for v in a["voices"])
-                head = f"{kind} {name} @{q(a['t'])} {pname(a['p'])}{trs(a['tr'])} voices={voices}"
+                head = f"{kind} {name} @{q(a['t'])} {ref}{trs(a['tr'])} voices={voices}"
                 if kind == "canon":
                     txt = f"{head} delay={q(a['delay'])} interval={a['interval']}"
                 else:
@@ -744,6 +849,7 @@ def literal_notes(piece, idx, covered):
 def parse_program(text):
     """-> (Piece, estadísticas)"""
     tpb, voices, vmap, motifs, events = None, [], {}, {}, []
+    in_degrees = set()
     notes, vels, stats = [], [], dict(motif_symbols=0, call_symbols=0, literal=0, statements=Counter())
 
     def ticks(s):
@@ -783,7 +889,7 @@ def parse_program(text):
                     raise ProgramError("track/channel fuera de rango")
                 vmap[tok[1]] = len(voices)
                 voices.append((tr, ch))
-            elif cmd == "motif":
+            elif cmd in ("motif", "degrees"):
                 shape = []
                 for x in tok[3:]:
                     o, s, d = x.split(":")
@@ -791,6 +897,9 @@ def parse_program(text):
                 if tok[2] != "=" or not shape:
                     raise ProgramError("se esperaba: motif NOMBRE = a:s:d …")
                 motifs[tok[1]] = shape
+                in_degrees.discard(tok[1])
+                if cmd == "degrees":
+                    in_degrees.add(tok[1])
                 stats["motif_symbols"] += C_NOTE * len(shape)
             elif cmd == "vel":
                 for x in tok[1:]:
@@ -811,6 +920,7 @@ def parse_program(text):
                 a["t"] = ticks(rest.pop(0).lstrip("@"))
                 a["p"] = parse_pitch(rest.pop(0))
                 retro = inv = False
+                scale = None
                 stretch = Fraction(1)
                 for x in rest:
                     k, _, val = x.partition("=")
@@ -818,6 +928,10 @@ def parse_program(text):
                         retro = True
                     elif x == "invert":
                         inv = True
+                    elif k == "scale":
+                        if val not in SCALES:
+                            raise ProgramError(f"escala desconocida: {val} (p. ej. C, Bb, Am, F#m)")
+                        scale = val
                     elif k == "stretch":
                         stretch = Fraction(val)
                         if stretch <= 0:
@@ -834,7 +948,14 @@ def parse_program(text):
                         a[k] = [voice(y) for y in val.split(",")]
                     else:
                         raise ProgramError(f"argumento desconocido: {x}")
-                a["tr"] = (retro, inv, stretch)
+                a["tr"] = (retro, inv, stretch, scale)
+                if (scale is not None) != (name in in_degrees):
+                    raise ProgramError("scale= es obligatorio con «degrees» y no se admite con «motif»")
+                if scale is not None:
+                    q = to_degree(a["p"], scale)
+                    if q is None:
+                        raise ProgramError(f"{pname(a['p'])} no pertenece a la escala {scale}")
+                    a["p"] = q
                 a.setdefault("step", 0)
                 a.setdefault("interval", 0)
                 if a.get("times", 0) > 100000:
@@ -897,10 +1018,11 @@ def compress(piece, source="", **kw):
                  ratio=round(C_NOTE * n / size, 3) if size else 1.0,
                  bars=[dict(bar=b, notes=total[b], literal=lit[b]) for b in sorted(total)])
     uses = []
-    for name, shape, stms in motifs:
+    for name, shape, stms, deg in motifs:
         plays = [p for k, a in stms for p in expand(k, a)]
         uses.append(dict(name=name, notes=len(shape), appearances=len(plays),
-                         transformed=sum(p.tr != (False, False, 1) for p in plays),
+                         degrees=deg,
+                         transformed=sum(p.tr[:3] != (False, False, 1) for p in plays),
                          covers=sum(len(shape) - len(p.drop) for p in plays)))
     stats["motif_use"] = uses
     return text, stats, (idx, covered)
@@ -916,7 +1038,7 @@ def summary(s):
 
 def build_args(a):
     ops = () if a.ops.strip() == "none" else tuple(x.strip() for x in a.ops.split(",") if x.strip())
-    bad = set(ops) - {"stretch", "invert", "retro"}
+    bad = set(ops) - {"stretch", "invert", "retro", "diatonic"}
     if bad:
         raise ProgramError(f"--ops desconocidas: {', '.join(sorted(bad))}")
     if not 0.5 <= a.tol <= 1.0:
@@ -1079,6 +1201,11 @@ def selftest():
               lambda x, s: " retro" in x and s["literal_notes"] == 0),
         check("secuencia", [n for k in range(5) for n in put(0, k * 4 * T, 60 + 2 * k)], [(0, 0)],
               lambda x, s: "every" in x and "step=2" in x and "times=5" in x),
+        check("secuencia tonal y cambio de modo",
+              [(0, k * 4 * T + j * T, from_degree(to_degree(60, "C") + k + x, "C"), T, 90)
+               for k in range(4) for j, x in enumerate((0, -1, 0, 2, 5))]
+              + [(0, 40 * T + j * T, p, T, 90) for j, p in enumerate((60, 59, 60, 63, 68))], [(0, 0)],   # C B C Eb Ab: solo Do menor
+              lambda x, s: "degrees" in x and "scale=Cm" in x and "step=1" in x and s["literal_notes"] == 0),
         check("desfase", [(v, k * per + o, 60 + s, d, 90)
                           for v, per in ((0, 4 * T), (1, 4 * T + T // 4)) for k in range(6)
                           for o, s, d in motif], [(1, 0), (2, 1)],
@@ -1109,7 +1236,7 @@ def add_search_args(p):
     p.add_argument("--min-notes", type=int, default=3)
     p.add_argument("--max-notes", type=int, default=64)
     p.add_argument("--min-transform-notes", type=int, default=5)
-    p.add_argument("--ops", default="stretch,invert,retro")
+    p.add_argument("--ops", default="stretch,invert,retro,diatonic")
     p.add_argument("--tol", type=float, default=1.0)
     p.add_argument("--grid")
     p.add_argument("--window", type=int, default=200)
