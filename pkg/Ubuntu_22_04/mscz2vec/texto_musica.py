@@ -4,6 +4,11 @@
   compose "texto" -o obra.mid [--block word|sentence] [--redundancy 0.8 | --bars N] [--style 0-3]
   recover obra.mid            (no necesita parámetros)
   read obra.mid               lectura libre de cualquier melodía (aproximada)
+  midi2txt obra.mid [-o obra.txt]   MIDI -> texto editable, sin pérdidas
+  txt2midi obra.txt [-o obra.mid]   operación inversa
+  ocultar obra.mid "texto" --clave K [--ciego] [-o marcada.mid]
+  extraer marcada.mid --clave K (--original obra.mid | --ciego)
+  eval-oculto [obra.mid]            mide la resistencia de la esteganografía
   eval                        mide similitud y tolerancia a errores
 
 Un compás (4/4, rejilla de corcheas) = un byte. Cada bloque (palabra o frase) es
@@ -12,9 +17,11 @@ Los bloques iguales suenan igual si coinciden el estilo y la redundancia.
 Un bloque irrecuperable sale como […] sin arrastrar a los demás.
 El estilo sale de un SimHash del texto y se detecta al recuperar.
 Depende de: mido, numpy, reedsolo.
+La esteganografía solo cambia intensidades; usa el mismo --size al ocultar y extraer.
 """
-import argparse, collections, difflib, functools, hashlib, heapq, random, re, sys, zlib
+import argparse, collections, difflib, functools, hashlib, heapq, random, re, sys, zlib, json
 import mido, numpy as np
+from mido.midifiles.meta import _META_SPEC_BY_TYPE
 from reedsolo import RSCodec, ReedSolomonError
 
 # ── compresor fijo: Huffman de orden 1 ─────────────────────────────────────
@@ -322,6 +329,56 @@ def parse(syms, erased):
             lost = True; pos += 1
     return out
 
+# ── MIDI <-> texto sin pérdidas ────────────────────────────────────────────
+META = {spec.type for spec in _META_SPEC_BY_TYPE.values()}
+NAMES = "C C# D D# E F F# G G# A A# B".split()
+NOTE = {f"{NAMES[n % 12]}{n // 12 - 1}": n for n in range(128)}
+NAME = {n: k for k, n in NOTE.items()}
+
+def midi_to_text(path):
+    """Una línea por evento: espera en ticks, tipo y datos."""
+    mid = mido.MidiFile(path)
+    lines = [f"midi {mid.type} {mid.ticks_per_beat}"]
+    for track in mid.tracks:
+        lines.append("track")
+        for m in track:
+            if m.type in ("note_on", "note_off"):
+                lines.append(f"{m.time} {m.type[5:]} {NAME[m.note]} {m.velocity} {m.channel}")
+            else:
+                d = m.dict()
+                kind, time = d.pop("type"), d.pop("time")
+                if kind == "unknown_meta":
+                    d = {"type_byte": m.type_byte, "data": list(m.data)}
+                lines.append(f"{time} {kind} {json.dumps(d, ensure_ascii=False)}")
+    return "\n".join(lines) + "\n"
+
+def text_to_midi(text):
+    lines = [x for x in text.split("\n") if x.strip()]
+    tag, kind, tpb = lines[0].split()
+    if tag != "midi":
+        raise ValueError("falta la cabecera 'midi'")
+    mid = mido.MidiFile(type=int(kind), ticks_per_beat=int(tpb), charset="latin1")
+    for number, line in enumerate(lines[1:], 2):
+        try:
+            if line.strip() == "track":
+                mid.tracks.append(mido.MidiTrack())
+                continue
+            time, kind, rest = line.strip().split(" ", 2)
+            if kind in ("on", "off"):
+                name, vel, ch = rest.split()
+                m = mido.Message("note_" + kind, note=NOTE[name], velocity=int(vel), channel=int(ch), time=int(time))
+            else:
+                d = json.loads(rest)
+                if kind == "unknown_meta":
+                    m = mido.UnknownMetaMessage(d["type_byte"], d["data"], time=int(time))
+                else:
+                    cls = mido.MetaMessage if kind in META else mido.Message
+                    m = cls(kind, time=int(time), **d)
+            mid.tracks[-1].append(m)
+        except (KeyError, IndexError, TypeError, ValueError) as e:
+            raise ValueError(f"línea {number} (sin contar vacías) no válida: {line!r} ({e})")
+    return mid
+
 # ── evaluación ─────────────────────────────────────────────────────────────
 TEXT = "El gato duerme en la ventana. Llueve sobre la ciudad desde temprano. Nadie quiere salir de casa."
 
@@ -367,6 +424,193 @@ def evaluate(trials=40):
                 row += f"  {rate:.0%}: {100 * exact / trials:3.0f}/{100 * found / trials / len(words):3.0f}"
             print(row)
 
+# ── esteganografía: texto oculto en las intensidades de un MIDI ────────────
+# Informado (con el original): espectro ensanchado. Ciego: STDM.
+AMP, DELTA = 3, 16
+
+def notes_of(mid):
+    """[(pulso, altura, canal, mensaje)] ordenadas."""
+    out = []
+    for track in mid.tracks:
+        t = 0
+        for m in track:
+            t += m.time
+            if m.type == "note_on" and m.velocity > 0:
+                out.append((t / mid.ticks_per_beat, m.note, m.channel, m))
+    return sorted(out, key=lambda n: n[:3])
+
+def place(note, key, nbits):
+    """Bit y signo de una nota: dependen de su contenido, no de su posición en la lista,
+    para que perder o añadir notas no descuadre las demás."""
+    t, p, ch, _ = note
+    h = hashlib.sha256(f"{key}|{p}|{ch}|{round(t * 2)}".encode()).digest()
+    return int.from_bytes(h[:4], "big") % nbits, 1 if h[4] & 1 else -1
+
+# ── código convolucional (K=7, tasa 1/2) con Viterbi blando ────────────────
+G = (0o171, 0o133)
+def bit_parity(x): return bin(x).count("1") & 1
+OUT = [[[bit_parity((b << 6 | s) & g) for g in G] for b in (0, 1)] for s in range(64)]
+
+def conv(bits):
+    s, out = 0, []
+    for b in list(bits) + [0] * 6:
+        out += OUT[s][b]; s = (b << 6 | s) >> 1
+    return out
+
+def viterbi(soft):
+    """soft > 0 favorece 1."""
+    score, paths = [0.0] + [-1e9] * 63, [[] for _ in range(64)]
+    for i in range(0, len(soft), 2):
+        new, np_ = [float("-inf")] * 64, [None] * 64
+        for s in range(64):
+            for b in (0, 1):
+                v = score[s] + sum(x if o else -x for x, o in zip(soft[i:i + 2], OUT[s][b]))
+                n = (b << 6 | s) >> 1
+                if v > new[n]:
+                    new[n], np_[n] = v, paths[s] + [b]
+        score, paths = new, np_
+    return paths[0][:-6]
+
+def nbits(size): return 2 * (8 * (size + 2) + 6)
+
+def stream(key, n):
+    return np.frombuffer(hashlib.shake_256(("cifra|" + key).encode()).digest(n), np.uint8)
+
+def frame(text, key, size):
+    data = text.encode()
+    if len(data) > size:
+        raise ValueError(f"el texto ocupa {len(data)} bytes y --size es {size}")
+    data = data.ljust(size, b"\0")
+    data += (zlib.crc32(data) & 0xFFFF).to_bytes(2, "big")
+    data = np.frombuffer(data, np.uint8) ^ stream(key, len(data))
+    return conv(np.unpackbits(data).tolist())
+
+def unframe(soft, key, size):
+    data = np.packbits(viterbi(soft)) ^ stream(key, size + 2)
+    body, crc = data[:size].tobytes(), data[size:].tobytes()
+    if (zlib.crc32(body) & 0xFFFF).to_bytes(2, "big") != crc:
+        raise ValueError("no se puede recuperar (clave, modo o --size erróneos, o demasiado ruido)")
+    return body.rstrip(b"\0").decode()
+
+# ── ocultar y extraer ──────────────────────────────────────────────────────
+def groups(notes, key, n):
+    g = [[] for _ in range(n)]
+    for i, note in enumerate(notes):
+        bit, sign = place(note, key, n)
+        g[bit].append((i, sign))
+    return g
+
+def embed(mid, text, key, size=4, blind=False):
+    """Modifica mid en el sitio. -> (cambio medio, cambio máximo)"""
+    notes = notes_of(mid)
+    bits = frame(text, key, size)
+    g = groups(notes, key, len(bits))
+    empty = sum(not x for x in g)
+    if len(notes) < 3 * len(bits) or empty > len(bits) // 20:
+        raise ValueError(f"pocas notas: {len(notes)} para {len(bits)} bits (usa al menos {6 * len(bits)})")
+    orig = np.array([n[3].velocity for n in notes], float)
+    v = orig.copy()
+    if blind:
+        for _ in range(4):                      # la media cambia un poco: se itera
+            mean = v.mean()
+            for bit, members in zip(bits, g):
+                if not members:
+                    continue
+                idx, s = map(np.array, zip(*members))
+                x = (s * (v[idx] - mean)).sum() / len(idx) ** 0.5
+                target = DELTA * (2 * round((x / DELTA - bit) / 2) + bit)
+                v[idx] = np.clip(v[idx] + s * (target - x) / len(idx) ** 0.5, 1, 127)
+    else:
+        for bit, members in zip(bits, g):
+            for i, s in members:
+                v[i] = np.clip(v[i] + AMP * s * (1 if bit else -1), 1, 127)
+    v = np.rint(v)
+    for note, new in zip(notes, v):
+        note[3].velocity = int(new)
+    return float(np.abs(v - orig).mean()), int(np.abs(v - orig).max())
+
+def align(received, original):
+    """Parejas (índice original, índice recibido): misma altura y canal, tiempo cercano."""
+    free = {}
+    for j, (t, p, ch, _) in enumerate(received):
+        free.setdefault((p, ch), []).append((t, j))
+    pairs = {}
+    for i, (t, p, ch, _) in enumerate(original):
+        near = [c for c in free.get((p, ch), []) if abs(c[0] - t) < 0.25]
+        if near:
+            best = min(near, key=lambda c: abs(c[0] - t))
+            free[(p, ch)].remove(best); pairs[i] = best[1]
+    return pairs
+
+def extract(mid, key, size=4, original=None):
+    rec = notes_of(mid)
+    if not rec:
+        raise ValueError("el MIDI no tiene notas")
+    n = nbits(size)
+    v = np.array([x[3].velocity for x in rec], float)
+    if original is None:
+        v -= v.mean()
+        soft = []
+        for members in groups(rec, key, n):
+            if not members:
+                soft.append(0.0); continue
+            idx, s = map(np.array, zip(*members))
+            x = (s * v[idx]).sum() / len(idx) ** 0.5
+            d = [abs(x - DELTA * (2 * round((x / DELTA - b) / 2) + b)) for b in (0, 1)]
+            soft.append((d[0] - d[1]) / DELTA)
+    else:
+        org = notes_of(original)
+        pairs = align(rec, org)
+        if not pairs:
+            raise ValueError("no coincide ninguna nota con el original")
+        offset = np.mean([v[j] - org[i][3].velocity for i, j in pairs.items()])
+        soft = [sum(s * float(np.clip(v[pairs[i]] - org[i][3].velocity - offset, -30, 30))
+                    for i, s in members if i in pairs) for members in groups(org, key, n)]
+    return unframe(soft, key, size)
+
+# ── evaluación ─────────────────────────────────────────────────────────────
+def demo(count=1200, seed=0):
+    r = np.random.default_rng(seed)
+    mid, tr, p = mido.MidiFile(), mido.MidiTrack(), 64
+    mid.tracks.append(tr)
+    for i in range(count):
+        p = int(np.clip(p + r.integers(-4, 5), 48, 84))
+        v = int(np.clip(75 + 10 * np.sin(i / 20) + r.normal(0, 8), 20, 115))
+        tr += [mido.Message("note_on", note=p, velocity=v), mido.Message("note_off", note=p, time=240)]
+    return mid
+
+def noisy(mid, rng, sigma, drop):
+    out = mido.MidiFile(ticks_per_beat=mid.ticks_per_beat)
+    for track in mid.tracks:
+        new, carry = mido.MidiTrack(), 0
+        for m in track:
+            m = m.copy(time=m.time + carry); carry = 0
+            if m.type == "note_on" and m.velocity > 0:
+                if rng.random() < drop:
+                    carry = m.time; continue
+                m.velocity = int(np.clip(round(m.velocity + rng.normal(0, sigma)), 1, 127))
+            new.append(m)
+        out.tracks.append(new)
+    return out
+
+def steg_eval(path, size, trials=20):
+    load = lambda: mido.MidiFile(path) if path else demo()
+    print(f"notas: {len(notes_of(load()))}; mensaje de {size} bytes; {trials} intentos")
+    for blind in (False, True):
+        marked = load()
+        mean, mx = embed(marked, "clave"[:size], "k", size, blind)
+        print(f"{'ciego' if blind else 'informado'}: cambio medio {mean:.1f}, máximo {mx}")
+        for sigma, drop in ((0, 0), (2, 0), (4, 0), (8, 0), (12, 0), (0, .02), (0, .10), (4, .05)):
+            ok = 0
+            for t in range(trials):
+                try:
+                    got = extract(noisy(marked, np.random.default_rng(t), sigma, drop), "k", size,
+                                  None if blind else load())
+                    ok += got == "clave"[:size]
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            print(f"   ruido σ={sigma:<2} notas perdidas {drop:>4.0%}: {100 * ok / trials:3.0f}%")
+
 def main():
     ap = argparse.ArgumentParser(description="texto <-> melodía")
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -378,12 +622,45 @@ def main():
     c.add_argument("--style", type=int, choices=range(4))
     r = sp.add_parser("recover"); r.add_argument("midi")
     f = sp.add_parser("read"); f.add_argument("midi")
+    for name, default in (("midi2txt", None), ("txt2midi", "salida.mid")):
+        q = sp.add_parser(name); q.add_argument("file"); q.add_argument("-o", "--out", default=default)
     sp.add_parser("eval")
+    h = sp.add_parser("ocultar"); h.add_argument("midi"); h.add_argument("texto")
+    h.add_argument("-o", "--out", default="marcada.mid"); h.add_argument("--ciego", action="store_true")
+    x = sp.add_parser("extraer"); x.add_argument("midi")
+    mode = x.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--original"); mode.add_argument("--ciego", action="store_true")
+    ev = sp.add_parser("eval-oculto"); ev.add_argument("midi", nargs="?")
+    for q in (h, x, ev):
+        q.add_argument("--size", type=int, default=4, help="bytes del mensaje oculto")
+    for q in (h, x):
+        q.add_argument("--clave", required=True)
     a = ap.parse_args()
     if a.cmd == "eval":
         return evaluate()
     try:
-        if a.cmd == "compose":
+        if a.cmd == "midi2txt":
+            text = midi_to_text(a.file)
+            if a.out:
+                with open(a.out, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            else:
+                print(text, end="")
+        elif a.cmd == "txt2midi":
+            with open(a.file, encoding="utf-8") as fh:
+                text_to_midi(fh.read()).save(a.out)
+            print("->", a.out)
+        elif a.cmd == "eval-oculto":
+            steg_eval(a.midi, a.size)
+        elif a.cmd == "ocultar":
+            mid = mido.MidiFile(a.midi)
+            mean, mx = embed(mid, a.texto, a.clave, a.size, a.ciego)
+            mid.save(a.out)
+            print(f"-> {a.out} (cambio medio {mean:.1f}, máximo {mx})")
+        elif a.cmd == "extraer":
+            original = mido.MidiFile(a.original) if a.original else None
+            print(extract(mido.MidiFile(a.midi), a.clave, a.size, original))
+        elif a.cmd == "compose":
             syms, style, bpm, spans = encode(a.text, a.block, a.redundancy, a.bars, a.style)
             save(a.out, to_notes(syms, style), bpm, len(syms))
             print(f"{len(syms)} compases en {len(spans)} bloques, {STYLES[style][0]}, {bpm} ppm -> {a.out}")
