@@ -83,9 +83,10 @@ import sys
 import time
 import wave
 
+import mido
 import numpy as np
 
-from mu_core import Note, read_notes, write_notes, detect_key, die
+from mu_core import Note, read_notes, write_notes, rewrite_notes, detect_key, die
 from similarity_ncd import WBModel
 
 SR = 22050
@@ -142,15 +143,53 @@ def write_wav(path, y, sr=SR):
         w.writeframes(q.tobytes())
 
 
+def _tempo_converters(path):
+    """(pulsos -> segundos, segundos -> pulsos) con el mapa de tempo completo."""
+    mid = mido.MidiFile(path)
+    changes = {0.0: 500000}
+    for tr in mid.tracks:
+        t = 0
+        for m in tr:
+            t += m.time
+            if m.type == "set_tempo":
+                changes[t / mid.ticks_per_beat] = m.tempo
+    beats = sorted(changes)
+    spbs = [changes[b] / 1e6 for b in beats]
+    secs = [0.0]
+    for i in range(1, len(beats)):
+        secs.append(secs[-1] + (beats[i] - beats[i - 1]) * spbs[i - 1])
+
+    def to_sec(b):
+        i = max(0, int(np.searchsorted(beats, b, side="right")) - 1)
+        return secs[i] + (b - beats[i]) * spbs[i]
+
+    def to_beat(s):
+        i = max(0, int(np.searchsorted(secs, s, side="right")) - 1)
+        return beats[i] + (s - secs[i]) / spbs[i]
+
+    return to_sec, to_beat
+
+
 def midi_to_sec(path):
-    """-> (notas en SEGUNDOS, bpm, ts, tpb). Una sola curva de tempo (bpm inicial)."""
+    """-> (notas en SEGUNDOS, bpm, ts, tpb). Mapa de tempo completo; bpm = inicial."""
     info = read_notes(path)
-    spb = 60.0 / info["bpm"]
-    ns = [Note(n.on * spb, n.dur * spb, n.pitch, n.vel, n.track, n.ch) for n in info["notes"]]
+    to_sec, _ = _tempo_converters(path)
+    ns = [Note(to_sec(n.on), to_sec(n.on + n.dur) - to_sec(n.on), n.pitch, n.vel, n.track, n.ch)
+          for n in info["notes"]]
     return ns, info["bpm"], info["ts"], info["tpb"]
 
 
-def sec_to_midi(path, notes, bpm=120.0, ts=(4, 4)):
+def sec_to_midi(path, notes, bpm=120.0, ts=(4, 4), src=None):
+    """Con `src` se reescriben solo sus notas (conserva batería, programas, tempo...)."""
+    if src:
+        _, to_beat = _tempo_converters(src)
+        chans = {}
+        for n in read_notes(src)["notes"]:
+            chans.setdefault(n.track, n.ch)
+        out = [Note(max(0.0, to_beat(n.on)), to_beat(n.on + n.dur) - to_beat(n.on), n.pitch, n.vel,
+                    n.track, chans.get(n.track, n.ch)) for n in notes]
+        rewrite_notes(src, path, out)
+        return
     spb = 60.0 / bpm
     tr = {}
     for n in notes:
@@ -832,7 +871,7 @@ def cmd_fuse(args):
     lm = _lm(args, notes)
     out = fuse(af, notes, lm, args.lam, args.beam, args.octave_penalty, args.snap, not args.no_dedup, verbose=True)
     print(f"notas: {len(notes)} → {len(out)}")
-    sec_to_midi(args.output, out, bpm, ts)
+    sec_to_midi(args.output, out, bpm, ts, src=args.midi)
     print(f"→ {args.output}")
     return 0
 
@@ -845,7 +884,7 @@ def cmd_refine(args):
     r = Refiner(af, notes, lm, args.lam, verbose=True)
     out = r.run(args.sweeps, not args.no_insert)
     print(f"notas: {len(notes)} → {len(out)} ({time.time() - t0:.0f}s)")
-    sec_to_midi(args.output, out, bpm, ts)
+    sec_to_midi(args.output, out, bpm, ts, src=args.midi)
     print(f"→ {args.output}")
     return 0
 

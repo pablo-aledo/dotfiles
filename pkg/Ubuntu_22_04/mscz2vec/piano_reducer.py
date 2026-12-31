@@ -294,6 +294,9 @@ def extract_tracks(mid: MidiFile, tpb: int) -> Dict[str, List[dict]]:
                         })
 
         if notes:
+            base, k = name, 2
+            while name in tracks_notes:   # dos pistas con el mismo nombre no se pisan
+                name, k = f"{base} {k}", k + 1
             tracks_notes[name] = notes
 
     return tracks_notes

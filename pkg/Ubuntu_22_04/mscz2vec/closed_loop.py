@@ -89,7 +89,7 @@ import numpy as np
 
 try:
     import mido
-    from mu_core import read_notes, write_notes, detect_key, skyline, lowline, die, Note
+    from mu_core import read_notes, write_notes, rewrite_notes, detect_key, skyline, lowline, die, Note
     import tension_model as TM
 except ImportError as e:
     print(f"ERROR: faltan dependencias ({e}). Requiere mu_core.py y tension_model.py (+melody_judge.py) "
@@ -115,27 +115,12 @@ LEVELS = {"vel": (-2, -1, 1, 2), "thin": (1, 2), "dens": (1, 2), "snap": (1, 2),
 #  E/S: conservar pistas y programas del MIDI original
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _programs(path):
-    """programa GM de cada pista del archivo original (por índice de pista MIDI)."""
-    prog = {}
-    try:
-        mid = mido.MidiFile(path)
-        for ti, tr in enumerate(mid.tracks):
-            for m in tr:
-                if m.type == "program_change":
-                    prog[ti] = m.program
-                    break
-    except Exception:
-        pass
-    return prog
-
-
 def write_like(path, info, notes, progs=None):
     """Escribe `notes` agrupadas por su pista original (como las leyó read_notes)."""
     _ensure_parent(path)
     tids = sorted({n.track for n in notes})
     tracks = [[n for n in notes if n.track == t] for t in tids]
-    names = [info["names"].get(t) for t in tids] if info.get("names") else None
+    names = [info["names"].get(t, "") for t in tids] if info.get("names") else None
     programs = [(progs or {}).get(t, 0) for t in tids] if progs else None
     write_notes(path, tracks, bpm=info["bpm"], ts=info["ts"], tpb=info["tpb"], names=names, programs=programs)
 
@@ -395,7 +380,8 @@ def fit_midi(path, out_path, metric="tension", target=None, shape="arch", points
     res["rmse0"] = rmse(res["curve0"], tgt)
     res["rmse"] = rmse(res["curve"], tgt)
     if out_path:
-        write_like(out_path, info, res["notes"], _programs(path))
+        _ensure_parent(out_path)
+        rewrite_notes(path, out_path, res["notes"])
         res["output"] = out_path
     res["n_notes0"], res["n_notes1"] = len(info["notes"]), len(res["notes"])
     return res

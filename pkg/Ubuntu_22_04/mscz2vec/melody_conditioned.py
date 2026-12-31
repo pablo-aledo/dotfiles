@@ -4156,9 +4156,12 @@ def notes_to_midi(notes: List[MelodyNote], chord_events: List[ChordEvent],
                     acc   = mido.MidiTrack()
                     mid.tracks.append(acc)
                     acc.append(mido.MetaMessage("track_name", name="Chords", time=0))
+                    pending = 0   # delta de los meta omitidos
                     for msg in src.tracks[source_chord_track_idx]:
+                        pending += msg.time
                         if not msg.is_meta:
-                            acc.append(msg.copy(time=int(round(msg.time * ratio))))
+                            acc.append(msg.copy(time=int(round(pending * ratio))))
+                            pending = 0
                     copied = True
             except Exception as e:
                 print(f"[WARN] No se pudo copiar track de acordes: {e}")

@@ -42,14 +42,14 @@ def read_notes(path, drums=False):
     """-> dict(notes=[Note], tpb, ts=(n,d), bpm, bar_beats, names={track:name})"""
     mid = mido.MidiFile(path)
     tpb = mid.ticks_per_beat
-    notes, names, ts, bpm = [], {}, (4, 4), 120.0
+    notes, names, ts, bpm = [], {}, (4, 4), None
     for ti, tr in enumerate(mid.tracks):
         t, open_ = 0, {}
         for m in tr:
             t += m.time
             if m.type == "track_name": names[ti] = m.name
             elif m.type == "time_signature" and t == 0: ts = (m.numerator, m.denominator)
-            elif m.type == "set_tempo" and bpm == 120.0: bpm = mido.tempo2bpm(m.tempo)
+            elif m.type == "set_tempo" and bpm is None: bpm = mido.tempo2bpm(m.tempo)
             elif m.type == "note_on" and m.velocity > 0:
                 open_.setdefault((m.channel, m.note), []).append((t, m.velocity))
             elif m.type in ("note_off", "note_on"):
@@ -60,7 +60,7 @@ def read_notes(path, drums=False):
                     notes.append(Note(t0 / tpb, max(1e-3, (t - t0) / tpb), m.note, v, ti, m.channel))
     notes.sort(key=lambda n: (n.on, n.pitch))
     bar_beats = ts[0] * 4.0 / ts[1]
-    return dict(notes=notes, tpb=tpb, ts=ts, bpm=bpm, bar_beats=bar_beats, names=names)
+    return dict(notes=notes, tpb=tpb, ts=ts, bpm=120.0 if bpm is None else bpm, bar_beats=bar_beats, names=names)
 
 def write_notes(path, tracks, bpm=120.0, ts=(4, 4), tpb=480, names=None, programs=None):
     """tracks: lista de listas de Note (pulsos). Una pista MIDI por lista."""
@@ -85,6 +85,30 @@ def write_notes(path, tracks, bpm=120.0, ts=(4, 4), tpb=480, names=None, program
             last = t
         mid.tracks.append(tr)
     mid.save(path)
+
+def rewrite_notes(src, out, notes):
+    """Sustituye las notas (no percusivas) de `src` por `notes` (leídas con read_notes, n.track/n.ch)
+    conservando el resto: batería, tempo/compás, CC, programas y demás eventos."""
+    mid = mido.MidiFile(src); tpb = mid.ticks_per_beat
+    for ti, tr in enumerate(mid.tracks):
+        t, ev = 0, []                                  # (tick, orden, mensaje)
+        for m in tr:
+            t += m.time
+            if m.type in ("note_on", "note_off") and m.channel != 9: continue
+            if m.type != "end_of_track": ev.append((t, 1, m))
+        end = t
+        for n in notes:
+            if n.track != ti: continue
+            a = round(n.on * tpb); b = max(a + 1, round((n.on + n.dur) * tpb))
+            ev.append((a, 2, mido.Message("note_on", note=n.pitch, velocity=int(max(1, min(127, n.vel))), channel=n.ch)))
+            ev.append((b, 0, mido.Message("note_off", note=n.pitch, velocity=0, channel=n.ch)))
+        ev.sort(key=lambda e: (e[0], e[1]))
+        new, last = mido.MidiTrack(), 0
+        for tick, _, m in ev:
+            new.append(m.copy(time=tick - last)); last = tick
+        new.append(mido.MetaMessage("end_of_track", time=max(0, end - last)))
+        mid.tracks[ti] = new
+    mid.save(out)
 
 def skyline(notes):
     """Línea superior monofónica: en cada ataque, la nota más aguda."""

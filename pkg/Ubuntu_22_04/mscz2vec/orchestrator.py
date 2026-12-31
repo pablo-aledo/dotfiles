@@ -503,6 +503,9 @@ def load_midi_tracks(midi_path):
                         notes.append((t_on, msg.note, dur, vel))
 
         if notes:
+            base, k = name, 2
+            while name in tracks_raw:   # dos pistas con el mismo nombre no se pisan
+                name, k = f"{base} {k}", k + 1
             tracks_raw[name] = sorted(notes, key=lambda x: x[0])
 
     # Deduplicar marcadores: si el mismo tick aparece varias veces (porque cada pista

@@ -418,6 +418,21 @@ class KeyInfo:
 #  CARGA Y EXPORTACIÓN MIDI
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _quarters(num, den):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = num * 4 / den
+    return int(q) if q == int(q) else q
+
+
+_SRC_TS = []      # compás de la entrada
+
+
+def _ts_for(beats_per_bar):
+    if _SRC_TS and _quarters(*_SRC_TS[0]) == beats_per_bar:
+        return _SRC_TS[0]
+    return int(round(beats_per_bar)), {2: 2, 3: 4, 4: 4, 6: 8}.get(beats_per_bar, 4)
+
+
 def load_melody_midi(filepath: str) -> tuple:
     """
     Carga un MIDI y extrae la pista melódica principal.
@@ -429,6 +444,7 @@ def load_melody_midi(filepath: str) -> tuple:
 
     tempo_us = 500_000  # 120 BPM default
     beats_per_bar = 4
+    _SRC_TS.clear()
     notes_by_channel = defaultdict(list)
     pending = {}
 
@@ -440,7 +456,8 @@ def load_melody_midi(filepath: str) -> tuple:
             if msg.type == 'set_tempo':
                 tempo_us = msg.tempo
             elif msg.type == 'time_signature':
-                beats_per_bar = msg.numerator
+                beats_per_bar = _quarters(msg.numerator, msg.denominator)
+                _SRC_TS[:] = [(msg.numerator, msg.denominator)]
             elif msg.type == 'note_on' and msg.velocity > 0:
                 pending[(msg.channel, msg.note)] = (beats, msg.velocity)
             elif msg.type in ('note_off',) or (msg.type == 'note_on' and msg.velocity == 0):
@@ -487,7 +504,7 @@ def save_two_voice_midi(
     Guarda melodía + contrapunto en un MIDI de dos pistas (type=1).
     """
     us_per_beat = int(60_000_000 / max(tempo_bpm, 1))
-    bu = {2: 2, 3: 4, 4: 4, 6: 8}.get(beats_per_bar, 4)
+    num, bu = _ts_for(beats_per_bar)
 
     mid = mido.MidiFile(type=1, ticks_per_beat=TICKS)
 
@@ -496,7 +513,7 @@ def save_two_voice_midi(
         trk.name = name
         trk.append(mido.MetaMessage('set_tempo', tempo=us_per_beat, time=0))
         trk.append(mido.MetaMessage(
-            'time_signature', numerator=beats_per_bar, denominator=bu,
+            'time_signature', numerator=num, denominator=bu,
             clocks_per_click=24, notated_32nd_notes_per_beat=8, time=0))
         trk.append(mido.Message('program_change', channel=channel,
                                 program=program, time=0))
@@ -2018,14 +2035,14 @@ def main():
         print(f"\n◆ Generando catálogo … → {catalog_path}")
         # Concatenar todas las especies en un único MIDI
         us_per_beat = int(60_000_000 / max(tempo_bpm, 1))
-        bu = {2: 2, 3: 4, 4: 4, 6: 8}.get(beats_per_bar, 4)
+        num, bu = _ts_for(beats_per_bar)
         cat = mido.MidiFile(type=1, ticks_per_beat=TICKS)
 
         # Pista 0: metadata
         meta_trk = mido.MidiTrack()
         meta_trk.append(mido.MetaMessage('set_tempo', tempo=us_per_beat, time=0))
         meta_trk.append(mido.MetaMessage(
-            'time_signature', numerator=beats_per_bar, denominator=bu,
+            'time_signature', numerator=num, denominator=bu,
             clocks_per_click=24, notated_32nd_notes_per_beat=8, time=0))
         cat.tracks.append(meta_trk)
 

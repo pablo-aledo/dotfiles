@@ -89,7 +89,8 @@ def trans_feats(pp, pf, cp, cf, hand):
 def groups_of(notes, hand):
     by = {}
     for n in notes: by.setdefault(round(n.on, 3), []).append(n)
-    return [(t, sorted(v, key=lambda n: n.pitch)[-5:]) for t, v in sorted(by.items())]
+    cut = slice(5) if hand == "left" else slice(-5, None)   # MI conserva el bajo; MD la voz superior
+    return [(t, sorted(v, key=lambda n: n.pitch)[cut]) for t, v in sorted(by.items())]
 
 def wvec(w): return np.array([w[k] for k in FEATS])
 
@@ -131,7 +132,10 @@ def split_hands(info, rh_track=None, lh_track=None):
     if len(tracks) >= 2:
         m = {t: np.mean([n.pitch for n in ns if n.track == t]) for t in tracks}
         hi = max(tracks, key=lambda t: m[t]); lo = min(tracks, key=lambda t: m[t])
-        return [n for n in ns if n.track == hi], [n for n in ns if n.track == lo]
+        # las pistas intermedias van a la mano de registro más cercano
+        mid_p = (m[hi] + m[lo]) / 2
+        right = {t for t in tracks if t == hi or (t != lo and m[t] >= mid_p)}
+        return [n for n in ns if n.track in right], [n for n in ns if n.track not in right]
     return [n for n in ns if n.pitch >= 60], [n for n in ns if n.pitch < 60]
 
 def pname(p): return f"{NOTE_NAMES[p % 12]}{p // 12 - 1}"

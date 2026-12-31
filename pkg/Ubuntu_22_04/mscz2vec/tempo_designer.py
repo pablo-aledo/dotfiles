@@ -155,7 +155,7 @@ def _n_bars(mid, tc: TimeContext) -> int:
         for ev in trk.events:
             if ev.kind in ("note_on", "note_off"):
                 last = max(last, ev.abs)
-    return max(1, tc.bar(last))
+    return max(1, tc.bar(max(0, last - 1)))     # acabar justo en barra no abre otro compás
 
 
 def _bar_start_tick(tc: TimeContext, bar: int) -> int:
@@ -248,13 +248,22 @@ def _tempo_meta(tick: int, us: int) -> MidiEvent:
 
 def bake_tempo(mid, tc: TimeContext, bpm_curve: np.ndarray,
                fermatas: List[Tuple[int, float, float]],
-               min_bpm: float, max_bpm: float) -> List[Tuple[int, int]]:
+               min_bpm: float, max_bpm: float, keep=None,
+               orig_curve=None) -> List[Tuple[int, int]]:
     """Construye la lista de eventos (tick, us) y la inyecta en la pista 0.
     Devuelve el nuevo tempo_map."""
     n_bars = len(bpm_curve)
     events: List[Tuple[int, int]] = []
     last_us = None
-    for bar in range(1, n_bars + 1):
+    if keep is not None:    # conservar los cambios originales, escalados por el rit
+        def ratio(t):
+            b = min(max(tc.bar(t), 1), n_bars) - 1
+            return float(bpm_curve[b] / orig_curve[b])
+        def orig_us(t):
+            return ([us for tk, us in keep if tk <= t] or [keep[0][1]])[-1]
+        ticks = {t for t, _ in keep} | {_bar_start_tick(tc, b) for b in range(1, n_bars + 1)}
+        events = [(t, int(round(orig_us(t) / ratio(t)))) for t in sorted(ticks)]
+    for bar in (range(1, n_bars + 1) if keep is None else ()):
         bpm = float(np.clip(bpm_curve[bar - 1], min_bpm, max_bpm))
         us = bpm_to_us(bpm)
         tick = _bar_start_tick(tc, bar)
@@ -273,12 +282,22 @@ def bake_tempo(mid, tc: TimeContext, bpm_curve: np.ndarray,
         # BPM vigente en ese compás
         base_bpm = float(np.clip(bpm_curve[bar - 1], min_bpm, max_bpm))
         slow_us = bpm_to_us(max(min_bpm, base_bpm / max(1.01, factor)))
-        restore_us = bpm_to_us(base_bpm)
+        # restaurar con el BPM vigente donde termina (no pisar el cambio del compás nuevo)
+        end_bar = bar
+        while end_bar < n_bars and _bar_start_tick(tc, end_bar + 1) <= pos + beat_ticks:
+            end_bar += 1
+        restore_us = bpm_to_us(float(np.clip(bpm_curve[end_bar - 1], min_bpm, max_bpm)))
+        if keep is not None:    # restaurar el tempo original vigente, no el del inicio del compás
+            now = lambda t: [us for tk, us in events if tk <= t][-1] if events and events[0][0] <= t else keep[0][1]
+            slow_us = int(round(now(pos) * max(1.01, factor)))
+            restore_us = now(pos + beat_ticks)
+            events = [(tk, us) for tk, us in events if not pos < tk < pos + beat_ticks]
         events.append((pos, slow_us))
         events.append((pos + beat_ticks, restore_us))
+        events.sort(key=lambda e: e[0])
 
     # ordenar y deduplicar por tick (último gana), y quitar redundancias
-    events.sort()
+    events.sort(key=lambda e: e[0])
     dedup: Dict[int, int] = {}
     for tk, us in events:
         dedup[tk] = us
@@ -326,11 +345,18 @@ def design_tempo(path: str, out_path: Optional[str] = None,
                     if ev.kind == "note_off"), default=0)
     dur_before = _tempo_seconds(before_map, end_tick, mid.tpb)
 
+    keep = None
     curve = build_bpm_curve(points, n_bars, base_bpm, shape)
+    if not points and base is None:             # sin puntos: la base es el mapa original
+        keep = sorted(before_map)
+        curve = np.array([us_to_bpm(([us for t, us in keep if t <= _bar_start_tick(tc, b)] or [keep[0][1]])[-1])
+                          for b in range(1, n_bars + 1)])
+    orig_curve = curve.copy()
     if final_rit_bars > 0:
         curve = apply_final_rit(curve, final_rit_bars, final_rit_factor)
 
-    new_map = bake_tempo(mid, tc, curve, fermatas, min_bpm, max_bpm)
+    new_map = bake_tempo(mid, tc, curve, fermatas, min_bpm, max_bpm,
+                         keep=keep, orig_curve=orig_curve)
     dur_after = _tempo_seconds(new_map, end_tick, mid.tpb)
 
     stats = {

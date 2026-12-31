@@ -94,7 +94,7 @@ def change_chord(nm, subst_rn, k):
 
 def change_ending(nm, k, end_degree):
     remove_harmony(nm)
-    tri = list(roman.RomanNumeral('i', k).pitches)
+    tri = list(roman.RomanNumeral('i' if k.mode == 'minor' else 'I', k).pitches)
     pitches = voice_chord(tri)
     nm.insert(0.0, chord.Chord(pitches, quarterLength=nm.quarterLength or 4.0))
     mels = sorted([el for el in nm.notes
@@ -107,9 +107,13 @@ def change_ending(nm, k, end_degree):
 
 
 def diminute_melody(nm):
-    for el in nm.notes:
-        if is_melody(el):
-            el.quarterLength = max(0.25, round(el.quarterLength * 0.5 * 4) / 4)
+    mel = [el for el in nm.notes if is_melody(el)]
+    half = float(nm.barDuration.quarterLength) / 2
+    for el in mel:
+        off = float(el.offset)
+        el.quarterLength = max(0.25, round(el.quarterLength * 0.5 * 4) / 4)
+        nm.setElementOffset(el, off / 2)
+        nm.insert(half + off / 2, copy.deepcopy(el))   # la figura se repite
 
 
 # --------------------------------------------------------------------------

@@ -323,7 +323,7 @@ def extract_chords_from_midi(midi_path, beats_per_bar=4):
                 tempo_us = msg.tempo
             elif msg.type == 'note_on' and msg.velocity > 0:
                 pending[(msg.channel, msg.note)] = (abs_t, msg.velocity)
-            elif msg.type in ('note_off', 'note_on') and msg.velocity == 0:
+            elif (msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0)):
                 key = (msg.channel, msg.note)
                 if key in pending:
                     on_t, vel = pending.pop(key)
@@ -916,7 +916,7 @@ def build_adapted_midi(melody, chord_timeline, key_obj, tempo_bpm, time_sig,
     Escribe el MIDI con la melodía adaptada + acompañamiento opcional.
     """
     tpb = 480
-    beats_per_bar = time_sig[0]
+    beats_per_bar = time_sig[0] * 4 / time_sig[1]   # en negras
     tempo_us = int(60_000_000 / max(tempo_bpm, 1))
 
     def to_ticks(beats):
@@ -928,7 +928,7 @@ def build_adapted_midi(melody, chord_timeline, key_obj, tempo_bpm, time_sig,
     header = mido.MidiTrack()
     header.append(mido.MetaMessage('set_tempo', tempo=tempo_us, time=0))
     header.append(mido.MetaMessage('time_signature',
-                                   numerator=beats_per_bar, denominator=4,
+                                   numerator=time_sig[0], denominator=time_sig[1],
                                    clocks_per_click=24,
                                    notated_32nd_notes_per_beat=8, time=0))
     header.append(mido.MetaMessage('end_of_track', time=0))
@@ -1073,7 +1073,7 @@ def adapt(midi_path: str,
                 elif msg.type == 'time_signature': ts_num, ts_den = msg.numerator, msg.denominator
                 elif msg.type == 'note_on' and msg.velocity > 0:
                     pending[(msg.channel, msg.note)] = (abs_t / tpb, msg.velocity)
-                elif msg.type in ('note_off', 'note_on') and msg.velocity == 0:
+                elif (msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0)):
                     k = (msg.channel, msg.note)
                     if k in pending:
                         on_b, vel = pending.pop(k)
@@ -1092,7 +1092,7 @@ def adapt(midi_path: str,
         key_obj = parse_key_string(key_override) if REHAR_OK else None
         print(f"  Tonalidad forzada: {key_override}")
 
-    beats_per_bar = beats_per_bar_override or time_sig[0]
+    beats_per_bar = beats_per_bar_override or time_sig[0] * 4 / time_sig[1]
     total_beats = max(o + d for o, _, d, _ in melody) if melody else 0
 
     if n_bars is None:

@@ -112,6 +112,7 @@ Ejemplos de uso
   python tonicizer.py selftest
 """
 
+import re
 import os
 import sys
 import math
@@ -252,8 +253,12 @@ def parse_key(key_str):
     if not parts:
         raise ValueError(f"Tonalidad vacía: {key_str!r}")
     tonic_raw = parts[0]
-    mode = parts[1].lower() if len(parts) > 1 else 'major'
-    mode = 'minor' if mode.startswith('min') else 'major'
+    mode = parts[1] if len(parts) > 1 else ''
+    m = re.fullmatch(r"([A-Ga-g][#b]*)(maj|min|M|m)?", tonic_raw)
+    if not m:
+        raise ValueError(f"Tónica no reconocida: {tonic_raw!r}")
+    tonic_raw, suffix = m.group(1), m.group(2) or ''
+    mode = 'minor' if mode.lower().startswith('min') or suffix in ('m', 'min') else 'major'
 
     letter = tonic_raw[0].upper()
     accidental = tonic_raw[1:]
@@ -824,6 +829,59 @@ def _guess_technique(key_a, key_b):
 #  MODO `modulate`: insertar la modulación dentro de una melodía real
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _splice_bridge(input_path, seam_beat, bridge_beats, shift, chords, bass, output_path):
+    """Inserta el puente en el MIDI original: conserva pistas, canales, programas
+    y tempo; lo posterior a la costura se desplaza y (salvo canal 9) se transpone."""
+    mid = mido.MidiFile(input_path)
+    tpb = mid.ticks_per_beat
+    seam = int(round(seam_beat * tpb))
+    gap = int(round(bridge_beats * tpb))
+    used = set()
+    for ti, track in enumerate(mid.tracks):
+        t, events, pending = 0, [], {}
+        for msg in track:
+            t += msg.time
+            if msg.type in ('note_on', 'note_off'):
+                used.add(msg.channel)
+                key = (msg.channel, msg.note)
+                if msg.type == 'note_on' and msg.velocity > 0:
+                    moved = t >= seam
+                    pending.setdefault(key, []).append(moved)
+                else:
+                    moved = pending[key].pop(0) if pending.get(key) else t > seam
+                if moved and msg.channel != 9:
+                    msg = msg.copy(note=max(0, min(127, msg.note + shift)))
+            else:
+                moved = t >= seam and t > 0
+            events.append((t + gap if moved else t, msg))
+        events.sort(key=lambda e: (e[1].type == 'end_of_track', e[0]))
+        new, last = mido.MidiTrack(), 0
+        for tick, msg in events:
+            new.append(msg.copy(time=max(0, tick - last)))
+            last = max(last, tick)
+        mid.tracks[ti] = new
+    if mid.type == 0:
+        mid.type = 1
+    free = [c for c in range(16) if c != 9 and c not in used] or [15]
+    for name, notes, ch, program in (('Chords', chords, free[0], 0), ('Bass', bass, free[-1], 32)):
+        events = []
+        for offset, pitch, dur, vel in notes:
+            events.append((int(round(offset * tpb)), 1, int(pitch), int(vel)))
+            events.append((int(round((offset + dur) * tpb)), 0, int(pitch), 0))
+        track, last = mido.MidiTrack(), 0
+        track.append(mido.MetaMessage('track_name', name=name, time=0))
+        track.append(mido.Message('program_change', channel=ch, program=program, time=0))
+        for tick, on, p, v in sorted(events):
+            track.append(mido.Message('note_on' if on else 'note_off', channel=ch, note=p,
+                                      velocity=v, time=tick - last))
+            last = tick
+        mid.tracks.append(track)
+    out_dir = os.path.dirname(output_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    mid.save(output_path)
+
+
 def modulate_midi_file(input_path, to_key, technique, at_bar, output_path,
                        from_key=None, bpb=4, seed=42, verbose=False):
     notes, tpb, tempo_bpm = load_notes(input_path)
@@ -876,7 +934,7 @@ def modulate_midi_file(input_path, to_key, technique, at_bar, output_path,
 
     melody_notes = before + after_shifted
 
-    write_midi(chord_notes, bass_notes, melody_notes, tempo_bpm, bpb, output_path)
+    _splice_bridge(input_path, seam_beat, bridge_beats, shift, chord_notes, bass_notes, output_path)
 
     if verbose:
         print(f"  {from_key} --[{technique}]--> {to_key}, puente en compás {at_bar} "

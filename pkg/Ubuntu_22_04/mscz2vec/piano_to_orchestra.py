@@ -413,6 +413,28 @@ def _ensure_parent(path):
 #  MIDI LOADER
 # ══════════════════════════════════════════════════════════════════════════════
 
+class _Tempo(int):
+    """Tempo inicial (us/beat) que además lleva el mapa completo [(tick, tempo)]."""
+    def __new__(cls, changes):
+        changes = sorted(changes, key=lambda c: c[0])
+        if not changes or changes[0][0] > 0:
+            changes.insert(0, (0, 500000))
+        self = int.__new__(cls, [t for k, t in changes if k == 0][-1])
+        self.changes = changes
+        return self
+
+
+def _write_tempo_and_markers(track, tempo, sections):
+    events = [(k, 0, MetaMessage('set_tempo', tempo=int(t)))
+              for k, t in getattr(tempo, 'changes', [(0, tempo)])]
+    events += [(sec['start_tick'], 1, MetaMessage('marker', text=f"[{sec['label']}]"))
+               for sec in sections]
+    prev = 0
+    for tick, _, msg in sorted(events, key=lambda e: (e[0], e[1])):
+        track.append(msg.copy(time=tick - prev))
+        prev = tick
+
+
 class MIDILoader:
     """Carga un MIDI de piano y separa notas por mano/pista."""
 
@@ -431,6 +453,7 @@ class MIDILoader:
           tpb: ticks per beat
         """
         all_notes = []
+        tempos = []
 
         for ti, track in enumerate(self.mid.tracks):
             abs_tick = 0
@@ -438,7 +461,7 @@ class MIDILoader:
             for msg in track:
                 abs_tick += msg.time
                 if msg.type == 'set_tempo':
-                    self.tempo = msg.tempo
+                    tempos.append((abs_tick, msg.tempo))
                 elif msg.type == 'note_on' and msg.velocity > 0:
                     note_ons[msg.note] = (abs_tick, msg.velocity)
                 elif msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0):
@@ -449,6 +472,7 @@ class MIDILoader:
                             all_notes.append((t_on, msg.note, dur, vel, ti))
 
         all_notes.sort(key=lambda x: x[0])
+        self.tempo = _Tempo(tempos)
 
         if self.verbose:
             pitches = [n[1] for n in all_notes]
@@ -2273,17 +2297,7 @@ class MIDIWriter:
         tempo_track = MidiTrack()
         mid.tracks.append(tempo_track)
         tempo_track.name = 'Tempo'
-        tempo_track.append(MetaMessage('set_tempo', tempo=self.tempo, time=0))
-
-        # Marcadores de sección
-        prev_tick = 0
-        for sec in sections_analysis:
-            t = sec['start_tick']
-            delta = t - prev_tick
-            tempo_track.append(MetaMessage('marker',
-                                           text=f"[{sec['label']}]",
-                                           time=delta))
-            prev_tick = t
+        _write_tempo_and_markers(tempo_track, self.tempo, sections_analysis)
 
         # Pistas de instrumentos
         track_order = ['Melody', 'Counterpoint', 'Accompaniment', 'Bass']
@@ -3761,12 +3775,7 @@ class InstrumentAssigner:
         # Pista 0: tempo + marcadores
         t0 = MidiTrack(); mid.tracks.append(t0)
         t0.name = 'Tempo'
-        t0.append(MetaMessage('set_tempo', tempo=int(self.tempo), time=0))
-        prev = 0
-        for sec in sections:
-            t0.append(MetaMessage('marker', text=f"[{sec['label']}]",
-                                  time=sec['start_tick'] - prev))
-            prev = sec['start_tick']
+        _write_tempo_and_markers(t0, self.tempo, sections)
 
         # Instrumentos
         n_notes = {}
@@ -4051,12 +4060,7 @@ def main():
         mid_out = MidiFile(type=1, ticks_per_beat=tpb)
         t0 = MidiTrack(); mid_out.tracks.append(t0)
         t0.name = 'Tempo'
-        t0.append(MetaMessage('set_tempo', tempo=int(tempo), time=0))
-        prev_t = 0
-        for sec in sections:
-            t0.append(MetaMessage('marker', text=f"[{sec['label']}]",
-                                  time=sec['start_tick'] - prev_t))
-            prev_t = sec['start_tick']
+        _write_tempo_and_markers(t0, tempo, sections)
 
         # Acumular eventos por canal a través de todas las secciones
         all_events  = {}   # ch → list of events

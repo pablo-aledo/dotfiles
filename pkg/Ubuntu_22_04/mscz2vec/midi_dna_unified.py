@@ -489,6 +489,12 @@ ACC_PATTERNS = {
 }
 
 
+def _quarters(num, den):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = num * 4 / den
+    return int(q) if q == int(q) else q
+
+
 def _ensure_parent(path):
     """Contrato de la suite: toda salida crea su directorio padre.
     Devuelve `path` sin modificar (solo actúa sobre rutas, no sobre ficheros)."""
@@ -1282,11 +1288,11 @@ class UnifiedDNA:
         self.key_obj = self._detect_key(sc)
         self.tempo_bpm = self._detect_tempo(sc)
         self.time_sig = self._detect_timesig(sc)
-        ts_num = self.time_sig[0]
+        ts_num = _quarters(*self.time_sig)
 
         if verbose:
             print(f"    {self.key_obj.tonic.name} {self.key_obj.mode} | "
-                  f"{self.tempo_bpm:.0f} BPM | {ts_num}/{self.time_sig[1]}")
+                  f"{self.tempo_bpm:.0f} BPM | {self.time_sig[0]}/{self.time_sig[1]}")
 
         # Extracciones
         self._extract_melody(sc, verbose)
@@ -1379,7 +1385,7 @@ class UnifiedDNA:
 
     def _extract_rhythm(self, sc, verbose):
         part = self._get_melody_part(sc)
-        bpb = self.time_sig[0]
+        bpb = _quarters(*self.time_sig)
 
         def accent_weight(offset_in_bar, bpb):
             beat_pos = offset_in_bar % bpb
@@ -1490,7 +1496,7 @@ class UnifiedDNA:
     # ── Armonía ───────────────────────────────────────────────────────────────
 
     def _extract_harmony(self, sc, verbose):
-        bpb = self.time_sig[0]
+        bpb = _quarters(*self.time_sig)
         k = self.key_obj
         all_notes = defaultdict(list)
         for el in sc.flatten().notes:
@@ -3615,7 +3621,8 @@ def build_midi(melody_notes, acc_notes, bass_notes, cp_notes,
                   'notes', 'name', 'program', 'channel').
     """
     TICKS = 480
-    bpb, bu = time_sig
+    ts_num, bu = time_sig
+    bpb = _quarters(*time_sig)
     us_per_beat = int(60_000_000 / max(tempo_bpm, 1))
 
     mid = mido.MidiFile(type=1, ticks_per_beat=TICKS)
@@ -3636,7 +3643,7 @@ def build_midi(melody_notes, acc_notes, bass_notes, cp_notes,
         trk.name = track_name
         trk.append(mido.MetaMessage('set_tempo', tempo=us_per_beat, time=0))
         trk.append(mido.MetaMessage('time_signature',
-                                    numerator=bpb, denominator=bu,
+                                    numerator=ts_num, denominator=bu,
                                     clocks_per_click=24, notated_32nd_notes_per_beat=8,
                                     time=0))
         trk.append(mido.Message('program_change', channel=ch_num,
@@ -3728,7 +3735,7 @@ def build_midi(melody_notes, acc_notes, bass_notes, cp_notes,
         perc_trk.name = 'Percussion'
         perc_trk.append(mido.MetaMessage('set_tempo', tempo=us_per_beat, time=0))
         perc_trk.append(mido.MetaMessage('time_signature',
-                                          numerator=bpb, denominator=bu,
+                                          numerator=ts_num, denominator=bu,
                                           clocks_per_click=24,
                                           notated_32nd_notes_per_beat=8, time=0))
         p_events = []
@@ -4531,7 +4538,7 @@ def _run_generation(
     phrase_clips=None,        # list[PhraseClip]  para modo phrase_stitch
     phrase_seed=None,         # int | None         semilla para phrase_stitch
 ):
-    bpb = time_sig[0]
+    bpb = _quarters(*time_sig)
     h_prog = harmony_src_dna.harmony_prog
     contour = melody_src_dna.pitch_contour
     reg = melody_src_dna.pitch_register
@@ -4591,7 +4598,7 @@ def _run_generation(
     # ── Melodía ────────────────────────────────────────────────────────────────
     if melody_mode == 'phrase_stitch' and phrase_clips:
         # [X] Modo phrase_stitch: ensambla frases de la biblioteca
-        bpb_val = time_sig[0] if isinstance(time_sig, tuple) else bpb
+        bpb_val = _quarters(*time_sig) if isinstance(time_sig, tuple) else bpb
         mel = generate_melody_phrase_stitch(
             phrase_clips, h_prog, target_key, n_bars, bpb_val, ec, fg,
             seed=phrase_seed, allow_pitch_shift=True, connection_smooth=True,
@@ -4810,7 +4817,7 @@ def run_mixing(dnas, target_key, n_bars, tempo_bpm, time_sig, mode,
     perc_notes = generate_percussion(
         r_src.rhythm_grid,
         r_src.rhythm_accent_grid,
-        n_bars, time_sig[0],
+        n_bars, _quarters(*time_sig),
         groove_map=groove,
         style=r_src.style
     )
@@ -4827,7 +4834,7 @@ def run_mixing(dnas, target_key, n_bars, tempo_bpm, time_sig, mode,
             notes = generate_extra_voice(
                 vp, mel, bass, best_h_prog,
                 target_key, n_bars, ec,
-                time_sig[0],
+                _quarters(*time_sig),
                 rhythm_cell=best_rhythm_cell,
                 groove_map=groove,
                 humanize_flag=humanize_groove,
@@ -4946,7 +4953,7 @@ def extract_fingerprint(mel, bass, acc, target_key, tempo_bpm, n_bars,
       tension     — estadísticas de la curva de tensión
       style       — carácter musical global
     """
-    beats_per_bar = time_sig[0]
+    beats_per_bar = _quarters(*time_sig)
     ticks_per_bar = float(beats_per_bar)
 
     # ── Helpers ──────────────────────────────────────────────────────────────
@@ -5200,7 +5207,7 @@ def fingerprint_from_midi(midi_path, verbose=False):
     target_key = dna.key_obj
     tempo_bpm  = dna.tempo_bpm
     time_sig   = dna.time_sig
-    beats_per_bar = time_sig[0]
+    beats_per_bar = _quarters(*time_sig)
 
     # ── 2. Leer notas brutas desde el MIDI con mido ───────────────────────────
     try:
@@ -5607,7 +5614,7 @@ def main():
         if args.tempo:
             _dna_ref.tempo_bpm = float(args.tempo)
         # Rellenar rhythm_pattern con un patron basico para n_bars
-        bpb = _dna_ref.time_sig[0]
+        bpb = _quarters(*_dna_ref.time_sig)
         _dna_ref.rhythm_pattern = [
             [(0.0, float(bpb), 2.0, False)] for _ in range(max(args.bars, 16))
         ]

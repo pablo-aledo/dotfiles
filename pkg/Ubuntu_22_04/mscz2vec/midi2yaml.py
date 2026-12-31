@@ -156,7 +156,7 @@ def detectar_tempo(mid: MidiFile) -> float:
     return 120.0
 
 
-def extraer_notas_track(track, tpb: int) -> list:
+def extraer_notas_track(track, tpb: int, sin_percusion: bool = False) -> list:
     """Extrae notas con tiempo absoluto en ticks de un track MIDI.
 
     Devuelve lista de (tick_on, tick_off, pitch, velocity).
@@ -167,6 +167,8 @@ def extraer_notas_track(track, tpb: int) -> list:
 
     for msg in track:
         abs_tick += msg.time
+        if sin_percusion and getattr(msg, 'channel', None) == 9:
+            continue
         if msg.type == 'note_on' and msg.velocity > 0:
             activas[msg.note] = (abs_tick, msg.velocity)
         elif msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0):
@@ -259,20 +261,14 @@ def tick_a_compas_beat(tick: int, tpb: int, beats_por_compas: float,
 #  INFERENCIA DE ACORDES
 # ══════════════════════════════════════════════════════════════════════════════
 
+_NOMBRES_PC = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B']
+# tríadas mayores y menores antes que las séptimas (desempate) para las 12 fundamentales
 CHORD_TEMPLATES = {
-    'Dm':  {2, 5, 9},
-    'C':   {0, 4, 7},
-    'Gm':  {7, 10, 2},
-    'Bb':  {10, 2, 5},
-    'A':   {9, 1, 4},
-    'A7':  {9, 1, 4, 7},
-    'Dm7': {2, 5, 9, 0},
-    'Eo7': {4, 7, 10, 2},
-    'Am':  {9, 0, 4},
-    'F':   {5, 9, 0},
-    'Gm7': {7, 10, 2, 5},
-    'E':   {4, 8, 11},
+    nombre + sufijo: {(pc + i) % 12 for i in intervalos}
+    for sufijo, intervalos in (('', (0, 4, 7)), ('m', (0, 3, 7)), ('7', (0, 4, 7, 10)), ('m7', (0, 3, 7, 10)))
+    for pc, nombre in enumerate(_NOMBRES_PC)
 }
+CHORD_TEMPLATES['Eo7'] = {4, 7, 10, 2}
 
 
 def inferir_acorde(pcs: set) -> str:
@@ -300,12 +296,18 @@ def extraer_acordes_por_compas(tracks_armonia: list, tpb: int,
         for c in range(compas_inicio, compas_inicio + n_compases)
     }
     for track in tracks_armonia:
-        notas = extraer_notas_track(track, tpb)
+        notas = extraer_notas_track(track, tpb, sin_percusion=True)
         for (t_on, t_off, pitch, vel) in notas:
-            compas, _ = tick_a_compas_beat(t_on, tpb, beats_por_compas,
-                                            compas_inicio)
-            if compas in notas_por_compas:
-                notas_por_compas[compas].add(pitch % 12)
+            # la nota cuenta en todos los compases donde suena (margen 1/8 de
+            # pulso para no contar colas de ligado ni anticipaciones)
+            margen = min(tpb // 8, max(0, (t_off - t_on - 1) // 2))
+            c0, _ = tick_a_compas_beat(t_on + margen, tpb, beats_por_compas,
+                                        compas_inicio)
+            c1, _ = tick_a_compas_beat(t_off - 1 - margen, tpb, beats_por_compas,
+                                        compas_inicio)
+            for compas in range(c0, c1 + 1):
+                if compas in notas_por_compas:
+                    notas_por_compas[compas].add(pitch % 12)
 
     acordes = []
     for compas in sorted(notas_por_compas):
@@ -334,7 +336,9 @@ def generar_bloque_melodia(notas: list, tpb: int, beats_por_compas: float,
                       f"dur={dur_beats:.3f} < umbral={umbral}", file=sys.stderr)
             continue
 
-        compas, beat = tick_a_compas_beat(t_on, tpb, beats_por_compas,
+        # cuantizar el tiempo absoluto antes de separar compás/beat
+        t_q = redondear_beat(ticks_to_beats(t_on, tpb), resolucion)
+        compas, beat = tick_a_compas_beat(t_q * tpb, tpb, beats_por_compas,
                                            compas_inicio)
         beat_r  = redondear_beat(beat, resolucion)
         dur_r   = redondear_beat(dur_beats, resolucion)
@@ -570,7 +574,7 @@ def main():
         fuentes_arm = tracks_arm if tracks_arm else [mid.tracks[track_melodia]]
         notas_arm   = []
         for t in fuentes_arm:
-            notas_arm.extend(extraer_notas_track(t, tpb))
+            notas_arm.extend(extraer_notas_track(t, tpb, sin_percusion=True))
         notas_arm.sort(key=lambda x: x[0])
         bloques.append(generar_bloque_marcato(
             notas_arm, tpb, beats_por_compas,

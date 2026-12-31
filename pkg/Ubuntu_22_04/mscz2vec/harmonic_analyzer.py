@@ -374,7 +374,7 @@ def analyze_harmony(path: str, key: Optional[str] = None,
     if track is not None and not (0 <= track < len(mid.tracks)):
         raise ValueError(f"pista {track} fuera de rango")
 
-    notes = [n for trk in src for n in extract_notes(trk)]
+    notes = [n for trk in src for n in extract_notes(trk) if n.channel != 9]   # sin batería
     if not notes:
         raise ValueError("el MIDI (o la pista) no contiene notas")
 

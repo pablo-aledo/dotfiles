@@ -445,7 +445,7 @@ def load_motif_from_midi(midi_path: str) -> List[MotifNote]:
                 dur = beat - start_beat
                 if dur > 0:
                     notes.append(MotifNote(
-                        pitch=msg.note, duration=round(dur * 2) / 2,
+                        pitch=msg.note, duration=max(0.25, round(dur * 4) / 4),
                         velocity=vel, offset=start_beat,
                     ))
 

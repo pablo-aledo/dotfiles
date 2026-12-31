@@ -223,7 +223,11 @@ def cmd_generate(a):
 
 def cmd_parse(a):
     if a.chords:
-        names = a.chords.split(); cands, bad = candidates_for(names, a.key)
+        names = []
+        for c in a.chords.split():
+            c, _, dur = c.partition(":")
+            names += [c] * (max(1, round(float(dur) / getattr(a, "beats", 4))) if dur else 1)
+        cands, bad = candidates_for(names, a.key)
         if cands is None: die(f"el acorde {bad} no pertenece al alfabeto de la gramática en {a.key}", 2)
     else:
         cands = [{s} for s in a.progression.split()]
@@ -259,10 +263,11 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
+    ap.set_defaults(beats=4)
     g = sp.add_parser("generate"); g.add_argument("--bars", type=int, default=16); g.add_argument("--key", default="C")
     g.add_argument("--seed", type=int, default=0); g.add_argument("--temp", type=float, default=1.0)
     g.add_argument("--beats", type=float, default=4); g.add_argument("--midi"); g.add_argument("-n", type=int, default=1)
-    p = sp.add_parser("parse"); p.add_argument("progression", nargs="?", default=""); p.add_argument("--chords")
+    p = sp.add_parser("parse"); p.add_argument("progression", nargs="?", default=""); p.add_argument("--chords"); p.add_argument("--beats", type=float, default=4)
     p.add_argument("--key", default="C"); p.add_argument("--temp", type=float, default=1.0)
     sp.add_parser("selftest")
     a = ap.parse_args()

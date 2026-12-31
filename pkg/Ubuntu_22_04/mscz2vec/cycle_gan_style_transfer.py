@@ -844,6 +844,10 @@ def _rolls_to_midi(bars_per_role, cfg, palette, output_path,
                     elif not cur and prev:
                         events.append((abs_t, 'off', pitch))
 
+        # cerrar las notas que siguen activas en el último paso
+        if n_bars_r:
+            end_t = int(n_bars_r * res_r * ticks_tick)
+            events.extend((end_t, 'off', p) for p in range(128) if binary[n_bars_r - 1, -1, p] > 0)
         events.sort(key=lambda e: e[0])
         prev_t = 0
         for abs_t, etype, pitch in events:

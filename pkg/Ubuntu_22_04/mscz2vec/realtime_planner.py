@@ -265,9 +265,11 @@ class Planner:
                 if self.pcost > 0:
                     te = time.perf_counter() + self.pcost / 1000.0
                     while time.perf_counter() < te: pass
+                if self.budget_ms > 0 and (time.perf_counter() - t0) * 1000 > 0.85 * self.budget_ms:
+                    break
             f = np.array(fut); fm = f.max() + math.log(np.exp(f - f.max()).mean())
             cands.append((bar0, s1)); scores.append(self.beta * (lw0 + (fm if H > 1 else 0.0)))
-            if self.budget_ms > 0 and g >= 1 and used >= 4 and (time.perf_counter() - t0) * 1000 > 0.85 * self.budget_ms:
+            if self.budget_ms > 0 and (time.perf_counter() - t0) * 1000 > 0.85 * self.budget_ms:
                 break
         if self.select == "best" or self.mode == "none":
             i = int(np.argmax(scores))

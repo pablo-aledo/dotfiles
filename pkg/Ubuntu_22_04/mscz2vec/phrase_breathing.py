@@ -113,14 +113,18 @@ def rebuild(midi, notes, args, phrases=None):
     out = MidiFile(ticks_per_beat=midi.ticks_per_beat)
     # metadatos: conserva el primer track con tempo/compas/nombre/programa
     meta = MidiTrack(); out.tracks.append(meta)
+    found = []
     for trk in midi.tracks:
+        t = 0
         for msg in trk:
+            t += msg.time
             if msg.type in ('set_tempo', 'time_signature', 'key_signature'):
-                meta.append(msg.copy(time=0))
-            elif msg.type == 'end_of_track':
-                pass
-    if not any(m.type == 'set_tempo' for m in meta):
-        meta.append(MetaMessage('set_tempo', tempo=500000, time=0))
+                found.append((t, msg))
+    if not any(m.type == 'set_tempo' for _, m in found):
+        found.insert(0, (0, MetaMessage('set_tempo', tempo=500000)))
+    last = 0
+    for t, msg in sorted(found, key=lambda x: x[0]):
+        meta.append(msg.copy(time=t - last)); last = t
     meta.append(MetaMessage('end_of_track', time=0))
 
     by_trk = defaultdict(list)
@@ -186,10 +190,12 @@ def main():
     if args.no_legato:
         args.legato = 0.0
 
-    midi, tpb, notes = load_notes(args.midi, args.melody_track)
-    if not notes:
+    midi, tpb, notes = load_notes(args.midi)
+    # --melody-track limita el fraseo a esa pista; las demas se conservan intactas
+    melody = [n for n in notes if args.melody_track is None or n['trk'] == args.melody_track]
+    if not melody:
         print('No se encontraron notas.'); sys.exit(1)
-    phrases = detect_phrases(notes, tpb, args.phrase_gap, args.phrase_length)
+    phrases = detect_phrases(melody, tpb, args.phrase_gap, args.phrase_length)
     before = [[n['vel'] for n in ph] for ph in phrases]
     changed, report = breathe(midi, tpb, notes, phrases, args)
     if args.verbose:

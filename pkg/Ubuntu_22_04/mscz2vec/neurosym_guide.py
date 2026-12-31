@@ -145,7 +145,7 @@ def smc(chords, total, scale, curve, N=128, beta=1.0, critic_cmd=None, proposal_
       {bars} / {midi}); son lentos (un proceso por partícula y compás): usar --jobs.
     Cada partícula lleva su propio RNG, así que el resultado no depende de `jobs`."""
     from concurrent.futures import ThreadPoolExecutor
-    rnd = random.Random(seed); nbar = int(round(total / 4.0))
+    rnd = random.Random(seed); nbar = math.ceil(total / 4.0 - 1e-9)
     parts = [dict(notes=[], last=None, crit=0.0, rng=random.Random(rnd.randrange(1 << 30)))
              for _ in range(N)]
     logw = np.zeros(N); logZ = 0.0; hist = []
@@ -211,9 +211,10 @@ def guide(a):
     best, logZ, hist = smc(chords, total, scale, curve, a.particles, a.beta, a.critic_cmd, a.proposal_cmd, seed=a.seed,
                            proposal_fn=load_hook(a.proposal_py) if a.proposal_py else None,
                            critic_fn=load_hook(a.critic_py) if a.critic_py else None, jobs=a.jobs)
+    best["notes"] = [Note(n.on, min(n.dur, total - n.on), n.pitch, n.vel) for n in best["notes"] if n.on < total - 1e-9]   # recorta el último compás
     ch = [Note(t0, t1 - t0, 48 + (pc - 48) % 12, 55) for (t0, t1, r, q) in chords for pc in chord_pcs(r, q)]
     write_notes(a.out, [best["notes"], ch], names=["melodia", "acordes"])
-    nbar = int(round(total / 4.0))
+    nbar = math.ceil(total / 4.0 - 1e-9)
     print(f"{a.out}: {len(best['notes'])} notas · log-evidencia {logZ:.1f} · "
           f"remuestreos {sum(h[2] for h in hist)}/{len(hist)} · error medio de tensión "
           f"{curve_error(best['notes'], chords, scale, curve, nbar):.3f}")

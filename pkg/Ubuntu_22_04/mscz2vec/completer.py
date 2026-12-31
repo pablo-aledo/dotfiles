@@ -1828,35 +1828,25 @@ def _concatenate_direct(src_path: str, cont_path: str, out_path: str, verbose: b
             total += msg.time
         src_duration = max(src_duration, total)
 
-    # Para cada pista del source, añadir las notas del continuación
-    n_tracks = max(len(src_mid.tracks), len(cont_mid.tracks))
+    # La continuación va a una sola pista: la melódica (más notas sin batería)
+    for track in src_mid.tracks:
+        out_mid.tracks.append(mido.MidiTrack(msg.copy() for msg in track))
+    if not out_mid.tracks:
+        out_mid.tracks.append(mido.MidiTrack())
+    target = max(out_mid.tracks, key=lambda tr: sum(
+        1 for m in tr if m.type == 'note_on' and m.velocity > 0 and m.channel != 9))
 
-    for i in range(max(len(src_mid.tracks), 1)):
-        out_track = mido.MidiTrack()
-        out_mid.tracks.append(out_track)
-
-        # Pista source
-        if i < len(src_mid.tracks):
-            for msg in src_mid.tracks[i]:
-                out_track.append(msg.copy())
-
-        # Calcular duración acumulada de esta pista
-        track_dur = 0
-        if i < len(src_mid.tracks):
-            for msg in src_mid.tracks[i]:
-                track_dur += msg.time
-
-        gap = src_duration - track_dur
-        first = True
-
-        # Añadir notas de la continuación (solo pista 0 si hay múltiples)
-        cont_track_idx = min(i, len(cont_mid.tracks) - 1)
-        if cont_track_idx >= 0 and cont_track_idx < len(cont_mid.tracks):
-            for msg in cont_mid.tracks[cont_track_idx]:
-                if first and gap > 0:
-                    msg = msg.copy(time=msg.time + gap)
-                    first = False
-                out_track.append(msg)
+    # Reescalar la continuación (en tiempo absoluto) al tpb del source
+    ratio = src_mid.ticks_per_beat / cont_mid.ticks_per_beat
+    last = sum(m.time for m in target)  # fin actual de la pista destino
+    t = 0
+    for msg in mido.merge_tracks(cont_mid.tracks):
+        t += msg.time
+        if msg.type in ('end_of_track', 'track_name'):
+            continue
+        tick = src_duration + int(round(t * ratio))
+        target.append(msg.copy(time=max(0, tick - last)))
+        last = max(last, tick)
 
     out_mid.save(_ensure_parent(out_path))
     if verbose:

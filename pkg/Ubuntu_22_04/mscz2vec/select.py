@@ -235,15 +235,16 @@ def play_midi(file_path, duration=10, random_offset=False):
         for track in mid.tracks:
             new_track = MidiTrack()
             abs_time = 0
+            last = 0   # último tick emitido (ya desplazado)
             for msg in track:
                 abs_time += msg.time
-                if msg.is_meta:
-                    new_track.append(msg.copy())
+                # antes del corte solo sobreviven meta y estado (en t=0)
+                if (not msg.is_meta and abs_time < offset_time
+                        and msg.type in ("note_on", "note_off")):
                     continue
-                if abs_time < offset_time:
-                    continue
-                dt = msg.time if abs_time != offset_time else 0
-                new_track.append(msg.copy(time=dt))
+                t = max(0, abs_time - offset_time)
+                new_track.append(msg.copy(time=t - last))
+                last = t
             temp_mid.tracks.append(new_track)
 
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mid") as tmpfile:
@@ -466,6 +467,8 @@ def run_selection(
     for cluster_id in cluster_order:
         cluster_files = [valid_files[i] for i in range(len(valid_files)) if labels[i] == cluster_id]
         already_played = set()
+        if not cluster_files:
+            continue
         draw_text(screen, font, f"Cluster {cluster_id}: {len(cluster_files)} MIDIs. Reproduciendo muestras...")
 
         while True:

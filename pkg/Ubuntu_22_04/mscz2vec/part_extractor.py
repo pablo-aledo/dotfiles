@@ -176,9 +176,14 @@ def _transpose_track(src: MidiTrackData, offset: int) -> MidiTrackData:
                 abs=ev.abs, kind=ev.kind, channel=ev.channel,
                 pitch=max(0, min(127, ev.pitch + offset)), vel=ev.vel))
         else:
+            data = ev.data
+            if ev.meta_type == 0x59 and offset % 12:
+                sf = int.from_bytes(data[-2:-1], "big", signed=True)
+                sf = (sf + 7 * offset + 5) % 12 - 5          # círculo de quintas
+                data = data[:-2] + sf.to_bytes(1, "big", signed=True) + data[-1:]
             out.events.append(MidiEvent(
                 abs=ev.abs, kind=ev.kind, channel=ev.channel,
-                data=ev.data, pitch=ev.pitch, vel=ev.vel, meta_type=ev.meta_type))
+                data=data, pitch=ev.pitch, vel=ev.vel, meta_type=ev.meta_type))
     return out
 
 
@@ -291,7 +296,13 @@ def extract_parts(path: str, outdir: Optional[str] = None,
                                 tempo_map=list(mid.tempo_map),
                                 timesig_map=list(mid.timesig_map))
             part_mid.tracks.append(_conductor_track(mid))
-            part_mid.tracks.append(_transpose_track(trk, offset))
+            part = _transpose_track(trk, offset)
+            if not any(e.meta_type == 0x59 for e in trk.events):
+                keys = MidiTrackData(name="", events=[e for t in mid.tracks for e in t.events
+                                                      if e.meta_type == 0x59])
+                part.events = sorted(_transpose_track(keys, offset).events + part.events,
+                                     key=lambda e: e.abs)
+            part_mid.tracks.append(part)
             write_midi(part_mid, fpath)
 
         parts.append(entry)

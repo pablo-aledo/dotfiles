@@ -342,6 +342,21 @@ STYLE_PRESETS = {
 }
 
 
+def _quarters(num, den):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = num * 4 / den
+    return int(q) if q == int(q) else q
+
+
+_SRC_TS = []      # compás de la entrada (para conservar el denominador)
+
+
+def _ts_for(beats_per_bar):
+    if _SRC_TS and _quarters(*_SRC_TS[0]) == beats_per_bar:
+        return tuple(_SRC_TS[0])
+    return int(round(beats_per_bar)), 4
+
+
 def _ensure_parent(path):
     """Contrato de la suite: toda salida crea su directorio padre.
     Devuelve `path` sin modificar (solo actúa sobre rutas, no sobre ficheros)."""
@@ -1101,8 +1116,8 @@ def write_theme_midi(melody_notes, chords, counterpoint_notes, tempo_bpm, beats_
         trk = mido.MidiTrack()
         trk.append(mido.MetaMessage('track_name', name=f'ThemeTransformer:{style_name}', time=0))
         trk.append(mido.MetaMessage('set_tempo', tempo=tempo_us, time=0))
-        trk.append(mido.MetaMessage('time_signature', numerator=int(round(beats_per_bar)),
-                                    denominator=4, clocks_per_click=24,
+        trk.append(mido.MetaMessage('time_signature', numerator=_ts_for(beats_per_bar)[0],
+                                    denominator=_ts_for(beats_per_bar)[1], clocks_per_click=24,
                                     notated_32nd_notes_per_beat=8, time=0))
         trk.append(mido.MetaMessage('end_of_track', time=0))
         return trk
@@ -1333,7 +1348,8 @@ def transform_theme(midi_path: str,
         print(f"\n═══ {os.path.basename(midi_path)} → estilo '{style}' ═══")
 
     melody, tempo_bpm, ts, tpb = load_melody(midi_path, verbose=verbose)
-    beats_per_bar = beats_per_bar_override or ts[0]
+    beats_per_bar = beats_per_bar_override or _quarters(*ts)
+    _SRC_TS[:] = [ts]
     if tempo_override:
         tempo_bpm = tempo_override
 
@@ -1458,8 +1474,8 @@ def write_theme_midi_sectioned(melody_notes, chords, counterpoint_notes, tempo_b
         trk = mido.MidiTrack()
         trk.append(mido.MetaMessage('track_name', name='ThemeTransformer:sections', time=0))
         trk.append(mido.MetaMessage('set_tempo', tempo=tempo_us, time=0))
-        trk.append(mido.MetaMessage('time_signature', numerator=int(round(beats_per_bar)),
-                                    denominator=4, clocks_per_click=24,
+        trk.append(mido.MetaMessage('time_signature', numerator=_ts_for(beats_per_bar)[0],
+                                    denominator=_ts_for(beats_per_bar)[1], clocks_per_click=24,
                                     notated_32nd_notes_per_beat=8, time=0))
         trk.append(mido.MetaMessage('end_of_track', time=0))
         return trk
@@ -1542,7 +1558,8 @@ def transform_theme_sections(midi_path: str,
                              verbose: bool = False,
                              seed: int = 42):
     melody, tempo_bpm, ts, tpb = load_melody(midi_path, verbose=verbose)
-    beats_per_bar = beats_per_bar_override or ts[0]
+    beats_per_bar = beats_per_bar_override or _quarters(*ts)
+    _SRC_TS[:] = [ts]
     if tempo_override:
         tempo_bpm = tempo_override
 

@@ -24,8 +24,10 @@ import argparse, os, re, subprocess, sys, json, shutil, tempfile
 import mido
 from mido import Message, MidiFile, MidiTrack, MetaMessage, bpm2tempo
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 NEW = os.path.dirname(os.path.abspath(__file__))
+# disposición plana (herramientas junto al script) o, como reserva, el padre
+ROOT = (NEW if os.path.exists(os.path.join(NEW, 'midi_merge.py'))
+        else os.path.dirname(NEW))
 
 NOTE = {'C': 0, 'C#': 1, 'Db': 1, 'D': 2, 'D#': 3, 'Eb': 3, 'E': 4, 'F': 5,
         'F#': 6, 'Gb': 6, 'G': 7, 'G#': 8, 'Ab': 8, 'A': 9, 'A#': 10, 'Bb': 10, 'B': 11}

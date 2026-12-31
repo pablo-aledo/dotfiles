@@ -366,6 +366,8 @@ def inject_secondary_dominants(notes, selections, tc: SimpleTimeContext, add_sev
 
         ref = chord_notes[0]
         split = ref.start + max(1, (ref.end - ref.start) // 2)
+        # solo se toca lo que suena antes de split; los ataques posteriores quedan intactos
+        chord_notes = [n for n in chord_notes if n.start < split]
 
         # Construye la tríada mayor (o 7ª de dominante) de V/x en el
         # registro más cercano posible al acorde original.
@@ -399,7 +401,10 @@ def inject_secondary_dominants(notes, selections, tc: SimpleTimeContext, add_sev
                                   tmpl.track, tmpl.channel))
 
         for n in chord_notes:
-            n.start = split  # el acorde original ahora solo suena en la 2ª mitad
+            if n.end > split:
+                n.start = split  # el acorde original ahora solo suena en la 2ª mitad
+            else:
+                result.remove(n)  # cabía entero en la mitad sustituida
 
         result.extend(new_chord)
         label = f"{'V7' if add_seventh else 'V'}/{sel['target_label']}"

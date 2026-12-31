@@ -818,6 +818,11 @@ def cmd_prepare(args):
         print(f"    {role:<16} {stats[role]} archivos")
     print("═" * 60)
 
+    if args.report:
+        rp = output_dir / 'prepare_report.json'
+        rp.write_text(json.dumps(dict(stats), indent=2))
+        print(f"  Informe: {rp}")
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  DATASET

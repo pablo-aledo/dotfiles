@@ -259,7 +259,7 @@ def suggest(sym):
     return [root + c + (f"/{bass}" if bass else "") for c in close]
 
 
-_ACORDE_RE = re.compile(r"""acorde\s*:\s*(?:"([^"]+)"|'([^']+)'|([^,}\s#]+))""")
+_ACORDE_RE = re.compile(r"""acorde\s*:\s*(?:"([^"]+)"|'([^']+)'|([^,}\s#][^,}\s]*))""")
 
 
 def _scan_text(path, yaml_mode):
@@ -270,7 +270,7 @@ def _scan_text(path, yaml_mode):
                 for mt in _ACORDE_RE.finditer(line):
                     found.append((n, mt.group(1) or mt.group(2) or mt.group(3)))
             else:
-                body = line.split("#", 1)[0]
+                body = re.split(r"(?:^|\s)#", line, maxsplit=1)[0]   # "C#m" no es comentario
                 for c in split_chords([body]):
                     found.append((n, c))
     return found

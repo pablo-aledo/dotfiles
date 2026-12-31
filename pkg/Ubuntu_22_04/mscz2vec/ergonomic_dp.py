@@ -55,7 +55,7 @@ Dependencias: numpy, mido (vía mu_core); playability_auditor es opcional
 import argparse, itertools, json, math, os, re, sys, tempfile
 import numpy as np
 import mido
-from mu_core import read_notes, write_notes, Note, die
+from mu_core import read_notes, write_notes, rewrite_notes, Note, die
 
 try:                                     # opcional: nunca importa midi_dna_unified/music21
     import playability_auditor as _pa
@@ -435,6 +435,8 @@ def build_layers(model, groups, repair):
             if extra: ss.add("polifonia", extra)
             parts.append(ss); ok.append(ai)
         if not parts:
+            if repair:  # nada tocable: conservar todas las notas sin transportar
+                al = [(tuple(range(len(gs))), 0, tuple(n.pitch for n in gs), 0.0, 0.0)]
             ps = al[0][2]; ss = model.fallback(ps); al = [al[0]]
             ss.alt = np.zeros(1, int); parts = [ss]
         sets.append(SS.concat(parts) if len(parts) > 1 else parts[0]); meta.append((al, gs))
@@ -579,7 +581,7 @@ def cmd_fingering(a):
 
 def cmd_repair(a):
     info = read_notes(a.midi); inst = detect_instruments(a.midi, info, parse_overrides(a.instrument))
-    tracks = sorted({n.track for n in info["notes"]}); outs = []; names = []; progs = track_programs(a.midi)
+    tracks = sorted({n.track for n in info["notes"]}); outs = []
     for t in tracks:
         notes = [n for n in info["notes"] if n.track == t]; key = inst.get(t)
         if key is None or key not in _FALL or key == "arpa": outs.append(notes)
@@ -590,8 +592,7 @@ def cmd_repair(a):
             print(f"pista {t} [{key}]: coste {b['total']:.1f} → {c['total']:.1f} ({100 * (1 - c['total'] / max(b['total'], 1e-9)):.0f}% menos) · "
                   f"notas {st['n_in']}→{st['n_out']} · en otra octava {st['octave_moved']} · recortes de respiración {st['trims']}")
             outs.append(new)
-        names.append(info["names"].get(t, f"pista {t}"))
-    write_notes(a.out, outs, bpm=info["bpm"], ts=info["ts"], names=names, programs=[progs.get(t, 0) for t in tracks])
+    rewrite_notes(a.midi, a.out, [n for notes in outs for n in notes])
     print("→", a.out)
 
 # ═════════════════════════ selftest ═════════════════════════

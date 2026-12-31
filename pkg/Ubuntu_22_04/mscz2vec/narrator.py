@@ -371,16 +371,16 @@ def build_sections(arc_name: str, n_bars: int, key: str = 'C',
         template = [(r[0], r[0], int(r[1])) for r in raw if len(r) == 2]
     else:
         form = ARC_FORMS.get(arc_name, ARC_FORMS['hero'])
-        template = [(sec, label, max(4, int(n_bars * frac)))
+        if n_bars < len(form):
+            raise ValueError(f"--bars {n_bars} es menor que el número de secciones ({len(form)})")
+        min_bars = min(4, n_bars // len(form))
+        template = [(sec, label, max(min_bars, int(n_bars * frac)))
                     for sec, label, frac in form]
-        # Ajustar para que sumen n_bars exactamente
-        total = sum(b for _, _, b in template)
-        if total != n_bars:
-            diff = n_bars - total
-            # Distribuir diferencia en la sección más larga
-            max_idx = max(range(len(template)), key=lambda i: template[i][2])
-            template[max_idx] = (template[max_idx][0], template[max_idx][1],
-                                  template[max_idx][2] + diff)
+        # Ajustar para que sumen n_bars exactamente, sin bajar del mínimo
+        while sum(b for _, _, b in template) != n_bars:
+            step = 1 if sum(b for _, _, b in template) < n_bars else -1
+            i = max(range(len(template)), key=lambda i: template[i][2])
+            template[i] = (template[i][0], template[i][1], template[i][2] + step)
 
     tonal_map = ARC_TONAL_MAPS.get(arc_name, ['base'] * len(template))
     tonal_relations = TONALITY_GRAPH.get(key, TONALITY_GRAPH.get('C'))
@@ -417,6 +417,7 @@ def build_plan(arc_name: str, n_bars: int, key: str = 'C', tempo: int = 120,
                sections_override: str = None, verbose: bool = False) -> dict:
     """Construye el plan narrativo completo."""
     sections  = build_sections(arc_name, n_bars, key, sections_override)
+    n_bars    = sum(s['bars'] for s in sections)   # --sections manda sobre --bars
     curves    = build_arc_curves(arc_name, n_bars, key)
 
     # Calcular climax bar
@@ -488,10 +489,10 @@ def _build_pipeline_steps(sections: list, curves: dict, key: str,
                 return None
             return c[start:start + n]
 
-        density_spec  = _curve_to_spec(_sec_curve('activity')  or [], start)
-        register_spec = _curve_to_spec(_sec_curve('register')  or [], start)
-        harmony_spec  = _curve_to_spec(_sec_curve('harmony')   or [], start)
-        swing_spec    = _curve_to_spec(_sec_curve('swing')     or [], start)
+        density_spec  = _curve_to_spec(_sec_curve('activity')  or [], 0)
+        register_spec = _curve_to_spec(_sec_curve('register')  or [], 0)
+        harmony_spec  = _curve_to_spec(_sec_curve('harmony')   or [], 0)
+        swing_spec    = _curve_to_spec(_sec_curve('swing')     or [], 0)
 
         flags = {
             '--bars':              n,

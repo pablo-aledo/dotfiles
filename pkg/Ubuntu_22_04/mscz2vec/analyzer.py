@@ -278,13 +278,8 @@ def vectorize_fast(midi_path: str) -> dict | None:
     velocities = np.array(velocities, dtype=float)
     diffs = np.diff(notes)
 
-    density = len(notes) / max(1.0, sum(
-        msg.time for track in mid.tracks
-        for msg in track
-        if msg.type == "note_on" and msg.velocity > 0 and msg.time > 0
-    ) or 1.0)
-    density = min(1.0, density * 10)  # normalizar aprox a 0-1
-
+    total_beats = max((sum(m.time for m in t) for t in mid.tracks), default=0) / mid.ticks_per_beat
+    density = min(1.0, len(notes) / max(1.0, total_beats) / 8)  # 8 notas/pulso = 1
     return {
         "pitch_mean":           float(np.mean(notes) / 127),
         "pitch_std":            float(np.std(notes) / 64),

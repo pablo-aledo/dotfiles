@@ -1298,7 +1298,8 @@ def reduce_piece(midi_path: str,
 #  [11] EXPORTACIÓN MIDI POR NIVEL
 # ══════════════════════════════════════════════════════════════════════════════
 
-def export_level_midi(level: ReductionLevel, tpb: int, out_path: str, program: int = 0):
+def export_level_midi(level: ReductionLevel, tpb: int, out_path: str, program: int = 0,
+                      tempo_map=None, timesig_map=None):
     trk_mel = MidiTrackData(name="melodia reducida")
     trk_bass = MidiTrackData(name="bajo reducido")
     for n in level.notes:
@@ -1308,7 +1309,15 @@ def export_level_midi(level: ReductionLevel, tpb: int, out_path: str, program: i
         trk_bass.events.append(MidiEvent(abs=n.start, kind="note_on", channel=1, pitch=n.pitch, vel=80))
         trk_bass.events.append(MidiEvent(abs=n.end, kind="note_off", channel=1, pitch=n.pitch, vel=0))
     mid = MidiData(fmt=1, tpb=tpb, tracks=[trk_mel, trk_bass],
-                    tempo_map=[(0, 500000)], timesig_map=[(0, 4, 4)])
+                    tempo_map=list(tempo_map or [(0, 500000)]),
+                    timesig_map=list(timesig_map or [(0, 4, 4)]))
+    for tick, num, den in mid.timesig_map:
+        trk_mel.events.append(MidiEvent(abs=tick, kind="meta", meta_type=0x58,
+                              data=bytes([0xFF, 0x58, 4, num, max(1, den).bit_length() - 1, 24, 8])))
+    for tick, us in mid.tempo_map:
+        trk_mel.events.append(MidiEvent(abs=tick, kind="meta", meta_type=0x51,
+                              data=bytes([0xFF, 0x51, 3]) + int(us).to_bytes(3, "big")))
+    trk_mel.events.sort(key=lambda e: (e.abs, e.kind != "meta"))
     write_midi(mid, out_path)
 
 
@@ -1474,7 +1483,8 @@ def main():
         for lv in levels:
             label = "ursatz" if lv is levels[-1] else f"L{lv.level}"
             out_path = outdir / f"{stem}.{label}.mid"
-            export_level_midi(lv, mid.tpb, str(out_path))
+            export_level_midi(lv, mid.tpb, str(out_path),
+                              tempo_map=mid.tempo_map, timesig_map=mid.timesig_map)
         print(f"  Niveles exportados en: {outdir}/")
 
     if args.json:

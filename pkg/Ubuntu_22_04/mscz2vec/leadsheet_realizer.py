@@ -205,6 +205,7 @@ def render_bar(pattern, rh, lh, fifth, bar_start, bar_ticks, rh_seq, lh_seq):
             _ev(rh_seq, bar_start + i * step, step, pat[i % 4], 62)
         _ev(lh_seq, bar_start, bar_ticks, lh, 66)
     elif pattern == "waltz":
+        q = bar_ticks // 3                           # 3/4: tres pulsos por compás
         _ev(lh_seq, bar_start, q, lh, 72)
         for beat in (1, 2):
             for p in rh:

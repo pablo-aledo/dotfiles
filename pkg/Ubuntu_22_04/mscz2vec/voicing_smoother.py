@@ -76,7 +76,7 @@ def smooth_voicings(chords, lo, hi, nvoices, bass_root=False, top_pitch=None):
     cands=[candidate_voicings(c['pcs'], lo, hi, nvoices,
                               bass_pc=(c['root'] if bass_root else None)) for c in chords]
     n=len(cands)
-    cost=[0]*len(cands[0]); backs=[]
+    cost=[0.5*abs(v[-1]-top_pitch) if top_pitch is not None else 0 for v in cands[0]]; backs=[]
     for i in range(1,n):
         newcost=[1e18]*len(cands[i]); back=[0]*len(cands[i])
         for j,v in enumerate(cands[i]):

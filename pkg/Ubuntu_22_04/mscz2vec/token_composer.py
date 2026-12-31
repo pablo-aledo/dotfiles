@@ -264,11 +264,17 @@ def notes_to_midi(notes, tpb: int, path: str):
         by_track.setdefault(n.track, []).append(n)
     if not by_track:
         by_track[0] = []
+    next_chan = 0
     for ti in sorted(by_track):
         track = mido.MidiTrack()
         mid.tracks.append(track)
         tn = by_track[ti]
-        chan = 9 if any(n.is_drum for n in tn) else 0
+        if any(n.is_drum for n in tn):
+            chan = 9
+        else:                               # un canal por pista (saltando el 9)
+            chan = next_chan % 15
+            chan += chan >= 9
+            next_chan += 1
         prog = next((n.program for n in tn if not n.is_drum), None)
         events = []
         for n in tn:

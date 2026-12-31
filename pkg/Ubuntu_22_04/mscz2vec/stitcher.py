@@ -852,6 +852,21 @@ def assemble_midi(sequence, output_path, verbose=False, tempo_map=None):
             'set_tempo', tempo=seg_tempo, time=cursor_ticks - last_tempo_tick))
         last_tempo_tick = cursor_ticks
 
+        # cambios de tempo internos (salvo tempo forzado por --tempo-map)
+        if not override:
+            inner = []
+            for track in mid.tracks:
+                t = 0
+                for msg in track:
+                    t += msg.time
+                    if msg.type == 'set_tempo':
+                        inner.append((cursor_ticks + int(t * scale), msg.tempo))
+            for t, us in sorted(inner, key=lambda x: x[0]):
+                if t >= cursor_ticks + seg_duration:
+                    continue
+                tempo_track.append(mido.MetaMessage('set_tempo', tempo=us, time=t - last_tempo_tick))
+                last_tempo_tick = t
+
         # Procesar TODAS las pistas (el mixer no tiene pista 0 pura de tempo)
         for t_idx, track in enumerate(mid.tracks):
             has_notes = any(not m.is_meta for m in track)
@@ -961,29 +976,23 @@ def _inject_leitmotif_at_bar(output_mid, bar: int, fragment_midi: str,
         track_name = f'leitmotif_{instrument or "motif"}_bar{bar}'
         new_track.append(mido.MetaMessage('track_name', name=track_name, time=0))
 
-        first_note = True
+        # a tiempos absolutos (metas incluidos), reescalados al tpb de salida
+        scale = tpb / frag.ticks_per_beat
+        events = []
         for track in frag.tracks:
+            t = 0
             for msg in track:
+                t += msg.time
                 if msg.is_meta:
                     continue
-                if first_note:
-                    # El primer mensaje lleva el offset absoluto como delta
-                    # respecto al inicio del MIDI (tick 0)
-                    if hasattr(msg, 'velocity') and msg.velocity > 0:
-                        new_track.append(msg.copy(
-                            time=insert_tick,
-                            velocity=min(msg.velocity, target_vel)
-                        ))
-                    else:
-                        new_track.append(msg.copy(time=insert_tick))
-                    first_note = False
-                else:
-                    if hasattr(msg, 'velocity') and msg.velocity > 0:
-                        new_track.append(msg.copy(
-                            velocity=min(msg.velocity, target_vel)
-                        ))
-                    else:
-                        new_track.append(msg)
+                if msg.type == 'note_on' and msg.velocity > 0:
+                    msg = msg.copy(velocity=min(msg.velocity, target_vel))
+                events.append((insert_tick + int(round(t * scale)), msg))
+        events.sort(key=lambda e: e[0])
+        last = 0
+        for t, msg in events:
+            new_track.append(msg.copy(time=t - last))
+            last = t
 
         new_track.append(mido.MetaMessage('end_of_track', time=0))
         output_mid.tracks.append(new_track)

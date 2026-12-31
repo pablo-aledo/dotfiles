@@ -163,7 +163,13 @@ def _scale_fingering(tonic_pc: int, mode: str, octaves: int, hand: str) -> List[
     deg_pcs = [(tonic_pc + d) % 12 for d in degs]
     one_octave = _octave_fingering(deg_pcs, hand)
     up = list(one_octave) * octaves
-    up.append(one_octave[0])                        # tónica superior final
+    top = one_octave[0]
+    if hand == "right" and top == 1:
+        top = one_octave[-1] + 1                    # 5 (Do) o 4 (Fa) en el extremo
+    elif hand == "left" and top == 5:
+        top = 1
+        up = list(one_octave) + ([1] + list(one_octave[1:])) * (octaves - 1)
+    up.append(top)                                  # tónica superior final
     down = up[::-1][1:]
     return up + down
 
@@ -279,15 +285,17 @@ def _hanon_pitches(tonic_pc, mode, base_oct):
     return seq
 
 
-def _cadence(tonic_pc, base_oct):
+def _cadence(tonic_pc, base_oct, mode="major"):
     """I – IV – I6/4 – V – I a cuatro voces (RH tríada, LH fundamental)."""
     root = (base_oct + 1) * 12 + tonic_pc
     def triad(r, quality="maj"):
         third = 4 if quality == "maj" else 3
         return [r, r + third, r + 7]
-    chords_rh = [triad(root), triad(root + 5), triad(root),
-                 triad(root + 7), triad(root)]
+    q = "min" if SCALES[mode][2] == 3 else "maj"      # i / iv menores, V siempre mayor
+    chords_rh = [triad(root, q), triad(root + 5, q), triad(root, q),
+                 triad(root + 7), triad(root, q)]
     bass = [root - 12, root - 7, root - 12, root - 5, root - 12]
+    bass[2] = root - 5                              # I6/4: la 5ª en el bajo
     return chords_rh, bass
 
 
@@ -317,7 +325,7 @@ def generate_etude(etype: str, key: str = "C", mode: str = "major",
     n_notes = 0
 
     if etype == "cadence":
-        chords_rh, bass = _cadence(tonic_pc, start_octave)
+        chords_rh, bass = _cadence(tonic_pc, start_octave, mode)
         rh = MidiTrackData(name="RH")
         rh.events += [_meta_name("RH"), _prog(0, 0)]
         lh = MidiTrackData(name="LH")
@@ -346,8 +354,10 @@ def generate_etude(etype: str, key: str = "C", mode: str = "major",
             fingering["left"] = _scale_fingering(tonic_pc, mode, octaves, "left")
         elif etype == "arpeggio":
             rh_p = _arpeggio_pitches(tonic_pc, mode, octaves, start_octave)
-            fingering["right"] = [[1, 2, 3, 5][i % 4] for i in range(len(rh_p))]
-            fingering["left"] = [[5, 3, 2, 1][i % 4] for i in range(len(rh_p))]
+            up_r = [1, 2, 3] * octaves + [5]
+            up_l = [5, 4, 2] + [1, 4, 2] * (octaves - 1) + [1]
+            fingering["right"] = up_r + up_r[::-1][1:]
+            fingering["left"] = up_l + up_l[::-1][1:]
         elif etype == "broken":
             rh_p = _broken_pitches(tonic_pc, mode, octaves, start_octave)
         else:  # hanon

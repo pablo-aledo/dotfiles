@@ -285,9 +285,13 @@ def apply_edits(sc, sets, scales, rubatos, shape, fermatas, resolution="beat"):
     base = {t: sc.us_at(t) for t in pts}
     new = {t: base[t] / g(t) for t in pts}            # menos BPM = más microsegundos/negra
     # 2) --set: fija el tempo desde el compás C (hasta el siguiente evento propio)
-    for bar, bpm in sets:
-        t = sc.bar_ticks(bar)[0]
+    marks = sorted((sc.bar_ticks(bar)[0], bpm) for bar, bpm in sets)
+    for i, (t, bpm) in enumerate(marks):
+        nxt = marks[i + 1][0] if i + 1 < len(marks) else float("inf")
         new[t] = 60_000_000 / bpm
+        for p in pts:                             # los eventos posteriores no lo pisan
+            if t < p < nxt:
+                new[p] = 60_000_000 / bpm / g(p)
     return sorted(new.items())
 
 

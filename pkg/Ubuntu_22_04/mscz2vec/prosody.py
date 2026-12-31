@@ -397,6 +397,8 @@ def _line_rhythm(units, meter, durs, grid, n_bars, variety=0.02):
     """DP exacto: cubre n_bars compases con una duración por sílaba. None si no cabe."""
     num, den = meter
     bb = num * 4.0 / den
+    # la rejilla debe dividir todas las duraciones (MCD en 1/48 de negra)
+    grid = math.gcd(*(int(round(x * 48)) for x in (grid, *durs))) / 48
     T = int(round(n_bars * bb / grid))
     S = len(units)
     D = [int(round(d / grid)) for d in durs]

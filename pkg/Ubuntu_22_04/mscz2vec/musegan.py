@@ -817,7 +817,7 @@ def pianoroll_to_midi(pianoroll, path, tempo=TEMPO,
     """
     import mido
 
-    ticks_per_beat = beat_resolution * 2          # 2 ticks de resolución
+    ticks_per_beat = beat_resolution              # 1 tick por paso
     us_per_beat    = int(60_000_000 / tempo)
     mid            = mido.MidiFile(ticks_per_beat=ticks_per_beat)
 

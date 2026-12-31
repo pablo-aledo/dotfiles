@@ -416,6 +416,9 @@ def evolve(dry_wav: str, ref_cache: str, floor_cache: Optional[str], manifest_pa
                 new_population.append(child)
 
             population = new_population
+            for p in wav_paths:     # WAVs de la generación anterior (menos el mejor)
+                if p != best_wav_path:
+                    Path(p).unlink(missing_ok=True)
             scores = []
             wav_paths = []
             for chain in population:
@@ -456,11 +459,10 @@ def evolve(dry_wav: str, ref_cache: str, floor_cache: Optional[str], manifest_pa
         return EvolveResult(
             best_chain=best_chain, best_score=best_score, best_wav_path=best_wav_path,
             top_n=top_entries, history=history)
-    finally:
-        # los WAVs relevantes (best_wav_path, top_n) se copian a --out-dir antes
-        # de llegar aquí en el flujo de la CLI; el directorio temporal completo
-        # de la búsqueda se limpia siempre al terminar evolve().
-        pass  # cleanup real ocurre en _cmd_evolve tras copiar lo necesario
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    # en éxito, _cmd_evolve borra tmp_dir tras copiar best.wav y top_N
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -496,6 +498,7 @@ def _cmd_evolve(args) -> None:
     for rank, (chain, score, wav_path) in enumerate(result.top_n, start=1):
         save_chain(chain, str(top_dir / f"rank{rank}_chain.json"))
         shutil.copy(wav_path, top_dir / f"rank{rank}.wav")
+    shutil.rmtree(Path(result.best_wav_path).parent, ignore_errors=True)
 
     convergence = [g.to_json_dict() for g in result.history]
     (out_dir / "convergence_log.json").write_text(

@@ -66,12 +66,18 @@ def read_notes(path):
 def write(path, mid, tpb, notes, tempo=80):
     out=MidiFile(ticks_per_beat=tpb)
     meta=MidiTrack(); out.tracks.append(meta)
+    found=[]
     for trk in mid.tracks:
+        t=0
         for msg in trk:
+            t+=msg.time
             if msg.type in ('set_tempo','time_signature','key_signature'):
-                meta.append(msg.copy(time=0))
-    if not any(m.type=='set_tempo' for m in meta):
-        meta.append(MetaMessage('set_tempo', tempo=bpm2tempo(tempo), time=0))
+                found.append((t,msg))
+    if not any(m.type=='set_tempo' for _,m in found):
+        found.insert(0,(0,MetaMessage('set_tempo', tempo=bpm2tempo(tempo))))
+    last=0
+    for t,msg in sorted(found, key=lambda x:x[0]):
+        meta.append(msg.copy(time=t-last)); last=t
     meta.append(MetaMessage('end_of_track', time=0))
     by_trk={}
     for n in notes: by_trk.setdefault(n['trk'],[]).append(n)
@@ -118,8 +124,21 @@ def main():
         return n['pitch'] < split
 
     changed = 0
+    def split_bars(n):
+        # trocea en las barras de los compases seleccionados
+        if not is_acc(n):
+            return [n]
+        cuts = [n['on']]
+        for b in range(n['on'] // bar_ticks + 1, (n['off'] - 1) // bar_ticks + 1):
+            if b + 1 in bars or b in bars:
+                cuts.append(b * bar_ticks)
+        cuts.append(n['off'])
+        if len(cuts) == 2:
+            return [n]
+        return [dict(n, on=a, off=z) for a, z in zip(cuts, cuts[1:])]
+
     new_notes=[]
-    for n in notes:
+    for n in [s for m in notes for s in split_bars(m)]:
         if not is_acc(n):
             new_notes.append(n); continue
         bar = n['on'] // bar_ticks + 1

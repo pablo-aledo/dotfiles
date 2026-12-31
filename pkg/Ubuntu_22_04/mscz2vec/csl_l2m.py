@@ -870,6 +870,10 @@ def _midi_to_remi(midi_path):
         )
 
     notes = midi_obj.instruments[0].notes
+    scale = 480 / midi_obj.ticks_per_beat     # la rejilla REMI asume 480 tpb
+    if scale != 1:
+        for n in notes:
+            n.start, n.end = int(round(n.start * scale)), int(round(n.end * scale))
     lyrics_raw = [l.text for l in midi_obj.lyrics]
 
     # Mapa posición → (bar, beat)

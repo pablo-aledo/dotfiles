@@ -316,6 +316,12 @@ MELODY_MIN_DUR = 0.25
 ROLE_ORDER = ['melody', 'inner', 'harmony', 'bass_melodic', 'bass_root', 'unknown']
 
 
+def _quarters(num, den):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = num * 4 / den
+    return int(q) if q == int(q) else q
+
+
 def _ensure_parent(path):
     """Contrato de la suite: toda salida crea su directorio padre.
     Devuelve `path` sin modificar (solo actúa sobre rutas, no sobre ficheros)."""
@@ -396,7 +402,7 @@ def load_piece(midi_path: str) -> PieceContext:
             ctx.tempo_us = msg.tempo
             ctx.tempo_bpm = round(60_000_000 / msg.tempo, 2)
         elif msg.type == 'time_signature':
-            ctx.bpb = msg.numerator
+            ctx.bpb = _quarters(msg.numerator, msg.denominator)
 
     # Parsear todas las pistas
     all_notes_global: List[RawNote] = []
@@ -1664,71 +1670,56 @@ def write_filled_midi(ctx: PieceContext, fills: Dict[int, Dict[int, List[RawNote
     fills: {gap_id: {track_idx: [RawNote]}}
     gap_length_adjustments: {gap_id: nuevo_n_bars} si --length != keep
     """
-    mid_out = MidiFile(ticks_per_beat=ctx.tpb)
+    # Se parte del MIDI original: se conservan ticks, CC, pitch bend, tempos y
+    # programas; solo se sustituyen las notas que caen dentro de un hueco.
+    raw = ctx.raw_mid
+    mid_out = MidiFile(type=raw.type, ticks_per_beat=raw.ticks_per_beat)
+    channels = {ti.idx: ti.channel for ti in ctx.tracks}
 
-    # Construir mapa de notas por pista: originales + relleno
-    for ti in ctx.tracks:
-        # Determinar notas a excluir (las que están dentro de algún hueco rellenado)
-        # y añadir las generadas
-        filled_notes_for_track: List[RawNote] = []
-        excluded_ranges: List[Tuple[float, float]] = []
+    for idx, track in enumerate(raw.tracks):
+        new_notes: List[RawNote] = []
+        excluded: List[Tuple[int, int]] = []
+        for track_fills in fills.values():
+            fn = track_fills.get(idx)
+            if fn:
+                excluded.append((int(min(n.offset for n in fn) * ctx.tpb),
+                                 int(max(n.offset + n.duration for n in fn) * ctx.tpb)))
+                new_notes.extend(fn)
 
-        for gap_id, track_fills in fills.items():
-            if ti.idx in track_fills:
-                # Encontrar el gap
-                gap_beat_lo: float = 0
-                gap_beat_hi: float = 0
-                # Los huecos vienen de las notas generadas — inferir rango del primer/último
-                fn = track_fills[ti.idx]
-                if fn:
-                    gap_beat_lo = min(n.offset for n in fn)
-                    gap_beat_hi = max(n.offset + n.duration for n in fn)
-                else:
-                    continue
-                excluded_ranges.append((gap_beat_lo, gap_beat_hi))
-                filled_notes_for_track.extend(fn)
-
-        # Filtrar notas originales fuera de huecos
-        kept_notes = [n for n in ti.notes
-                      if not any(lo <= n.offset < hi
-                                 for lo, hi in excluded_ranges)]
-        all_notes = sorted(kept_notes + filled_notes_for_track,
-                            key=lambda n: n.offset)
+        events = []          # (tick, orden, mensaje)
+        pending: Dict[Tuple[int, int], List[bool]] = {}
+        t = 0
+        for msg in track:
+            t += msg.time
+            if msg.type == 'note_on' and msg.velocity > 0:
+                drop = any(lo <= t < hi for lo, hi in excluded)
+                pending.setdefault((msg.channel, msg.note), []).append(drop)
+            elif msg.type in ('note_on', 'note_off'):
+                queue = pending.get((msg.channel, msg.note))
+                drop = queue.pop(0) if queue else False
+            else:
+                drop = False
+            if not drop and msg.type != 'end_of_track':
+                events.append((t, 1, msg))
+        end = t
+        ch = channels.get(idx, 0)
+        for n in new_notes:
+            start_t = int(n.offset * ctx.tpb)
+            end_t = int((n.offset + n.duration) * ctx.tpb)
+            events.append((start_t, 2, Message('note_on', note=n.pitch,
+                                               velocity=n.velocity, channel=ch)))
+            events.append((end_t, 0, Message('note_off', note=n.pitch,
+                                             velocity=0, channel=ch)))
+        if new_notes:        # off de relleno < eventos originales < on de relleno
+            events.sort(key=lambda e: (e[0], e[1]))
 
         track_out = MidiTrack()
         mid_out.tracks.append(track_out)
-        track_out.name = ti.name
-
-        track_out.append(MetaMessage('set_tempo',
-                                      tempo=ctx.tempo_us, time=0))
-        if ti == ctx.tracks[0]:
-            track_out.append(MetaMessage('time_signature',
-                                          numerator=ctx.bpb,
-                                          denominator=4, time=0))
-        track_out.append(Message('program_change',
-                                   program=ti.program,
-                                   channel=ti.channel, time=0))
-
-        # Construir eventos
-        events = []
-        for n in all_notes:
-            start_t = int(n.offset * ctx.tpb)
-            end_t   = int((n.offset + n.duration) * ctx.tpb)
-            events.append((start_t, 'on',  n.pitch, n.velocity))
-            events.append((end_t,   'off', n.pitch, 0))
-
-        events.sort(key=lambda e: (e[0], 0 if e[1] == 'off' else 1))
-        current_tick = 0
-        for tick, typ, pitch, vel in events:
-            delta = max(0, tick - current_tick)
-            ch = ti.channel
-            if typ == 'on':
-                track_out.append(Message('note_on', note=pitch,
-                                          velocity=vel, channel=ch, time=delta))
-            else:
-                track_out.append(Message('note_off', note=pitch,
-                                          velocity=0, channel=ch, time=delta))
-            current_tick = tick
+        last = 0
+        for tick, _, msg in events:
+            track_out.append(msg.copy(time=tick - last))
+            last = tick
+        track_out.append(MetaMessage('end_of_track', time=max(0, end - last)))
 
     mid_out.save(_ensure_parent(output_path))
 
@@ -2169,7 +2160,7 @@ def extract_training_samples(
         bpb = bpb_override or 4
         for msg in mid.tracks[0]:
             if msg.type == 'set_tempo':        pass
-            elif msg.type == 'time_signature': bpb = msg.numerator
+            elif msg.type == 'time_signature': bpb = _quarters(msg.numerator, msg.denominator)
 
         # Parsear por pista para mantener info de rol
         track_notes: Dict[int, List[RawNote]] = {}

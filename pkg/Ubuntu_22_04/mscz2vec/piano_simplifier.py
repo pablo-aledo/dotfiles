@@ -3704,6 +3704,12 @@ def main():
     args = ap.parse_args()
     if args.level:
         return level_main(args)
+    _solo_clasico = [n for n in ("protect_bars", "soften_bars", "max_voices_per_chord", "no_retexture")
+                     if getattr(args, n, None)]
+    if args.target_grade and _solo_clasico and not args.legacy:
+        print("  [aviso] se usa el motor clasico: " +
+              ", ".join("--" + n.replace("_", "-") for n in _solo_clasico) + " no existe en el perfil de nivel")
+        args.legacy = True
     if args.target_grade and not getattr(args, 'legacy', False) and not getattr(args, 'report_bars', False):
         _low = [t for t in args.target_grade if 1 <= t <= 5]
         if _low:

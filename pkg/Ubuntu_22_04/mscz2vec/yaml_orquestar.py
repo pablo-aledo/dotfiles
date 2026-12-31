@@ -64,6 +64,7 @@ entrada str required
 --json file io=out
 @end
 """
+import bisect
 import argparse
 import glob
 import json
@@ -129,7 +130,8 @@ def _c(code):
 
 def materialize(entrada, suite_dir):
     """→ (ruta_midi, directorio_temporal|None, log). Para .yaml genera un MIDI temporal."""
-    p = Path(entrada)
+    p = Path(entrada).resolve()
+    suite_dir = Path(suite_dir).resolve()
     if not p.exists():
         raise FileNotFoundError(entrada)
     if p.suffix.lower() in (".mid", ".midi"):
@@ -151,7 +153,7 @@ def materialize(entrada, suite_dir):
 def read_tracks(path):
     mid = mido.MidiFile(path)
     tpb = mid.ticks_per_beat
-    ts = (4, 4)
+    sigs = {0: (4, 4)}
     out = []
     for idx, tr in enumerate(mid.tracks):
         t, open_, notes, name, prog = 0, defaultdict(list), [], "", None
@@ -160,8 +162,8 @@ def read_tracks(path):
             t += m.time
             if m.type == "track_name" and not name:
                 name = m.name
-            elif m.type == "time_signature" and idx == 0 and t == 0:
-                ts = (m.numerator, m.denominator)
+            elif m.type == "time_signature":
+                sigs[t] = (m.numerator, m.denominator)
             elif m.type == "program_change" and prog is None:
                 prog = m.program
             elif m.type == "note_on" and m.velocity > 0:
@@ -174,9 +176,13 @@ def read_tracks(path):
                     notes.append((s, max(t, s + 1), m.note))
         out.append({"index": idx, "name": name, "program": prog, "drum": drum,
                     "notes": sorted(notes)})
-    tpbar = max(1, int(tpb * 4 * ts[0] / ts[1]))
     end = max((n[1] for t in out for n in t["notes"]), default=0)
-    return out, tpb, tpbar, max(1, -(-end // tpbar))
+    starts, t = [], 0
+    while not starts or t < end:
+        starts.append(t)
+        num, den = sigs[max(k for k in sigs if k <= t)]
+        t += max(1, int(tpb * 4 * num / den))
+    return out, tpb, starts, len(starts)
 
 
 def max_poly(notes):
@@ -201,7 +207,7 @@ def nn(p):
 
 def cmd_check(a):
     path, tmp, _ = materialize(a.entrada, a.suite_dir)
-    aud = Path(a.suite_dir) / "playability_auditor.py"
+    aud = Path(a.suite_dir).resolve() / "playability_auditor.py"
     if not aud.exists():
         print(f"[ERROR] no se encuentra {aud}", file=sys.stderr)
         return 2
@@ -211,7 +217,7 @@ def cmd_check(a):
         cmd += ["--instrument"] + a.instrument
     subprocess.run(cmd, capture_output=True, text=True, cwd=str(a.suite_dir))
     rep = json.load(open(jpath, encoding="utf-8"))
-    tracks, tpb, tpbar, nbars = read_tracks(path)
+    tracks, tpb, starts, nbars = read_tracks(path)
     B, R, G = _c("B"), _c("R"), _c("G")
     print(f"\n  {B}YAML ORQUESTAR v{VERSION} · check · {os.path.basename(a.entrada)}{R}   "
           f"({nbars} compases, {sum(1 for t in tracks if t['notes'])} pistas con notas)")
@@ -276,7 +282,7 @@ def suggest_for(track, top):
 
 def cmd_suggest(a):
     path, tmp, _ = materialize(a.entrada, a.suite_dir)
-    tracks, tpb, tpbar, nbars = read_tracks(path)
+    tracks, tpb, starts, nbars = read_tracks(path)
     B, R, G = _c("B"), _c("R"), _c("G")
     print(f"\n  {B}YAML ORQUESTAR v{VERSION} · suggest · {os.path.basename(a.entrada)}{R}")
     out = []
@@ -312,7 +318,7 @@ def cmd_suggest(a):
 
 def cmd_stats(a):
     path, tmp, _ = materialize(a.entrada, a.suite_dir)
-    tracks, tpb, tpbar, nbars = read_tracks(path)
+    tracks, tpb, starts, nbars = read_tracks(path)
     B, R, G = _c("B"), _c("R"), _c("G")
     cols = min(a.cols, nbars)
     print(f"\n  {B}YAML ORQUESTAR v{VERSION} · stats · {os.path.basename(a.entrada)}{R}   "
@@ -325,7 +331,7 @@ def cmd_stats(a):
             continue
         per_bar = [0] * nbars
         for s, e, p in t["notes"]:
-            per_bar[min(s // tpbar, nbars - 1)] += 1
+            per_bar[bisect.bisect_right(starts, s) - 1] += 1
         ps = [p for _, _, p in t["notes"]]
         cov = sum(1 for x in per_bar if x) / nbars
         mx = max(per_bar) or 1
@@ -343,7 +349,7 @@ def cmd_stats(a):
     tot = [0] * nbars
     for t in tracks:
         for s, e, p in t["notes"]:
-            tot[min(s // tpbar, nbars - 1)] += 1
+            tot[bisect.bisect_right(starts, s) - 1] += 1
     mx = max(tot) or 1
     line = ""
     for c in range(cols):

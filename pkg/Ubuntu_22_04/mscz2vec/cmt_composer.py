@@ -796,7 +796,7 @@ def _build_model(cfg: dict):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _pitch_rhythm_to_midi(pitch_seq, chord_array, frame_per_bar=16,
-                           output_path=None, basis_note=60, bpm=120.0):
+                           output_path=None, basis_note=60, bpm=120.0, pitch_range=48):
     import pretty_midi
 
     fps       = (frame_per_bar / 4) * (bpm / 60)
@@ -805,7 +805,7 @@ def _pitch_rhythm_to_midi(pitch_seq, chord_array, frame_per_bar=16,
     mel_inst  = pretty_midi.Instrument(program=0, name='melody')
 
     on_pitch = {}
-    max_note  = 128 if len(pitch_seq) > 50 else 48
+    max_note  = 128 if pitch_range > 50 else 48
 
     for t, idx in enumerate(pitch_seq):
         if idx < max_note:
@@ -1501,7 +1501,8 @@ def cmd_sample(args):
     pitch_seq = result['pitch'][0].cpu().numpy()
     pitch_seq = pitch_seq[:out_bars * frame_per_bar]
     _pitch_rhythm_to_midi(pitch_seq, chord_np[:out_bars * frame_per_bar],
-                          frame_per_bar, args.output, bpm=args.bpm)
+                          frame_per_bar, args.output, bpm=args.bpm,
+                          pitch_range=pitch_range)
 
     sample_str = []
     for idx in pitch_seq[prime_frames:prime_frames + 20]:
@@ -1566,7 +1567,8 @@ def cmd_round_trip(args):
     chord_np = inst['chord'].toarray() if issparse(inst['chord']) else inst['chord']
 
     _pitch_rhythm_to_midi(inst['pitch'], chord_np, args.frame_per_bar,
-                          args.output, bpm=bpm)
+                          args.output, bpm=bpm,
+                          pitch_range=args.pitch_range)
     onset_r = (inst['rhythm'] == 2).mean()
     hold_r  = (inst['rhythm'] == 1).mean()
     rest_r  = (inst['rhythm'] == 0).mean()

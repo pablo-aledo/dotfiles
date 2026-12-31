@@ -213,6 +213,7 @@ def load_all_layers(midi_path, verbose=False):
     tpb = mid.ticks_per_beat or 480
     tempo_us = 500_000
     ts_num, ts_den = 4, 4
+    first_tempo, first_ts = [], []      # (tick, valor): manda el primero en el tiempo
     layers = []
 
     # Una capa por (pista, canal): un SMF tipo 0 (o una pista con varios canales)
@@ -226,9 +227,9 @@ def load_all_layers(midi_path, verbose=False):
         for msg in track:
             abs_t += msg.time
             if msg.type == 'set_tempo':
-                tempo_us = msg.tempo
+                first_tempo.append((abs_t, msg.tempo))
             elif msg.type == 'time_signature':
-                ts_num, ts_den = msg.numerator, msg.denominator
+                first_ts.append((abs_t, msg.numerator, msg.denominator))
             elif msg.type == 'program_change':
                 program_by_ch.setdefault(msg.channel, msg.program)
             elif msg.type == 'note_on' and msg.velocity > 0:
@@ -251,6 +252,10 @@ def load_all_layers(midi_path, verbose=False):
     if not layers:
         raise RuntimeError(f"No se encontraron notas en {midi_path}")
 
+    if first_tempo:
+        tempo_us = min(first_tempo, key=lambda x: x[0])[1]
+    if first_ts:
+        _, ts_num, ts_den = min(first_ts, key=lambda x: x[0])
     tempo_bpm = round(60_000_000 / tempo_us, 2)
     if verbose:
         print(f"  {len(layers)} pista(s) con notas · tempo {tempo_bpm} BPM · "
@@ -266,6 +271,17 @@ def load_all_layers(midi_path, verbose=False):
 # ═══════════════════════════════════════════════════════════
 # ADAPTACIÓN DE UNA UNIDAD (compás o grupo de compases)
 # ═══════════════════════════════════════════════════════════
+
+def _onset_groups(notes, tol=0.02):
+    """Agrupa notas (ya ordenadas por inicio) que atacan a la vez."""
+    groups = []
+    for n in notes:
+        if groups and n[0] - groups[-1][0][0] <= tol:
+            groups[-1].append(n)
+        else:
+            groups.append([n])
+    return groups
+
 
 def adapt_unit_add(notes, source_len, target_len, allow_melisma=True, melisma_threshold=1.0,
                    return_warp=False):
@@ -294,26 +310,27 @@ def adapt_unit_add(notes, source_len, target_len, allow_melisma=True, melisma_th
         return list(notes)
 
     extra = delta - slack
-    if len(notes) > 1:
-        idx = max(range(1, len(notes)), key=lambda i: (1.0 - beat_strength(notes[i][0], source_len)))
+    groups = _onset_groups(notes)  # los acordes se alargan/desplazan enteros
+    if len(groups) > 1:
+        idx = max(range(1, len(groups)), key=lambda i: (1.0 - beat_strength(groups[i][0][0], source_len)))
     else:
         idx = 0
 
     out = []
-    off_idx, p_idx, dur_idx, vel_idx = notes[idx]
-    insertion_point = off_idx + dur_idx
-    for i, (off, p, dur, vel) in enumerate(notes):
-        if i < idx:
-            out.append((off, p, dur, vel))
-        elif i == idx:
-            if allow_melisma and extra > melisma_threshold:
-                half = extra / 2.0
-                out.append((off, p, dur + half, vel))
-                out.append((off + dur + half, p, max(0.15, half), max(40, int(vel) - 10)))
+    insertion_point = max(o + d for o, p, d, v in groups[idx])
+    for i, group in enumerate(groups):
+        for off, p, dur, vel in group:
+            if i < idx:
+                out.append((off, p, dur, vel))
+            elif i == idx:
+                if allow_melisma and extra > melisma_threshold:
+                    half = extra / 2.0
+                    out.append((off, p, dur + half, vel))
+                    out.append((off + dur + half, p, max(0.15, half), max(40, int(vel) - 10)))
+                else:
+                    out.append((off, p, dur + extra, vel))
             else:
-                out.append((off, p, dur + extra, vel))
-        else:
-            out.append((off + extra, p, dur, vel))
+                out.append((off + extra, p, dur, vel))
 
     if return_warp:
         warp = [(0.0, 0.0), (insertion_point, insertion_point),
@@ -361,20 +378,25 @@ def adapt_unit_remove(notes, source_len, target_len, return_warp=False):
             return list(notes), warp
         return list(notes)
 
-    working = list(notes)
+    groups = _onset_groups(notes)  # se eliminan ataques completos, no notas sueltas
     removed_total = 0.0
     deleted_intervals = []  # en coordenadas ORIGINALES de la unidad
-    while removed_total < needed - 1e-6 and len(working) > 2:
-        idx = max(range(len(working)), key=lambda i: _removal_score(i, working, source_len))
-        if _removal_score(idx, working, source_len) <= -50:
+    while removed_total < needed - 1e-6 and len(groups) > 2:
+        heads = [max(g, key=lambda n: n[1]) for g in groups]  # voz superior
+        idx = max(range(len(groups)), key=lambda i: _removal_score(i, heads, source_len))
+        if _removal_score(idx, heads, source_len) <= -50:
             break  # solo quedan la primera/última: no seguir
-        off, p, dur, vel = working.pop(idx)
+        group = groups.pop(idx)
+        off = group[0][0]
+        dur = max(n[2] for n in group)
+        if idx < len(groups):
+            dur = min(dur, groups[idx][0][0] - off)
         orig_start = off + removed_total
         deleted_intervals.append((orig_start, orig_start + dur))
-        for j in range(idx, len(working)):
-            o2, p2, d2, v2 = working[j]
-            working[j] = (o2 - dur, p2, d2, v2)
+        for j in range(idx, len(groups)):
+            groups[j] = [(o2 - dur, p2, d2, v2) for o2, p2, d2, v2 in groups[j]]
         removed_total += dur
+    working = [n for g in groups for n in g]
 
     content_end2 = max((o + d for o, p, d, v in working), default=0.0)
     scale = 1.0
@@ -574,7 +596,20 @@ def waltz_accompaniment(notes, group, from_bar, to_bar, to_beats_count):
 # ESCRITURA DE MIDI
 # ═══════════════════════════════════════════════════════════
 
-def write_meter_midi(out_layers, tempo_bpm, to_num, to_den, out_path):
+def read_tempo_map(midi_path):
+    """Lista ordenada (pulso en negras, tempo_us) de todos los set_tempo."""
+    mid = mido.MidiFile(midi_path)
+    out = []
+    for track in mid.tracks:
+        t = 0
+        for msg in track:
+            t += msg.time
+            if msg.type == 'set_tempo':
+                out.append((t / mid.ticks_per_beat, msg.tempo))
+    return sorted(out, key=lambda x: x[0])
+
+
+def write_meter_midi(out_layers, tempo_bpm, to_num, to_den, out_path, tempo_map=()):
     tpb = 480
     tempo_us = int(60_000_000 / max(tempo_bpm, 1))
 
@@ -587,6 +622,11 @@ def write_meter_midi(out_layers, tempo_bpm, to_num, to_den, out_path):
     header.append(mido.MetaMessage('set_tempo', tempo=tempo_us, time=0))
     header.append(mido.MetaMessage('time_signature', numerator=to_num, denominator=to_den,
                                    clocks_per_click=24, notated_32nd_notes_per_beat=8, time=0))
+    last = 0
+    for beat, us in tempo_map:
+        tick = to_ticks(beat)
+        header.append(mido.MetaMessage('set_tempo', tempo=us, time=tick - last))
+        last = tick
     header.append(mido.MetaMessage('end_of_track', time=0))
     mid.tracks.append(header)
 
@@ -721,7 +761,10 @@ def adapt_meter(midi_path: str,
 
     stem = Path(midi_path).stem
     output_path = out_path or f"{stem}.meter_{to_num}-{to_den}.mid"
-    write_meter_midi(out_layers, tempo_bpm, to_num, to_den, output_path)
+    # posiciones del mapa de tempo llevadas proporcionalmente a la nueva métrica
+    ratio = to_bar / (group * from_bar)
+    tempo_map = [(b * ratio, us) for b, us in read_tempo_map(midi_path)]
+    write_meter_midi(out_layers, tempo_bpm, to_num, to_den, output_path, tempo_map)
 
     if verbose:
         print(f"  → {output_path}")

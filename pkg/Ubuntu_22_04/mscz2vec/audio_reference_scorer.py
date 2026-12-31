@@ -875,14 +875,13 @@ def _render_midi_neutral(midi_path: str, out_wav_path: str, sr: int = TARGET_SR)
     # ── recolectar eventos note-on/off con tiempo absoluto en segundos, manejando
     # cambios de tempo (set_tempo) por pista, fusionando todas las pistas ──
     events = []   # (time_s, type, note, velocity)
-    for track in mid.tracks:
-        t_ticks = 0
+    for track in [mido.merge_tracks(mid.tracks)]:
+        t_s = 0.0
         tempo = 500000   # microsegundos por beat, default MIDI (120 BPM)
         for msg in track:
-            t_ticks += msg.time
+            t_s += mido.tick2second(msg.time, ticks_per_beat, tempo)
             if msg.type == "set_tempo":
                 tempo = msg.tempo
-            t_s = mido.tick2second(t_ticks, ticks_per_beat, tempo)
             if msg.type == "note_on" and msg.velocity > 0:
                 events.append((t_s, "on", msg.note, msg.velocity))
             elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):

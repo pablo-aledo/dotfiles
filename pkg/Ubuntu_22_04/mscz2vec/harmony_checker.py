@@ -141,13 +141,24 @@ def _extract_chords(mid, tc: TimeContext, grid_beats: float) -> List[List[int]]:
         by_avg = sorted(note_tracks,
                         key=lambda tr: -sum(n.pitch for n in extract_notes(tr))
                         / len(extract_notes(tr)))
+        # pistas polifónicas (p.ej. SA y TB): varias voces por pista, hasta 4 en total
+        n_voices = [1] * len(by_avg)
+        polys = []
+        for trk in by_avg:
+            ns = extract_notes(trk)
+            polys.append(max(len({m.pitch for m in ns if m.start <= n.start < m.end}) for n in ns))
+        while sum(n_voices) < 4:
+            cand = [i for i in range(len(by_avg)) if n_voices[i] < polys[i]]
+            if not cand:
+                break
+            n_voices[min(cand, key=lambda i: (n_voices[i], -polys[i]))] += 1
         t = 0
         while t < last:
             chord = []
-            for trk in by_avg:
-                pitches = [n.pitch for n in extract_notes(trk)
-                          if n.start <= t < n.end]
-                chord.append(max(pitches) if pitches else None)
+            for trk, k in zip(by_avg, n_voices):
+                pitches = sorted({n.pitch for n in extract_notes(trk)
+                                  if n.start <= t < n.end}, reverse=True)[:k]
+                chord += pitches + [None] * (k - len(pitches))
             if any(p is not None for p in chord):
                 chords.append(chord)
             t += step

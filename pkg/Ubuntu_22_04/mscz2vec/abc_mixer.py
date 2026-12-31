@@ -319,12 +319,17 @@ def main():
         open(a.out, "wb").write(decompress(open(a.inp, "rb").read(), music))
     elif a.cmd == "surprise":
         data = open(a.file, "rb").read(); costs = []; compress(data, music, costs)
-        bar, bits, i = 1, 0.0, 0
-        for k, b in enumerate(data):
-            bits += sum(costs[8 * k:8 * k + 8])
-            if b in (124, 10):
-                if bits > 0: print(f"compás {bar:4d}  {bits:7.1f} bits")
-                bar += 1; bits = 0.0
+        bar, bits, pos = 1, 0.0, 0
+        for line in data.splitlines(keepends=True):
+            k0, pos = pos, pos + len(line)
+            if line[:1].isalpha() and line[1:2] == b":" or line.startswith(b"%"): continue   # cabeceras
+            start = 0
+            for k, b in enumerate(line):
+                bits += sum(costs[8 * (k0 + k):8 * (k0 + k) + 8])
+                if b in (124, 10) or k == len(line) - 1:
+                    if line[start:k + 1].strip(b" \t\r\n|:[]"):
+                        print(f"compás {bar:4d}  {bits:7.1f} bits"); bar += 1; bits = 0.0
+                    start = k + 1
 
 if __name__ == "__main__":
     main()

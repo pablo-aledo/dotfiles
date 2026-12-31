@@ -1099,7 +1099,7 @@ def activations_to_midi(proba: np.ndarray,
         col       = active_h[:, n]
         # Detectar transiciones
         starts = np.where(np.diff(np.concatenate([[0], col.astype(int)])) == 1)[0]
-        ends   = np.where(np.diff(np.concatenate([col.astype(int), [0]])) == -1)[0]
+        ends   = np.where(np.diff(np.concatenate([col.astype(int), [0]])) == -1)[0] + 1   # fin exclusivo
         for s, e in zip(starts, ends):
             if e - s < min_duration_frames:
                 continue

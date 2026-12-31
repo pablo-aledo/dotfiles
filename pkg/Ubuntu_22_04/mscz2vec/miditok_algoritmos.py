@@ -167,21 +167,19 @@ def load_notes(path: str):
     notes = []
     for ti, track in enumerate(mid.tracks):
         abs_t = 0
-        program = 0
-        is_drum = False
-        active = {}  # (pitch) -> lista de (start, vel), FIFO
+        programs = {}  # canal -> programa
+        active = {}  # (canal, pitch) -> lista de (start, vel, programa), FIFO
         for msg in track:
             abs_t += msg.time
             if msg.type == "program_change":
-                program = msg.program
+                programs[msg.channel] = msg.program
             if msg.type in ("note_on", "note_off"):
-                if getattr(msg, "channel", 0) == 9:
-                    is_drum = True
+                key = (msg.channel, msg.note)
                 if msg.type == "note_on" and msg.velocity > 0:
-                    active.setdefault(msg.note, []).append((abs_t, msg.velocity))
-                elif active.get(msg.note):
-                    st, vel = active[msg.note].pop(0)
-                    notes.append(Note(msg.note, vel, st, max(1, abs_t - st), ti, program, is_drum))
+                    active.setdefault(key, []).append((abs_t, msg.velocity, programs.get(msg.channel, 0)))
+                elif active.get(key):
+                    st, vel, prog = active[key].pop(0)
+                    notes.append(Note(msg.note, vel, st, max(1, abs_t - st), ti, prog, msg.channel == 9))
     notes.sort(key=lambda n: (n.start, n.pitch))
     return notes, tpb
 
@@ -195,26 +193,26 @@ def notes_to_midi(notes, tpb: int, path: str):
         by_track.setdefault(n.track, []).append(n)
     if not by_track:
         by_track[0] = []
+    free = [c for c in range(16) if c != 9]
+    channels = {}  # programa -> canal (más de 15 programas reutilizan canales)
+    for p in sorted({n.program for n in notes if not n.is_drum}):
+        channels[p] = free[len(channels) % len(free)]
     for ti in sorted(by_track):
         track = mido.MidiTrack()
         mid.tracks.append(track)
         tn = by_track[ti]
-        chan = 9 if any(n.is_drum for n in tn) else 0
-        prog = next((n.program for n in tn if not n.is_drum), None)
         events = []
         for n in tn:
-            events.append((n.start, 1, "on", n.pitch, n.velocity))
-            events.append((n.start + n.duration, 0, "off", n.pitch, 0))
+            chan = 9 if n.is_drum else channels[n.program]
+            events.append((n.start, 1, "on", n.pitch, n.velocity, chan))
+            events.append((n.start + n.duration, 0, "off", n.pitch, 0, chan))
         events.sort()  # (tiempo, off-antes-que-on, ...)
-        if prog:
-            track.append(mido.Message("program_change", program=prog, time=0, channel=chan))
+        for p, chan in sorted({(n.program, channels[n.program]) for n in tn if not n.is_drum}):
+            track.append(mido.Message("program_change", program=p, time=0, channel=chan))
         last = 0
-        for t, _, kind, pitch, vel in events:
+        for t, _, kind, pitch, vel, chan in events:
             delta = max(0, t - last)
-            if kind == "on":
-                track.append(mido.Message("note_on", note=pitch, velocity=vel, time=delta, channel=chan))
-            else:
-                track.append(mido.Message("note_off", note=pitch, velocity=0, time=delta, channel=chan))
+            track.append(mido.Message(f"note_{kind}", note=pitch, velocity=vel, time=delta, channel=chan))
             last = t
     mid.save(_ensure_parent(path))
 
@@ -245,6 +243,13 @@ def vel_to_bin(v: int) -> int:
 def bin_to_vel(b: int) -> int:
     span = 128 // VELOCITY_BINS
     return max(1, min(127, b * span + span // 2))
+
+
+def shift_tokens(delta: int):
+    """Parte un salto largo en varios TimeShift (nada se descarta)."""
+    full, rest = divmod(max(0, delta), MAX_TIMESHIFT_STEPS)
+    out = [f"TimeShift_{MAX_TIMESHIFT_STEPS}"] * full
+    return out + ([f"TimeShift_{rest}"] if rest else [])
 
 
 def tok_int(prefix: str, tok: str) -> int:
@@ -289,7 +294,7 @@ class MIDILikeScheme(BaseScheme):
         tokens, last_t, last_vel = [], 0, None
         for t, _, kind, pitch, velbin in events:
             if t > last_t:
-                tokens.append(f"TimeShift_{min(t - last_t, MAX_TIMESHIFT_STEPS)}")
+                tokens += shift_tokens(t - last_t)
                 last_t = t
             if kind == "on":
                 if velbin != last_vel:
@@ -334,7 +339,7 @@ class TSDScheme(BaseScheme):
         for n in sorted(notes, key=lambda n: (n.start, n.pitch)):
             t = quantize(n.start, tpp)
             if t > last_t:
-                tokens.append(f"TimeShift_{min(t - last_t, MAX_TIMESHIFT_STEPS)}")
+                tokens += shift_tokens(t - last_t)
             d = max(1, min(MAX_DURATION_STEPS, round(n.duration / tpp)))
             tokens += [f"Pitch_{n.pitch}", f"Velocity_{vel_to_bin(n.velocity)}", f"Duration_{d}"]
             last_t = t
@@ -344,7 +349,7 @@ class TSDScheme(BaseScheme):
         tpp = ticks_per_position(tpb)
         t, notes, i = 0, [], 0
         while i < len(tokens):
-            if tokens[i].startswith("TimeShift_"):
+            while i < len(tokens) and tokens[i].startswith("TimeShift_"):
                 t += tok_int("TimeShift", tokens[i]) * tpp
                 i += 1
             if i + 2 >= len(tokens):
@@ -419,8 +424,7 @@ class StructuredScheme(BaseScheme):
         tokens, last_step = [], 0
         for n in srt:
             step = quantize(n.start, tpp)
-            shift = max(0, min(step - last_step, MAX_TIMESHIFT_STEPS))
-            tokens.append(f"TimeShift_{shift}")
+            tokens += shift_tokens(step - last_step) or ["TimeShift_0"]
             d = max(1, min(MAX_DURATION_STEPS, round(n.duration / tpp)))
             tokens += [f"Pitch_{n.pitch}", f"Velocity_{vel_to_bin(n.velocity)}", f"Duration_{d}"]
             last_step = step
@@ -429,11 +433,17 @@ class StructuredScheme(BaseScheme):
     def detokenize(self, tokens, tpb):
         tpp = ticks_per_position(tpb)
         step, notes = 0, []
-        for i in range(0, len(tokens) - 3, 4):
-            step += tok_int("TimeShift", tokens[i])
-            pitch = tok_int("Pitch", tokens[i + 1])
-            velbin = tok_int("Velocity", tokens[i + 2])
-            dur = tok_int("Duration", tokens[i + 3])
+        i = 0
+        while i < len(tokens):
+            while i < len(tokens) and tokens[i].startswith("TimeShift_"):
+                step += tok_int("TimeShift", tokens[i])
+                i += 1
+            if i + 2 >= len(tokens):
+                break
+            pitch = tok_int("Pitch", tokens[i])
+            velbin = tok_int("Velocity", tokens[i + 1])
+            dur = tok_int("Duration", tokens[i + 2])
+            i += 3
             notes.append(Note(pitch, bin_to_vel(velbin), step * tpp, dur * tpp))
         return notes
 
@@ -550,8 +560,12 @@ class MuMIDIScheme(BaseScheme):
         notes, bar, last_barenc, last_pos = [], 0, None, -1
         for tok in tokens:
             barenc, pos = tok["BarPosEnc"], tok["PositionPosEnc"]
-            if last_barenc is not None and (barenc != last_barenc or pos < last_pos):
-                bar += 1
+            if last_barenc is None:
+                bar = barenc
+            elif barenc != last_barenc:
+                bar += (barenc - last_barenc) % 16
+            elif pos < last_pos:
+                bar += 16
             last_barenc, last_pos = barenc, pos
             t = (bar * POSITIONS_PER_BAR + pos) * tpp
             is_drum = tok["Program"] == "drums"

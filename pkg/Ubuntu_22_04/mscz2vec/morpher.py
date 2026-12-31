@@ -883,12 +883,21 @@ def _write_notes_state(wa: dict, wb: dict, alpha: float, dims: list,
         master.append(MetaMessage('time_signature', numerator=num, denominator=4, time=0))
     master.append(MetaMessage('end_of_track', time=int(win * tpb)))
     mid.tracks.append(master)
+    # las pistas de B no comparten canal con las de A (programa y note_off propios)
+    used_a = {c for (t_, c) in ev if t_ == 'A'}
+    free_ch = [c for c in range(16) if c != 9 and c not in used_a
+               and ('B', c) not in ev]
+    out_ch = {}
+    for (tag, c) in sorted(ev):
+        if tag == 'B' and c != 9 and c in used_a and free_ch:
+            out_ch[(tag, c)] = free_ch.pop(0)
     for (tag, ch), lst in sorted(ev.items()):
+        dst = out_ch.get((tag, ch), ch)
         tr = MidiTrack()
         tr.append(MetaMessage('track_name', name=f'{tag}.ch{ch + 1}', time=0))
         src = wa if tag == 'A' else wb
         if ch != 9 and ch in src['programs']:
-            tr.append(Message('program_change', channel=ch, program=src['programs'][ch], time=0))
+            tr.append(Message('program_change', channel=dst, program=src['programs'][ch], time=0))
         evs = []
         for a, b_, p, v in lst:
             evs.append((a, 1, p, v))
@@ -896,7 +905,7 @@ def _write_notes_state(wa: dict, wb: dict, alpha: float, dims: list,
         evs.sort(key=lambda e: (e[0], e[1]))   # note_off antes que note_on
         prev = 0
         for tk, on, p, v in evs:
-            tr.append(Message('note_on' if on else 'note_off', channel=ch, note=p,
+            tr.append(Message('note_on' if on else 'note_off', channel=dst, note=p,
                               velocity=v, time=tk - prev))
             prev = tk
         mid.tracks.append(tr)

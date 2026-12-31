@@ -340,9 +340,15 @@ def _write_bar_loop(mid, tc, notes, bar, loops, path):
             e = min(n.end, t1) - t0 + k * length
             if e > s:
                 looped.append(Note(n.pitch, n.vel, s, e, n.channel))
-    out = MidiData(fmt=1, tpb=mid.tpb, tempo_map=list(mid.tempo_map),
-                   timesig_map=list(mid.timesig_map))
-    out.tracks.append(_clone_conductor(mid))
+    # solo el tempo/compás vigente en el compás, con sus cambios internos en cada vuelta
+    tm, ts = sorted(mid.tempo_map), sorted(mid.timesig_map)
+    us0 = ([us for t, us in tm if t <= t0] or [500000])[-1]
+    num, den = ([(n, d) for t, n, d in ts if t <= t0] or [(4, 4)])[-1]
+    inner = [(0, us0)] + [(t - t0, us) for t, us in tm if t0 < t < t1]
+    tempo = [(k * length + t, us) for k in range(loops) for t, us in inner]
+    out = MidiData(fmt=1, tpb=mid.tpb, tempo_map=tempo,
+                   timesig_map=[(0, num, den)])
+    out.tracks.append(_clone_conductor(out))
     out.tracks.append(_notes_track(f"compas_{bar}_x{loops}", looped))
     write_midi(out, path)
     return True

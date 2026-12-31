@@ -349,7 +349,7 @@ def build_blend_curve_from_narrator(plan_path, section_blend_str, n_bars):
         end   = sec.get("end_bar",   start + sec.get("bars", 8))
         blend_val = sec_map.get(label, sec_map.get(label.rstrip("0123456789"), 0.0))
         points[start] = blend_val
-        points[end]   = blend_val  # mantener el valor hasta el final de la sección
+        points[end - 1] = blend_val  # mantener el valor hasta el final de la sección
 
     return _interp_curve(points, n_bars)
 
@@ -535,13 +535,13 @@ def run_blend_segment(
             if not c:
                 return [0.5] * (e - s)
             n = len(c)
-            return [c[min(int(s + i * (e - s) / max(e - s, 1) * n / total), n - 1)]
+            return [c[min(int((s + i) * n / total), n - 1)]
                     for i in range(e - s)]
-        mixed.tension_curve  = tc_full
-        mixed.arousal_curve  = ac_full
-        mixed.valence_curve  = vc_full
-        mixed.stability_curve = sc_full
-        mixed.activity_curve  = ec_full
+        mixed.tension_curve = _crop(tc_full, start_bar, end_bar, len(blend_curve))
+        mixed.arousal_curve = _crop(ac_full, start_bar, end_bar, len(blend_curve))
+        mixed.valence_curve = _crop(vc_full, start_bar, end_bar, len(blend_curve))
+        mixed.stability_curve = _crop(sc_full, start_bar, end_bar, len(blend_curve))
+        mixed.activity_curve = _crop(ec_full, start_bar, end_bar, len(blend_curve))
     else:
         pass  # mantener las del DNA base
 

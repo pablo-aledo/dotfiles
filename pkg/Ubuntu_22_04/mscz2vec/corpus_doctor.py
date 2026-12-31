@@ -462,6 +462,17 @@ def cmd_report(args):
     return 0
 
 
+def _unique_path(path, taken):
+    """Devuelve path, o path con sufijo _2, _3… si ya existe o ya está reservado."""
+    stem, ext = os.path.splitext(path)
+    out, k = path, 1
+    while os.path.exists(out) or out in taken:
+        k += 1
+        out = f"{stem}_{k}{ext}"
+    taken.add(out)
+    return out
+
+
 def cmd_quarantine(args):
     files = _expand(args.paths)
     results = [diagnose(p) for p in files]
@@ -469,10 +480,11 @@ def cmd_quarantine(args):
     mode = "EJECUCIÓN" if args.apply else "SIMULACIÓN (usa --apply para ejecutar)"
     print(f"\n{_c('B')}QUARANTINE — {mode}{_c('R')}  ({len(bad)} de {len(results)} con problemas)\n")
     manifest = []
+    taken = set()
     for r in bad:
         src = r["path"]
         cat = r["category"]
-        dst = os.path.join(args.dest, cat, os.path.basename(src))
+        dst = _unique_path(os.path.join(args.dest, cat, os.path.basename(src)), taken)
         line = f"  {cat:<12} {src}"
         entry = {"path": src, "category": cat, "quarantined_to": dst, "repaired_to": None, "note": ""}
         if args.repair and r["repairable"]:
@@ -480,7 +492,7 @@ def cmd_quarantine(args):
                 fixed, note = repair_bytes(f.read())
             entry["note"] = note
             if fixed is not None:
-                rdst = os.path.join(args.dest, "repaired", os.path.basename(src))
+                rdst = _unique_path(os.path.join(args.dest, "repaired", os.path.basename(src)), taken)
                 entry["repaired_to"] = rdst
                 line += f"\n  {'':<12} ⚙ reparable → {rdst}  ({note})"
                 if args.apply:

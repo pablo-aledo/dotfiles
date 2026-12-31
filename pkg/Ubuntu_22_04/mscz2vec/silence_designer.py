@@ -208,7 +208,7 @@ def design_silence(path: str, out_path: Optional[str] = None,
     if not tracks_notes:
         raise ValueError("el MIDI no contiene notas")
     all_notes = [n for ns in tracks_notes.values() for n in ns]
-    n_bars = max(n.end for n in all_notes) // bar_ticks + 1
+    n_bars = max(1, (max(n.end for n in all_notes) + bar_ticks - 1) // bar_ticks)
     mel_idx = melody_track if melody_track is not None else \
         max(tracks_notes, key=lambda i: sum(n.pitch for n in tracks_notes[i])
             / len(tracks_notes[i]))

@@ -190,7 +190,7 @@ class Song:
             pos = self.pickup_ticks
             self.first_bar = 0
         guard = 0
-        while pos <= self.end_tick and guard < 200000:
+        while (pos < self.end_tick or len(starts) <= (1 if self.first_bar == 0 else 0)) and guard < 200000:
             starts.append(pos)
             n, d = self.ts_at(pos)
             pos += max(1, int(round(n * 4.0 / d * self.tpb)))
@@ -341,12 +341,13 @@ def build_midi(song, segs, track_ids, force_ts=None):
         last = 0
         seen_state = {}
         for tick, order, m in events:
-            if order == 0:                   # estado repetido idéntico → se omite
-                k = _STATE_KEY[m.type](m) if m.type in _STATE_KEY else None
-                if k is not None and seen_state.get(k) == m.dict() and tick > 0:
+            if order < 2 and m.type in _STATE_KEY:
+                k = _STATE_KEY[m.type](m)
+                val = m.copy(time=0).dict()
+                # restauración idéntica al estado vigente → se omite
+                if order == 0 and seen_state.get(k) == val and tick > 0:
                     continue
-                if k is not None:
-                    seen_state[k] = m.dict()
+                seen_state[k] = val
             trk.append(m.copy(time=tick - last))
             last = tick
         trk.append(mido.MetaMessage("end_of_track", time=max(0, offset - last)))
@@ -642,7 +643,8 @@ def cmd_selftest(a):
         p3 = os.path.join(d, "w.mid")
         _make(p3, ts=(3, 4))
         check(Song(p3).n_bars == 16, "3/4: 16 compases")
-        check(Song(p, time_sig="2/4").n_bars == 32, "--time-sig 2/4 reinterpreta los compases")
+        # la última nota acaba en 62 negras, justo en barra de 2/4: 31 compases, sin uno vacío
+        check(Song(p, time_sig="2/4").n_bars == 31, "--time-sig 2/4 reinterpreta los compases")
         # pickup
         sp_ = Song(p, pickup=1.0)
         check(sp_.first_bar == 0 and sp_.bar_range_ticks(0, 0) == (0, 480), "--pickup define el compás 0")

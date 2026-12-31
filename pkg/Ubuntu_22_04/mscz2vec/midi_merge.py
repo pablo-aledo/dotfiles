@@ -202,9 +202,12 @@ def rescale_ticks(mid: MidiFile, target_tpb: int) -> MidiFile:
 
     for track in mid.tracks:
         new_track = MidiTrack()
+        abs_t = last = 0
         for msg in track:
-            new_time = int(round(msg.time * ratio))
-            new_track.append(msg.copy(time=new_time))
+            abs_t += msg.time                    # redondeo en absoluto: sin deriva
+            t = int(round(abs_t * ratio))
+            new_track.append(msg.copy(time=t - last))
+            last = t
         out.tracks.append(new_track)
 
     return out
@@ -256,13 +259,18 @@ def build_channel_map(stems: list, manual_map: dict) -> dict:
                 channel_map[(path, ch)] = PERCUSSION_CHANNEL
                 continue
             # Buscar siguiente canal libre
-            while next_ch in used_dst:
-                next_ch += 1
-                if next_ch > 15:
-                    next_ch = 0   # wrap — en caso extremo de > 15 canales no-perc
+            # con más de 15 canales se reutilizan (nunca el 9)
+            for _ in range(16):
+                if next_ch != PERCUSSION_CHANNEL and next_ch not in used_dst:
+                    break
+                next_ch = (next_ch + 1) % 16
+                if next_ch == PERCUSSION_CHANNEL:
+                    next_ch += 1
             channel_map[(path, ch)] = next_ch
             used_dst.add(next_ch)
-            next_ch += 1
+            next_ch = (next_ch + 1) % 16
+            if next_ch == PERCUSSION_CHANNEL:
+                next_ch += 1
 
     return channel_map
 
@@ -289,21 +297,33 @@ def merge_stems(stems: list, target_tpb: int, channel_map: dict,
     # primero en el primer stem y, si falta alguno, en los siguientes.
     # (Antes el `break` cortaba tras el PRIMER meta de cualquier tipo, así que un
     # time_signature posterior a set_tempo nunca se copiaba.)
+    # Mapa completo (con todos sus cambios) de cada tipo de meta, tomado del
+    # primer stem que lo define y desplazado a su compás de inicio.
     seen_meta = set()
+    meta_events = []
     for _path, _mid, _compas in stems:
+        offset = (_compas - 1) * bar_ticks
+        found = []
         for track in rescale_ticks(_mid, target_tpb).tracks:
+            abs_tick = 0
             for msg in track:
+                abs_tick += msg.time
                 if (msg.is_meta and msg.type in ('set_tempo', 'time_signature',
                                                   'key_signature')
                         and msg.type not in seen_meta):
-                    seen_meta.add(msg.type)
-                    tempo_track.append(msg.copy(time=0))
+                    # el valor inicial del stem rige también antes de su entrada
+                    found.append((abs_tick + offset if abs_tick else 0, msg))
+        meta_events += found
+        seen_meta |= {m.type for _, m in found}
 
-    # Asegurar tempo por defecto si no hay ninguno
-    has_tempo = any(msg.type == 'set_tempo'
-                    for msg in tempo_track if msg.is_meta)
-    if not has_tempo:
-        tempo_track.append(MetaMessage('set_tempo', tempo=500000, time=0))
+    # Asegurar tempo al principio
+    if not any(t == 0 and m.type == 'set_tempo' for t, m in meta_events):
+        meta_events.append((0, MetaMessage('set_tempo', tempo=500000, time=0)))
+
+    prev = 0
+    for tick, msg in sorted(meta_events, key=lambda e: e[0]):
+        tempo_track.append(msg.copy(time=tick - prev))
+        prev = tick
 
     tempo_track.append(MetaMessage('end_of_track', time=0))
     out.tracks.append(tempo_track)

@@ -170,7 +170,9 @@ def compose(a):
                 if E2[j, i] > NEG / 2: E2[j, i] -= 2.5
     else:
         for k in range(a.k):
-            p = ffbs(E, T, a.temp, rnd); sols.append((p, score(p, E, T)))
+            p = ffbs(E, T, a.temp, rnd)
+            if score(p, E, T) <= NEG / 2: die("sin solución: restricciones incompatibles (¿--start/--end/--fix fuera de rango?)", 2)
+            sols.append((p, score(p, E, T)))
     outs = []
     for k, (p, s) in enumerate(sols):
         notes = [Note(t, d * 0.95, lo + i, 82) for (t, d), i in zip(ons, p)]

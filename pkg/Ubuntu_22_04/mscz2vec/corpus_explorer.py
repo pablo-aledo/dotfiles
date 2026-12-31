@@ -503,7 +503,8 @@ def vectorize_midi(path: str) -> dict:
     current_time_s = 0.0
     all_times_s = []
 
-    for track in mid.tracks:
+    # pistas fundidas: un único mapa de tempo para todas
+    for track in [mido.merge_tracks(mid.tracks)]:
         current_time_s = 0.0
         active = {}
         for msg in track:
@@ -514,14 +515,14 @@ def vectorize_midi(path: str) -> dict:
                 tempo = msg.tempo
 
             elif msg.type == "note_on" and msg.velocity > 0:
-                active[msg.note] = (current_time_s, msg.velocity)
+                active[(msg.channel, msg.note)] = (current_time_s, msg.velocity)
                 all_times_s.append(current_time_s)
 
             elif msg.type in ("note_off",) or (
                 msg.type == "note_on" and msg.velocity == 0
             ):
-                if msg.note in active:
-                    on_time, vel = active.pop(msg.note)
+                if (msg.channel, msg.note) in active:
+                    on_time, vel = active.pop((msg.channel, msg.note))
                     dur = current_time_s - on_time
                     notes.append((on_time, msg.note, vel, max(dur, 0.05)))
 

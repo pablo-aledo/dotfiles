@@ -272,7 +272,7 @@ def _build_controllers(dna, n_bars, tension_override=None):
 def _std_acc_bass_cp_perc(dna, key_obj, n_bars, ec, fg, mel,
                             force_acc_style=None, groove=None):
     """Genera acompañamiento, bajo, contrapunto y percusión estándar."""
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
     acc = generate_accompaniment(
         dna.harmony_prog, key_obj, n_bars, ec, fg, bpb,
         groove_map=groove, force_style=force_acc_style,
@@ -291,11 +291,17 @@ def _std_acc_bass_cp_perc(dna, key_obj, n_bars, ec, fg, mel,
 #  VARIACIONES
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _quarters_per_bar(time_sig):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = time_sig[0] * 4 / time_sig[1]
+    return int(q) if q == int(q) else q
+
+
 @register_variation('V01', 'Inversión', 'Refleja el contorno melódico (los ascensos se vuelven descensos y viceversa)')
 def variation_inversion(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     # Invertir la melodía respecto a la nota central
     pitches = [p for _, p, _, _ in melody]
@@ -317,7 +323,7 @@ def variation_inversion(dna, melody, n_bars, seed=42):
 def variation_retrograde(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     if not melody:
         return _empty_variation(dna, n_bars)
@@ -338,7 +344,7 @@ def variation_retrograde(dna, melody, n_bars, seed=42):
 def variation_retrograde_inversion(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     pitches = [p for _, p, _, _ in melody]
     center = sum(pitches) / len(pitches) if pitches else 60
@@ -360,13 +366,10 @@ def variation_retrograde_inversion(dna, melody, n_bars, seed=42):
 def variation_augmentation(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
-    augmented = []
-    cursor = 0.0
-    for (_, p, d, v) in melody:
-        augmented.append((cursor, p, d * 2.0, v))
-        cursor += d * 2.0
+    # escalar onsets y duraciones conserva silencios y simultaneidades
+    augmented = [(o * 2.0, p, d * 2.0, v) for (o, p, d, v) in melody]
 
     augmented = _scale_melody_to_bars(augmented, n_bars, bpb)
     ec, fg = _build_controllers(dna, n_bars)
@@ -378,13 +381,10 @@ def variation_augmentation(dna, melody, n_bars, seed=42):
 def variation_diminution(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
-    diminished = []
-    cursor = 0.0
-    for (_, p, d, v) in melody:
-        diminished.append((cursor, p, max(0.1, d * 0.5), v))
-        cursor += d * 0.5
+    # escalar onsets y duraciones conserva silencios y simultaneidades
+    diminished = [(o * 0.5, p, max(0.1, d * 0.5), v) for (o, p, d, v) in melody]
 
     diminished = _scale_melody_to_bars(diminished, n_bars, bpb)
     ec, fg = _build_controllers(dna, n_bars)
@@ -397,7 +397,7 @@ def variation_diminution(dna, melody, n_bars, seed=42):
 def variation_ornamentation(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     base = _scale_melody_to_bars(melody, n_bars, bpb)
     # Ornamentación agresiva cambiando el estilo a 'baroque'
@@ -414,7 +414,7 @@ def variation_ornamentation(dna, melody, n_bars, seed=42):
 def variation_accompaniment(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     base = _scale_melody_to_bars(melody, n_bars, bpb)
     ec, fg = _build_controllers(dna, n_bars)
@@ -453,7 +453,7 @@ def variation_transposed(dna, melody, n_bars, seed=42):
     if shift > 6:  shift -= 12
     if shift < -6: shift += 12
 
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
     transposed = [
         (o, _snap_to_scale(max(40, min(96, p + shift)), new_key), d, v)
         for o, p, d, v in melody
@@ -473,7 +473,7 @@ def variation_transposed(dna, melody, n_bars, seed=42):
 def variation_modal(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     # Elegir el modo destino
     tonic_name = key_obj.tonic.name
@@ -508,7 +508,7 @@ def variation_modal(dna, melody, n_bars, seed=42):
 def variation_rhythmic(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     pitches = [p for _, p, _, _ in melody]
     vels    = [v for _, _, _, v in melody]
@@ -547,7 +547,7 @@ def variation_rhythmic(dna, melody, n_bars, seed=42):
 def variation_harmonic(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     base = _scale_melody_to_bars(melody, n_bars, bpb)
 
@@ -565,7 +565,7 @@ def variation_harmonic(dna, melody, n_bars, seed=42):
     # Expandir para cubrir n_bars
     total = sum(d for _, d in new_prog)
     reps = max(1, math.ceil(n_bars * bpb / total))
-    full_prog = (new_prog * reps)[:n_bars * bpb]
+    full_prog = (new_prog * reps)[:int(n_bars * bpb)]
 
     dna_h = copy.deepcopy(dna)
     dna_h.harmony_prog = full_prog
@@ -580,7 +580,7 @@ def variation_harmonic(dna, melody, n_bars, seed=42):
 def variation_textural(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     base = _scale_melody_to_bars(melody, n_bars, bpb)
 
@@ -608,7 +608,7 @@ def variation_textural(dna, melody, n_bars, seed=42):
 def variation_emotional(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     base = _scale_melody_to_bars(melody, n_bars, bpb)
 
@@ -641,7 +641,7 @@ def variation_emotional(dna, melody, n_bars, seed=42):
 def variation_stochastic(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     base = _scale_melody_to_bars(melody, n_bars, bpb)
 
@@ -686,7 +686,7 @@ def variation_stochastic(dna, melody, n_bars, seed=42):
 def variation_counterpoint(dna, melody, n_bars, seed=42):
     random.seed(seed); np.random.seed(seed)
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
 
     base = _scale_melody_to_bars(melody, n_bars, bpb)
     ec, fg = _build_controllers(dna, n_bars)
@@ -743,7 +743,7 @@ def _scale_melody_to_bars(melody, n_bars, bpb):
 def _empty_variation(dna, n_bars):
     """Retorna una variación vacía para casos de error."""
     key_obj = dna.key_obj
-    bpb = dna.time_sig[0]
+    bpb = _quarters_per_bar(dna.time_sig)
     ec, fg = _build_controllers(dna, n_bars)
     # Melodía mínima: tónica sostenida
     tonic = m21pitch.Pitch(key_obj.tonic.name).midi + 60
@@ -763,7 +763,8 @@ def build_catalog_midi(variation_results, output_path, tempo_bpm, time_sig):
     variation_results: lista de (var_id, var_name, mel, acc, bass, cp, perc, key_obj, fg, n_bars)
     """
     TICKS = 480
-    bpb, bu = time_sig
+    num, bu = time_sig
+    bpb = _quarters_per_bar(time_sig)
     us_per_beat = int(60_000_000 / max(tempo_bpm, 1))
 
     mid = mido.MidiFile(type=1, ticks_per_beat=TICKS)
@@ -775,7 +776,7 @@ def build_catalog_midi(variation_results, output_path, tempo_bpm, time_sig):
     for trk, prog in [(mel_trk, 0), (acc_trk, 0), (bass_trk, 32), (cp_trk, 0)]:
         trk.append(mido.MetaMessage('set_tempo', tempo=us_per_beat, time=0))
         trk.append(mido.MetaMessage('time_signature',
-                                     numerator=bpb, denominator=bu,
+                                     numerator=num, denominator=bu,
                                      clocks_per_click=24, notated_32nd_notes_per_beat=8, time=0))
         trk.append(mido.Message('program_change', channel=0, program=prog, time=0))
 
@@ -917,7 +918,7 @@ def main():
           f"{dna.form_string}  |  {dna.style}")
 
     # Determinar número de compases
-    bpb = time_sig[0]
+    bpb = _quarters_per_bar(time_sig)
     if args.bars:
         n_bars = args.bars
     else:

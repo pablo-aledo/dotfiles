@@ -143,14 +143,13 @@ def gen_midi_01_rondo(path):
             for ci,(root,ivs,vel) in enumerate(prog):
                 h += _chord_block(root,ivs,start+r*16+ci*4,3.8,vel)
         return h
-    har += harm_block([(57,[0,3,7],65),(53,[0,4,7],62),(60,[0,4,7],65),(55,[0,4,7],68)], 0, 2)
-    har += harm_block([(53,[0,4,7],65),(60,[0,4,7],62),(62,[0,3,7],65),(58,[0,4,7],68)], 32, 2)
-    har += harm_block([(57,[0,3,7],65),(53,[0,4,7],62),(60,[0,4,7],65),(55,[0,4,7],68)], 64, 2)
-    har += harm_block([(58,[0,4,7],62),(53,[0,4,7],60),(55,[0,3,7],62),(51,[0,4,7],58)], 96, 2)
-    har += harm_block([(57,[0,3,7],65),(53,[0,4,7],62),(60,[0,4,7],65),(55,[0,4,7],68)], 128, 2)
+    har += harm_block([(57,[0,3,7],65),(53,[0,4,7],62),(60,[0,4,7],65),(55,[0,4,7],68)], 0, 1)
+    har += harm_block([(53,[0,4,7],65),(60,[0,4,7],62),(62,[0,3,7],65),(58,[0,4,7],68)], 16, 1)
+    har += harm_block([(57,[0,3,7],65),(53,[0,4,7],62),(60,[0,4,7],65),(55,[0,4,7],68)], 32, 1)
+    har += harm_block([(58,[0,4,7],62),(53,[0,4,7],60),(55,[0,3,7],62),(51,[0,4,7],58)], 48, 1)
+    har += harm_block([(57,[0,3,7],65),(53,[0,4,7],62),(60,[0,4,7],65),(55,[0,4,7],68)], 64, 1)
     # Bass, counter, acc (generic)
-    total_beats = 160
-    for b in range(40):
+    for b in range(20):
         bas += [(45,85,b*4,.9),(45,70,b*4+2,.9)]
         ctr += [(57,68,b*4,2),(60,65,b*4+2,2)]
         for i,p in enumerate([48,52,55,52]):
@@ -343,11 +342,11 @@ def gen_midi_06_modal(path):
             mel+=dorian_line(base+96+bar*4, bar%6, 82)
     # Harmony: Dm7 - Gm7 alternating
     har=[]
-    for b in range(48):
+    for b in range(96):
         root=62 if b%8<4 else 55
         har+=_chord_block(root,[0,3,7,10],b*4,3.8,62)
     bas,ctr,acc=[],[],[]
-    for b in range(48):
+    for b in range(96):
         bas+=[(50,88,b*4,.9),(50,72,b*4+2,.9)]
         ctr+=[(57,65,b*4,4)]
         for i,p in enumerate([50,57,62,57]):
@@ -494,11 +493,12 @@ def gen_midi_10_sonata(path):
         dev+=[(p+transp,85,t+72+step*4,d) for p,v,t,d in frag]
     # Recapitulation (bars 36-51): P+T+S in C
     recap_P=[(p,v,t+120,d) for p,v,t,d in P]
-    recap_S=[(p-7,v,t+144,d) for p,v,t,d in S]  # S transposed back to C
-    recap_K=[(p-7,v,t+168,d) for p,v,t,d in K]
-    mel=P+T+S+K+dev+recap_P+recap_S+recap_K
+    recap_T=[(p,v,t+120,d) for p,v,t,d in T]
+    recap_S=[(p-7,v,t+120,d) for p,v,t,d in S]  # S transposed back to C
+    recap_K=[(p-7,v,t+120,d) for p,v,t,d in K]
+    mel=P+T+S+K+dev+recap_P+recap_T+recap_S+recap_K
     har,bas,ctr,acc=[],[],[],[]
-    for b in range(46):
+    for b in range(48):
         root=[60,60,67,60, 60,62,60,67][b%8]
         ivs=[0,4,7]
         har+=_chord_block(root,ivs,b*4,3.8,65)

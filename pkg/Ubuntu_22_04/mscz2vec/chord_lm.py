@@ -46,13 +46,12 @@ from melody_judge import NGram
 BOS = "<s>"
 
 def tok(root_abs, q, tonic, mode):
-    return f"{'M' if mode == 'major' else 'm'}:{(root_abs - tonic) % 12}{q}"
+    return f"{'M' if mode == 'major' else 'm'}:{(root_abs - tonic) % 12}|{q}"
 
 def untok(t, tonic):
     mode, rest = t.split(":", 1)
-    i = 0
-    while i < len(rest) and rest[i].isdigit(): i += 1
-    return (tonic + int(rest[:i])) % 12, rest[i:]
+    deg, q = rest.split("|", 1)
+    return (tonic + int(deg)) % 12, q
 
 def parse_key(s):
     """'C' -> (0,'major'); 'Am' -> (9,'minor'); 'F#m' -> (6,'minor'); admite ':' final."""
@@ -82,7 +81,7 @@ def midi_corpus(folder, seg):
         except Exception: continue
         tonic, mode, _ = detect_key(info["notes"]); step = seg or info["bar_beats"]
         end = max((n.off for n in info["notes"]), default=0); seq = []
-        for i in range(int(end // step)):
+        for i in range(math.ceil(end / step - 1e-9)):
             ns = [n for n in info["notes"] if n.on < (i + 1) * step and n.off > i * step]
             c = detect_chord(ns) if ns else None
             if c: seq.append(tok(c[0], c[1], tonic, mode))
@@ -90,7 +89,9 @@ def midi_corpus(folder, seg):
     return seqs
 
 def load(path):
-    j = json.load(open(path, encoding="utf-8")); j["lm"] = NGram.from_json(j["lm"]); return j
+    j = json.load(open(path, encoding="utf-8"))
+    if any("|" not in t for t in j["uni"]): die("modelo con formato antiguo (tokens ambiguos): vuelve a ejecutar train")
+    j["lm"] = NGram.from_json(j["lm"]); return j
 
 def cmd_train(a):
     seqs = text_corpus(a.corpus) if os.path.isfile(a.corpus) else midi_corpus(a.corpus, a.seg)
@@ -215,9 +216,9 @@ def selftest():
     class A: pass
     a = A(); a.corpus, a.output, a.order, a.discount, a.seg = os.path.join(tmp, "c.txt"), os.path.join(tmp, "m.json"), 3, 0.75, None
     cmd_train(a); m = load(a.output)
-    cands = sorted(((m["lm"].prob([BOS, "M:0", "M:5"], t), t) for t in m["uni"] if t.startswith("M:")), reverse=True)
-    ok1 = cands[0][1] in ("M:7", "M:0", "M:2m")  # tras C F: G, C o Dm
-    ok_bad = m["lm"].prob([BOS, "M:0", "M:5"], "M:7") > m["lm"].prob([BOS, "M:0", "M:5"], "M:1")
+    cands = sorted(((m["lm"].prob([BOS, "M:0|", "M:5|"], t), t) for t in m["uni"] if t.startswith("M:")), reverse=True)
+    ok1 = cands[0][1] in ("M:7|", "M:0|", "M:2|m")  # tras C F: G, C o Dm
+    ok_bad = m["lm"].prob([BOS, "M:0|", "M:5|"], "M:7|") > m["lm"].prob([BOS, "M:0|", "M:5|"], "M:1|")
     print("tras C F, top:", cands[0][1], "→", "OK" if ok1 and ok_bad else "FALLO")
     # melodía sobre C Am F G (un acorde por compás, 4/4)
     prog = [("C", [60, 64, 67, 64]), ("Am", [69, 72, 64, 69]), ("F", [65, 69, 72, 69]), ("G", [67, 71, 74, 71])]

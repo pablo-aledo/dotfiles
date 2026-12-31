@@ -456,10 +456,10 @@ def _bars_to_midi(bars, bpm=120.0, pitch_lo=0, program=0, velocity=80,
     track.append(mido.MetaMessage('set_tempo', tempo=tempo_us, time=0))
     track.append(mido.Message('program_change', program=program, channel=0, time=0))
 
+    elapsed = 0  # arrastra el silencio final entre compases
     for bar in bars:
         arr = bar.reshape(steps_per_bar, -1)
         prev_note = None
-        elapsed   = 0
         for s in range(steps_per_bar):
             row  = arr[s]
             note = int(np.argmax(row)) + pitch_lo if row.max() > 0.3 else None

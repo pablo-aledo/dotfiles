@@ -274,6 +274,8 @@ def extract_notes(path: str, track_filter: Optional[int] = None) -> list:
         active = {}  # (pitch) -> (start_tick, velocity)  [por pista, monofónico-safe]
         for msg in track:
             t += msg.time
+            if getattr(msg, "channel", None) == 9:
+                continue                          # percusión: no son alturas
             if msg.type == "note_on" and msg.velocity > 0:
                 active.setdefault(msg.note, []).append((t, msg.velocity))
             elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
@@ -452,14 +454,26 @@ def match_chord_template(chroma: np.ndarray) -> tuple:
 def roman_numeral(chord_root_pc: int, quality: str, key_root_pc: int, key_mode: str) -> tuple:
     degree = (chord_root_pc - key_root_pc) % 12
     table = DIATONIC_MAJOR if key_mode == "major" else DIATONIC_MINOR
+    fits = False
     if degree in table:
         numeral, func = table[degree]
+        if "°" in numeral:
+            fits = quality in ("dim", "hdim7", "dim7")
+        elif numeral.islower():
+            fits = quality in ("min", "min7")
+        elif numeral in ("V", "VII"):
+            fits = quality in ("maj", "dom7")
+        else:
+            fits = quality in ("maj", "maj7")
+    if key_mode != "major" and degree == 7 and quality in ("maj", "dom7"):
+        numeral, func, fits = "V", "D", True      # dominante de la menor armonica
+    if fits:
         if quality in ("maj7", "min7", "hdim7", "dim7", "dom7"):
             numeral = numeral + "7"
         return numeral, func, True
     # cromático / dominante secundario: expresarlo como V/x si es dom7 o maj
     if quality in ("maj", "dom7"):
-        target_degree = (degree + 7) % 12
+        target_degree = (degree + 5) % 12   # V/x resuelve una 4a arriba
         table_here = table
         if target_degree in table_here:
             target_numeral, _ = table_here[target_degree]

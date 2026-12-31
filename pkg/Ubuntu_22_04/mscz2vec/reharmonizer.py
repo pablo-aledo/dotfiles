@@ -200,6 +200,12 @@ NOTE_CATEGORY = {
 }
 
 
+def _quarters(num, den):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = num * 4 / den
+    return int(q) if q == int(q) else q
+
+
 def chord_tone_category(mel_pc, root_pc, quality):
     """
     Clasifica una nota melódica (pitch class) respecto a un acorde.
@@ -964,7 +970,7 @@ def _write_midi_direct(melody, prog_expanded, key_obj, tempo_bpm, time_sig,
     Escribe MIDI con mido directamente:
     track 0: melodía, track 1: acordes, track 2: bajo.
     """
-    beats_per_bar, _ = time_sig
+    ts_num, ts_den = time_sig
     tempo_us = int(60_000_000 / max(tempo_bpm, 1))
 
     def to_ticks(beats):
@@ -976,7 +982,7 @@ def _write_midi_direct(melody, prog_expanded, key_obj, tempo_bpm, time_sig,
         trk = mido.MidiTrack()
         trk.append(mido.MetaMessage('set_tempo', tempo=tempo_us, time=0))
         trk.append(mido.MetaMessage('time_signature',
-                                    numerator=beats_per_bar, denominator=4,
+                                    numerator=ts_num, denominator=ts_den,
                                     clocks_per_click=24, notated_32nd_notes_per_beat=8,
                                     time=0))
         trk.append(mido.MetaMessage('end_of_track', time=0))
@@ -1112,7 +1118,7 @@ def reharmonize(midi_path: str,
         key_obj = parse_key_string(key_override)
         print(f"  Tonalidad forzada: {key_obj}")
 
-    beats_per_bar = time_sig[0]
+    beats_per_bar = _quarters(*time_sig)
     total_beats = melody_total_beats(melody)
 
     if n_bars is None:

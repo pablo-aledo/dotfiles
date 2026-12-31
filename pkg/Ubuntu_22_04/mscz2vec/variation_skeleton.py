@@ -415,6 +415,7 @@ def dim_ritmo(th, rng, amount):
         if len(ms) < 2 or rng.random() > 0.5 + amount / 2:
             out += [(m.start, m.dur, m.pitch) for m in ms]; continue
         n = len(ms)
+        L, start = start + L - float(ms[0].start), float(ms[0].start)   # respeta silencio/anacrusa inicial
         ds, rem = [], L
         for i in range(n - 1):
             left = n - 1 - i

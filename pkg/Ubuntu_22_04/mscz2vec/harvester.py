@@ -218,45 +218,51 @@ def slice_midi(mid: MidiFile, start_tick: int, end_tick: int) -> MidiFile:
 
     for track in mid.tracks:
         new_track = MidiTrack()
+        preamble = []      # metas anteriores o iguales al inicio
+        state = {}         # ultimo program/CC/pitchwheel previo, por canal
+        events = []        # (abs, orden, msg) dentro del fragmento
+        pending = {}
         abs_t = 0
-        prev_abs = start_tick  # punto de referencia para tiempos relativos
-        in_range_started = False
-
-        # Primero recopilamos meta-mensajes anteriores al inicio (tempo, key, time sig)
-        # que deben reproducirse al principio del fragmento
-        preamble_meta = []
-        events_in_range = []
-
-        abs_t2 = 0
         for msg in track:
-            abs_t2 += msg.time
+            abs_t += msg.time
+            if msg.type == 'end_of_track':
+                continue
             if msg.is_meta:
-                if abs_t2 <= start_tick:
-                    preamble_meta.append((abs_t2, msg))
-                elif abs_t2 < end_tick:
-                    events_in_range.append((abs_t2, msg))
-            else:
-                if start_tick <= abs_t2 < end_tick:
-                    events_in_range.append((abs_t2, msg))
-                elif abs_t2 < start_tick:
-                    # Notas sostenidas que empezaron antes: las ignoramos
-                    # (se podrían manejar con note_on al inicio, pero complica)
-                    pass
+                if abs_t <= start_tick:
+                    preamble.append(msg)
+                elif abs_t < end_tick:
+                    events.append((abs_t, 1, msg))
+            elif msg.type == 'note_on' and msg.velocity > 0:
+                pending.setdefault((msg.channel, msg.note), []).append((abs_t, msg))
+            elif msg.type in ('note_on', 'note_off'):
+                key = (msg.channel, msg.note)
+                if pending.get(key):
+                    on_t, on = pending[key].pop(0)
+                    if on_t < end_tick and abs_t > start_tick:
+                        events.append((max(on_t, start_tick), 2, on))
+                        events.append((min(abs_t, end_tick), 0, msg))
+            elif abs_t < start_tick:
+                if msg.type in ('program_change', 'control_change', 'pitchwheel'):
+                    k = (msg.type, msg.channel, getattr(msg, 'control', None))
+                    state.pop(k, None)
+                    state[k] = msg
+            elif abs_t < end_tick:
+                events.append((abs_t, 1, msg))
+        # notas sin note_off: se cierran al final del fragmento
+        for (ch, note), ons in pending.items():
+            for on_t, on in ons:
+                if on_t < end_tick:
+                    events.append((max(on_t, start_tick), 2, on))
+                    events.append((end_tick, 0, mido.Message('note_off', channel=ch, note=note)))
 
-        # Escribir preamble (con tiempo 0)
-        for _, msg in preamble_meta:
+        for msg in preamble + list(state.values()):
             new_track.append(msg.copy(time=0))
 
-        # Escribir eventos en rango con tiempos relativos al inicio del segmento
         prev = start_tick
-        for abs_t3, msg in sorted(events_in_range, key=lambda x: x[0]):
-            dt = abs_t3 - prev
-            new_track.append(msg.copy(time=max(0, dt)))
-            prev = abs_t3
-
-        # Cerrar track
-        if not any(m.type == 'end_of_track' for _, m in events_in_range if hasattr(m, 'type') and m.is_meta):
-            new_track.append(MetaMessage('end_of_track', time=0))
+        for t, _, msg in sorted(events, key=lambda x: (x[0], x[1])):
+            new_track.append(msg.copy(time=t - prev))
+            prev = t
+        new_track.append(MetaMessage('end_of_track', time=0))
 
         out.tracks.append(new_track)
 
@@ -822,9 +828,9 @@ def harvest(midi_path: str,
             if len(section_descs) >= 2:
                 from sklearn.cluster import AgglomerativeClustering
                 try:
-                    n_clust = min(len(section_descs), 8)
                     clf = AgglomerativeClustering(
-                        n_clusters=n_clust,
+                        n_clusters=None,
+                        distance_threshold=0.15,     # secciones parecidas = misma letra
                         metric='cosine',
                         linkage='average'
                     )

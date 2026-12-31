@@ -161,6 +161,12 @@ NOTE_CATEGORY = {
 }
 
 
+def _quarters(num, den):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = num * 4 / den
+    return int(q) if q == int(q) else q
+
+
 def chord_tone_category(mel_pc, root_pc, quality):
     """Clasifica una nota melódica respecto a un acorde."""
     interval = (mel_pc - root_pc) % 12
@@ -828,7 +834,7 @@ def strategy_structural_1(melody, chords, key_obj, time_sig, params, verbose=Fal
         dentro de la escala diatónica de la tonalidad, independientemente
         de sus vecinas.
     """
-    beats_bar = time_sig[0] if time_sig else 4
+    beats_bar = _quarters(*time_sig) if time_sig else 4
     scale_pcs = scale_pcs_for_key(key_obj) if key_obj else list(range(12))
     mean_dur = (sum(dur for _, _, dur, _ in melody) / len(melody)) if melody else 0.25
 
@@ -1724,7 +1730,7 @@ def adapt_melody(melody, chords, key_obj, mode='contour', time_sig=(4, 4),
 # ═══════════════════════════════════════════════════════════
 
 def beats_per_bar_from_ts(time_sig):
-    return time_sig[0]
+    return _quarters(*time_sig)
 
 
 def note_bar(offset, beats_per_bar):
@@ -1964,7 +1970,7 @@ def write_harmonized_midi(adapted_melody, chords, tempo_bpm, time_sig,
       Track 1: melodía adaptada (+ ornamentos si los hay)
       Track 2: armonía original reconstruida desde chords
     """
-    beats_bar, _ = time_sig
+    ts_num, ts_den = time_sig
     tempo_us = int(60_000_000 / max(tempo_bpm, 1))
 
     def to_ticks(beats):
@@ -1999,7 +2005,7 @@ def write_harmonized_midi(adapted_melody, chords, tempo_bpm, time_sig,
     hdr = mido.MidiTrack()
     hdr.append(mido.MetaMessage('set_tempo', tempo=tempo_us, time=0))
     hdr.append(mido.MetaMessage('time_signature',
-                                numerator=beats_bar, denominator=4,
+                                numerator=ts_num, denominator=ts_den,
                                 clocks_per_click=24,
                                 notated_32nd_notes_per_beat=8,
                                 time=0))
@@ -2140,7 +2146,7 @@ def harmonize_melody(harmony_midi: str,
         key_obj = harm_key or mel_key
         print(f"  Tonalidad detectada : {key_obj}")
 
-    beats_bar = time_sig[0]
+    beats_bar = _quarters(*time_sig)
     total_bars = max(1, int(math.ceil(
         max((n[0] + n[2]) for n in melody) / beats_bar
     )))

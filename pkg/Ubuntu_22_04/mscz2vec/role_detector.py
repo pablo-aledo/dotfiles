@@ -310,12 +310,15 @@ def detect(path, forced=None):
             mel_score[i] = (s, why)
         if mel_score:
             ranked = sorted(mel_score, key=lambda i: -mel_score[i][0])
+            # si ya hay melodía forzada no se nombra otra
+            forced_mel = any(v["role"] == "melody" for v in out.values())
             best = ranked[0]
             best_s = mel_score[best][0]
             second_s = mel_score[ranked[1]][0] if len(ranked) > 1 else 0.0
             conf = max(0.2, min(0.95, 0.5 + (best_s - second_s) * 2))
-            setrole(best, "melody", conf, mel_score[best][1])
-            for i in ranked[1:]:
+            if not forced_mel:
+                setrole(best, "melody", conf, mel_score[best][1])
+            for i in ranked[0 if forced_mel else 1:]:
                 s, why = mel_score[i]
                 f = feats[i]
                 if s >= 0.70 * best_s and f["linearity"] >= 0.7 and f["n_notes"] >= 0.2 * max_n:

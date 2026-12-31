@@ -1183,16 +1183,20 @@ def build_and_solve(cfg):
     # c_duration_no_overlap se aplica DESPUÉS de anclar beats, antes de pitches
     # En este punto voice+beat están fijados; dur es variable pero acotada a [1,8]
     # La constraint es ahora manejable porque los beats están concretos.
+    solver.push()
     c_duration_no_overlap(solver, G, cfg)
     if solver.check() != z3.sat:
+        solver.pop()
         info("Advertencia: UNSAT en dur_no_overlap, continuando sin ella...")
 
     info("Capa 3: voice leading (post-fase 1)...")
+    solver.push()
     c_post_phase1(solver, G, cfg)
     c_voice_crossing(solver, G)
     c_parallel_fifths(solver, G, cfg)
     c_leap_resolution(solver, G, cfg)
     if solver.check() != z3.sat:
+        solver.pop()
         info("Advertencia: UNSAT en voice leading, continuando...")
     else:
         info("Voice leading OK.")

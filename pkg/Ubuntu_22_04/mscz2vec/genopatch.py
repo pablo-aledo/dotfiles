@@ -1655,7 +1655,11 @@ def cmd_match(args):
                                verbose=not args.quiet)
 
     if args.fitness == "spectral":
-        fitness_fn = make_fitness_spectral(target_audio, target_sr)
+        fit_audio = target_audio
+        if sr != target_sr:                 # objetivo y candidatos al mismo SR
+            from scipy.signal import resample_poly
+            fit_audio = resample_poly(target_audio, sr, target_sr)
+        fitness_fn = make_fitness_spectral(fit_audio, sr)
     else:
         fitness_fn = make_fitness_reference(args.target_wav, sr,
                                              backend_name=args.fitness_backend)

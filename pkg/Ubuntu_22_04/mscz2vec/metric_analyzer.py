@@ -153,13 +153,16 @@ def _onset_grid(onsets_ticks, tc: TimeContext, bar: int, num: int,
     slot_ticks = bar_len / L
     grid = np.zeros(L, dtype=int)
     for t in onsets_ticks:
-        if t0 <= t < t1:
-            slot = int(round((t - t0) / slot_ticks)) % L
-            grid[slot] = 1
+        # un onset anticipado que redondea a la barra pertenece a este compás
+        if t0 - slot_ticks / 2 <= t < t1:
+            slot = int(round((t - t0) / slot_ticks))
+            if 0 <= slot < L:
+                grid[slot] = 1
     return grid
 
 
-def bar_syncopation(grid: np.ndarray, W: np.ndarray) -> float:
+def bar_syncopation(grid: np.ndarray, W: np.ndarray,
+                    next_grid: Optional[np.ndarray] = None) -> float:
     """Síncopa del compás (Longuet-Higgins & Lee): una nota en un slot débil
     que suena por encima de un slot métricamente más fuerte y vacío."""
     L = len(grid)
@@ -167,9 +170,14 @@ def bar_syncopation(grid: np.ndarray, W: np.ndarray) -> float:
     if not onset_slots:
         return 0.0
     total = 0.0
+    end = L
+    if next_grid is not None:   # la nota puede ligarse sobre la barra
+        W = np.concatenate([W, W])
+        following = [L + j for j in range(len(next_grid)) if next_grid[j]]
+        end = following[0] if following else 2 * L
     for k, i in enumerate(onset_slots):
-        # la nota suena hasta el siguiente onset (o fin de compás)
-        nxt = onset_slots[k + 1] if k + 1 < len(onset_slots) else L
+        # la nota suena hasta el siguiente onset (rejilla continua)
+        nxt = onset_slots[k + 1] if k + 1 < len(onset_slots) else end
         span = range(i + 1, nxt)
         if not span:
             continue
@@ -256,7 +264,8 @@ def analyze_meter(path: str, track: Optional[int] = None,
         per_bar_dens[bar - 1] = grid.sum()
         per_bar_down[bar - 1] = 1.0 if grid[0] else 0.0
         profile += grid
-        raw = bar_syncopation(grid, W)
+        nxt_grid = _onset_grid(onset_ticks, tc, bar + 1, num, subdiv) if bar < n_bars else None
+        raw = bar_syncopation(grid, W, nxt_grid)
         # normalizada por el nº de onsets del compás y el peso máximo
         n_on = max(1, grid.sum())
         per_bar_sync[bar - 1] = raw / (n_on * w_max)

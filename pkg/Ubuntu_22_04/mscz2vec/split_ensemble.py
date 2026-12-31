@@ -72,6 +72,7 @@ split str required
 """
 import argparse
 import itertools
+import math
 import os
 import sys
 import tempfile
@@ -178,8 +179,15 @@ def split_notes(notes, n_voices):
             new = new[:len(free)]
         # asignación de coste mínimo: notas nuevas → voces libres
         best, assign = None, None
-        cand = free if len(free) <= 6 else free[:6]
-        for combo in itertools.permutations(cand, len(new)):
+        cand = free
+        combos = itertools.permutations(cand, len(new))
+        if math.perm(len(cand), len(new)) > 5040:        # demasiadas voces: asignación voraz
+            left, pick = list(cand), []
+            for note in new:
+                v = min(left, key=lambda i: 0 if last_pitch[i] is None else abs(note[2] - last_pitch[i]))
+                pick.append(v); left.remove(v)
+            combos = [tuple(pick)]
+        for combo in combos:
             if any(i > j for i, j in zip(combo, combo[1:])) and len(new) > 1:
                 order_pen = 3.0       # preferir el orden agudo→grave de las voces
             else:
@@ -258,6 +266,22 @@ def cmd_split(a):
             continue
         if a.keep_others or not t["notes"]:
             out.tracks.append(mid.tracks[t["index"]])
+    # tempo/compás de las pistas que no se copian → pista conductora (tiempos absolutos)
+    copied = {t["index"] for t in tracks if t["index"] not in seln and (a.keep_others or not t["notes"])}
+    metas = []
+    for i, tr in enumerate(mid.tracks):
+        if i in copied:
+            continue
+        now = 0
+        for msg in tr:
+            now += msg.time
+            if msg.type in ("set_tempo", "time_signature", "key_signature"):
+                metas.append((now, msg))
+    if metas:
+        cond, last = mido.MidiTrack(), 0
+        for now, msg in sorted(metas, key=lambda x: x[0]):
+            cond.append(msg.copy(time=now - last)); last = now
+        out.tracks.insert(0, cond)
     total_trim = 0
     for t in sel:
         k = a.voices or max_poly(t["notes"])
@@ -281,6 +305,7 @@ def cmd_check(a):
     _, new = read_tracks(a.split)
     sel = pick_tracks(orig, a.track) if a.track else [t for t in orig if t["notes"]]
     ok = True
+    checked = 0
     for t in sel:
         voices = [v for v in new if v["name"].startswith(t["name"] + " · V")]
         if not voices:
@@ -293,8 +318,11 @@ def cmd_check(a):
         same = p_in == p_out
         print(f"  {t['name']}: {len(voices)} voces · monofónicas {'✓' if mono else '✗'} · "
               f"notas {n_in}→{n_out} · ataques/pitches idénticos {'✓' if same else '✗ (hay recortes/omisiones)'}")
-        ok &= mono
-    return 0 if ok else 1
+        ok &= mono and same
+        checked += 1
+    if not checked:
+        print("  No se encontraron voces que comprobar.")
+    return 0 if ok and checked else 1
 
 
 def cmd_selftest(a):

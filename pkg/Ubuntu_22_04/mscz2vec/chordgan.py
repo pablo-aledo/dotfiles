@@ -237,7 +237,8 @@ def midi_to_roll(midi_path: str, fs: int = FS) -> np.ndarray:
 
     # Acumular eventos de nota con tiempo absoluto en segundos
     events = []  # (time_sec, note, velocity)
-    for track in mid.tracks:
+    # pistas fundidas: el tempo de la pista 0 rige para todas
+    for track in [mido.merge_tracks(mid.tracks)]:
         abs_ticks = 0
         abs_sec   = 0.0
         prev_ticks = 0

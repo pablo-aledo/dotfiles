@@ -1165,6 +1165,8 @@ def bind_controls(korg, engine, dispatcher, recorder, leds, scheduler):
             leds.set(tr["rec"], False)
         else:
             recorder.start()
+            for _, m in engine.setup_events():     # programas/reverb de la sesión
+                recorder.send(m)
             leds.set(tr["rec"], True)
 
     def freeze(c, o):

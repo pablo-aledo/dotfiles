@@ -158,8 +158,23 @@ def midi_to_note(n):
 def beats_to_ticks(beats):
     return int(round(beats * TPB))
 
+class _Bar1(int):
+    """Primer compás de una sección, con su mapa de compases."""
+    def __new__(cls, seccion, obra=None):
+        self = int.__new__(cls, seccion['compases'][0])
+        self.seccion, self.obra = seccion, obra
+        return self
+
 def bar_beat_to_tick(bar, beat, bar1):
-    return (bar - bar1) * TICKS_PER_BAR + beats_to_ticks(beat)
+    seccion = getattr(bar1, 'seccion', None)
+    if seccion is None:
+        return (bar - bar1) * TICKS_PER_BAR + beats_to_ticks(beat)
+    obra, ini, bar = bar1.obra, int(bar1), int(bar)
+    if bar < ini:
+        tick = (bar - ini) * get_bar_ticks(seccion, ini, obra)[0]
+    else:
+        tick = sum(get_bar_ticks(seccion, b, obra)[0] for b in range(ini, bar))
+    return tick + beats_to_ticks(beat)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  TABLA DE ACORDES
@@ -935,36 +950,8 @@ def build_global_tempo_track(secciones, obra, titulo_override=None):
 
 
 def bar_beat_to_tick_v2(bar, beat, seccion, obra=None):
-    """Versión de bar_beat_to_tick que respeta cambios de compás.
-
-    Para secciones sin cambios_de_compas se comporta exactamente igual
-    que la función original (retrocompatible).
-    """
-    obra = obra or {}
-    cambios = _build_meter_map(seccion, obra)
-    c_ini = seccion['compases'][0]
-
-    # Si no hay cambios de compás, usar el camino rápido original
-    if len(cambios) <= 1:
-        return bar_beat_to_tick(bar, beat, c_ini)
-
-    # Acumular ticks compás a compás
-    tick = 0
-    current_bar = c_ini
-    num, den = cambios[0][1], cambios[0][2]
-
-    for i in range(bar - c_ini):
-        current_bar_abs = c_ini + i
-        # ¿Cambia el compás en este compás?
-        for (c_abs, n, d) in cambios:
-            if c_abs == current_bar_abs:
-                num, den = n, d
-        beats_per_bar = num * (4 / den)
-        tick += int(round(beats_per_bar * TPB))
-
-    # Ahora añadir el beat dentro del compás 'bar'
-    tick += beats_to_ticks(beat)
-    return tick
+    """Versión de bar_beat_to_tick que respeta el compás de la sección."""
+    return bar_beat_to_tick(bar, beat, _Bar1(seccion, obra))
 
 
 def build_tempo_track(seccion, bar1, obra=None):
@@ -1368,7 +1355,7 @@ def process_ostinato(frases, bar1):
         if not notas_midi:
             continue
         step = beats_to_ticks(dur_nota)
-        total_ticks = n_bars*TICKS_PER_BAR
+        total_ticks = bar_beat_to_tick(c_fin2+1,0.0,bar1)-bar_beat_to_tick(c_ini,0.0,bar1)
         tick = bar_beat_to_tick(c_ini,0.0,bar1)
         t_end = tick+total_ticks; idx=0
         while tick < t_end:
@@ -3322,7 +3309,7 @@ def _load_patrones(obra: dict) -> dict:
 #  GENERACIÓN DE SECCIÓN
 # ══════════════════════════════════════════════════════════════════════════════
 def generate_section(seccion, output_dir, obra=None):
-    obra=obra or {}; sid=seccion['id']; c_ini=seccion['compases'][0]
+    obra=obra or {}; sid=seccion['id']; c_ini= _Bar1(seccion, obra)
     frases=(seccion.get('frases') or [])
     patrones_extra=_load_patrones(obra)
     lm_index=_build_leitmotiv_index(obra)
@@ -3392,7 +3379,7 @@ def generate_harmony(secciones, output_dir, obra):
 
     for sec in secciones:
         sid    = sec['id']
-        c_ini  = sec['compases'][0]
+        c_ini  = _Bar1(sec, obra)
         frases = (sec.get('frases') or [])
 
         events = process_harmony(frases, c_ini, seccion=sec, obra=obra)
@@ -3447,7 +3434,7 @@ def generate_melody(secciones, output_dir, obra):
 
     for sec in secciones:
         sid    = sec['id']
-        c_ini  = sec['compases'][0]
+        c_ini  = _Bar1(sec, obra)
         frases = (sec.get('frases') or [])
 
         events = get_capa_events('melodia', frases, c_ini, patrones_extra,
@@ -3514,7 +3501,7 @@ def generate_rhythm(secciones, output_dir, obra):
 
     for sec in secciones:
         sid    = sec['id']
-        c_ini  = sec['compases'][0]
+        c_ini  = _Bar1(sec, obra)
         frases = (sec.get('frases') or [])
 
         marc_events = get_capa_events('marcato',   frases, c_ini, patrones_extra)
@@ -3576,7 +3563,7 @@ def generate_stems(secciones, output_dir, obra):
 
     for sec in secciones:
         sid    = sec['id']
-        c_ini  = sec['compases'][0]
+        c_ini  = _Bar1(sec, obra)
         frases = (sec.get('frases') or [])
         sec_dir= os.path.join(stems_root, f"Seccion{_safe_filename(str(sid))}")
         os.makedirs(sec_dir, exist_ok=True)
@@ -3662,7 +3649,7 @@ def generate_stems_completa(obra, output_dir):
 
         all_events = []
         for sec, offset in zip(secciones, tick_offsets):
-            c_ini  = sec['compases'][0]; frases = (sec.get('frases') or [])
+            c_ini  = _Bar1(sec, obra); frases = (sec.get('frases') or [])
             if tdef.get('contrapunto'):
                 cfg    = tdef['contrapunto']
                 mel_ev = get_capa_events('melodia', frases, c_ini, patrones_extra,
@@ -3756,7 +3743,7 @@ def generate_leitmotiv_midis(obra, output_dir):
     grupos = defaultdict(list)
     for sec in secciones:
         offset = tick_offsets[sec['id']]
-        c_ini  = sec['compases'][0]
+        c_ini  = _Bar1(sec, obra)
         for frase in (sec.get('frases') or []):
             lm = frase.get('leitmotiv') or '_sin_leitmotiv'
             if lm in ('null', 'None', None, '-', '—'):
@@ -3867,7 +3854,7 @@ def generate_full_obra(obra, output_dir):
             tick_cursor += int(round(cur_num * (4 / cur_den) * TPB))
 
     for sec, tick_offset in zip(secciones, tick_offsets):
-        c_ini  = sec['compases'][0]
+        c_ini  = _Bar1(sec, obra)
         frases = (sec.get('frases') or [])
         for tdef in track_defs:
             tid  = tdef['id']

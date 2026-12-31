@@ -635,10 +635,13 @@ def main():
             print(f"[INFO] Referencia : {args.ref}")
             print(f"[INFO] Dur. dest. : {format_time(dst_dur)}")
     else:
-        # Sin referencia: el último anclaje destino define el fin del MIDI.
-        # El último segmento del fuente (cola tras el último anclaje) se estira
-        # proporcionalmente para llegar exactamente al tiempo destino final.
-        dst_dur = anchors[-1][1]
+        # Sin referencia: la cola tras el último anclaje se estira con el
+        # ratio del segmento anterior.
+        last_src, last_dst = anchors[-1]
+        ratio = 1.0
+        if len(anchors) > 1 and last_src > anchors[-2][0]:
+            ratio = (last_dst - anchors[-2][1]) / (last_src - anchors[-2][0])
+        dst_dur = last_dst + max(0.0, src_dur - last_src) * ratio
         if args.verbose:
             print(f"[INFO] Dur. dest. : {format_time(dst_dur)} (inferida del último anclaje)")
 

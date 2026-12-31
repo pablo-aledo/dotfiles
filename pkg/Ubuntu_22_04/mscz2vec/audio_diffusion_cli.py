@@ -368,6 +368,12 @@ def _image_to_noise(pipe, image, steps: int = 50):
     return noise
 
 
+def _audio_to_image(pipe, path, slice_idx: int = 0):
+    """Espectrograma del audio dado (sin pasar por la difusión)."""
+    pipe.mel.load_audio(path)
+    return pipe.mel.audio_slice_to_image(slice_idx)
+
+
 def _slerp(x0, x1, alpha: float):
     """Interpolación esférica (slerp) entre dos tensores de ruido."""
     import torch
@@ -482,7 +488,7 @@ def cmd_variate(args):
     print(f'[variate] Pasos    : {steps}  eta={args.eta}')
 
     # start_step: cuántos pasos saltar desde el final (strength fracción del total)
-    start_step = int(args.strength * steps)
+    start_step = int((1 - args.strength) * steps)
 
     # Directorio de salida para --count > 1
     if args.count > 1:
@@ -538,14 +544,12 @@ def cmd_interpolate(args):
 
     # ── Encode de ambos audios (requiere DDIM) ────────────────────────────
     print('[interpolate] Encodando A ...')
-    images_a, _ = pipe(audio_file=args.input_a, start_step=0,
-                        steps=steps, return_dict=False)
-    noise_a = _image_to_noise(pipe, images_a[0], steps=steps)
+    image_a = _audio_to_image(pipe, args.input_a)
+    noise_a = _image_to_noise(pipe, image_a, steps=steps)
 
     print('[interpolate] Encodando B ...')
-    images_b, _ = pipe(audio_file=args.input_b, start_step=0,
-                        steps=steps, return_dict=False)
-    noise_b = _image_to_noise(pipe, images_b[0], steps=steps)
+    image_b = _audio_to_image(pipe, args.input_b)
+    noise_b = _image_to_noise(pipe, image_b, steps=steps)
 
     # ── Generar puntos de interpolación ──────────────────────────────────
     if args.alpha is not None:
@@ -659,17 +663,12 @@ def cmd_encode(args):
 
     # Generar la imagen de espectrograma del audio de entrada
     print('[encode] Convirtiendo audio → espectrograma ...')
-    images, (sample_rate, _) = pipe(
-        audio_file=args.input,
-        slice=args.slice,
-        start_step=0,
-        steps=steps,
-        return_dict=False,
-    )
+    image = _audio_to_image(pipe, args.input, args.slice)
+    sample_rate = pipe.mel.get_sample_rate()
 
     # Invertir DDIM: imagen → ruido latente
     print('[encode] Invirtiendo DDIM (imagen → ruido) ...')
-    noise = _image_to_noise(pipe, images[0], steps=steps)
+    noise = _image_to_noise(pipe, image, steps=steps)
 
     out_path = args.output or (Path(args.input).stem + '.latent.json')
     payload = {

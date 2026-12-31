@@ -313,7 +313,7 @@ def estimate_bars(midi_file: "mido.MidiFile") -> int:
         for msg in track:
             tick += msg.time
             if msg.type == 'time_signature':
-                beats_per_bar = msg.numerator
+                beats_per_bar = msg.numerator * 4 / msg.denominator
         total_ticks = max(total_ticks, tick)
 
     total_beats = total_ticks / tpb
@@ -463,14 +463,14 @@ def split_midi(path: str, sections_bars: List[int]) -> List["mido.MidiFile"]:
     tpb = mid.ticks_per_beat
     beats_per_bar = 4
 
-    # Detectar compás
+    # Detectar compás (en negras: 6/8 -> 3)
     for track in mid.tracks:
         for msg in track:
             if msg.type == 'time_signature':
-                beats_per_bar = msg.numerator
+                beats_per_bar = msg.numerator * 4 / msg.denominator
                 break
 
-    ticks_per_bar = tpb * beats_per_bar
+    ticks_per_bar = int(tpb * beats_per_bar)
     boundaries = []
     acc = 0
     for bars in sections_bars:
@@ -481,32 +481,32 @@ def split_midi(path: str, sections_bars: List[int]) -> List["mido.MidiFile"]:
     for (start_tick, end_tick) in boundaries:
         new_mid = mido.MidiFile(ticks_per_beat=tpb)
         for track in mid.tracks:
-            new_track = mido.MidiTrack()
-            current_tick = 0
-            pending = []
+            events, open_ = [], {}      # (tick, orden, msg); notas abiertas en la sección
+            tick = 0
             for msg in track:
-                current_tick += msg.time
-                if start_tick <= current_tick < end_tick:
-                    # Ajustar tiempo relativo al inicio de la sección
-                    adjusted_time = current_tick - start_tick
-                    pending.append(msg.copy(time=0))
-                    if len(pending) == 1:
-                        pending[0] = msg.copy(time=int(adjusted_time))
-                    else:
-                        prev_abs = start_tick + sum(m.time for m in pending[:-1])
-                        pending[-1] = msg.copy(time=int(current_tick - start_tick - sum(m.time for m in pending[:-1])))
-            # Reconstruir track con tiempos delta correctos
-            abs_tick = 0
-            prev_abs = start_tick
-            new_track2 = mido.MidiTrack()
-            current_tick2 = 0
-            for msg in track:
-                current_tick2 += msg.time
-                if start_tick <= current_tick2 < end_tick:
-                    delta = current_tick2 - max(prev_abs, start_tick)
-                    new_track2.append(msg.copy(time=int(delta)))
-                    prev_abs = current_tick2
-            new_mid.tracks.append(new_track2)
+                tick += msg.time
+                inside = start_tick <= tick < end_tick
+                if msg.type == 'note_on' and msg.velocity > 0:
+                    if inside:
+                        open_.setdefault((msg.channel, msg.note), []).append(msg)
+                        events.append((tick, 1, msg))
+                elif msg.type in ('note_off', 'note_on'):
+                    # el off de una nota de la sección se incluye aunque caiga en la barra
+                    q = open_.get((msg.channel, msg.note))
+                    if q:
+                        q.pop(0)
+                        events.append((min(tick, end_tick), 0, msg))
+                elif inside and msg.type != 'end_of_track':
+                    events.append((tick, 1, msg))
+            for q in open_.values():
+                for m in q:
+                    events.append((end_tick, 0, mido.Message('note_off', channel=m.channel, note=m.note)))
+            events.sort(key=lambda e: (e[0], e[1]))
+            new_track, prev = mido.MidiTrack(), start_tick
+            for t, _, m in events:
+                new_track.append(m.copy(time=int(t - prev)))
+                prev = t
+            new_mid.tracks.append(new_track)
         result.append(new_mid)
 
     return result

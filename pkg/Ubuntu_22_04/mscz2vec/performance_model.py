@@ -94,7 +94,7 @@ def targets(pairs):
     A = np.vstack([s_on, np.ones_like(s_on)]).T; (sl, ic), *_ = np.linalg.lstsq(A, p_on, rcond=None)
     dt = (p_on - ic) / sl - s_on
     vel = np.array([b.vel for _, b in pairs], float); vel -= vel.mean()
-    dr = np.log(np.array([max(b.dur, 1e-3) / max(a.dur, 1e-3) for a, b in pairs]))
+    dr = np.log(np.array([max(b.dur, 1e-3) / max(sl * a.dur, 1e-3) for a, b in pairs]))
     return dict(vel=vel, dt=np.clip(dt, -MAXSHIFT, MAXSHIFT), dr=np.clip(dr, -1.0, 0.7))
 
 def read_pairs(path):

@@ -168,7 +168,7 @@ def solve_line(cf, fixed, tonic, mode, species, side, prior=None, penalty=None, 
         layer = new; back.append(layer)
     best, bk = INF, None
     for (a, b), (cst, _) in layer.items():
-        if M >= 2 and not (abs(b - last_cf) in (0, 12)): continue
+        if M >= 2 and not end_ok(b): continue
         tot = cst + pen.get((M - 1, b), 0.0)
         if tot < best: best, bk = tot, (a, b)
     if bk is None: return None

@@ -320,6 +320,25 @@ def select_tracks(mid: MidiFile, track_indices: list) -> MidiFile:
     out = MidiFile(ticks_per_beat=mid.ticks_per_beat)
     for i in track_indices:
         out.tracks.append(mid.tracks[i])
+
+    # Tempo/compás/armadura son globales: se conservan aunque vivan en una
+    # pista no seleccionada (la pista conductora del formato 1).
+    glob = []
+    for i, track in enumerate(mid.tracks):
+        if i in track_indices:
+            continue
+        abs_tick = 0
+        for msg in track:
+            abs_tick += msg.time
+            if msg.is_meta and msg.type in ('set_tempo', 'time_signature',
+                                            'key_signature'):
+                glob.append((abs_tick, msg))
+    if glob:
+        meta, prev = MidiTrack(), 0
+        for tick, msg in sorted(glob, key=lambda e: e[0]):
+            meta.append(msg.copy(time=tick - prev))
+            prev = tick
+        out.tracks.insert(0, meta)
     return out
 
 
@@ -484,12 +503,50 @@ def select_bars(mid: MidiFile, bar_numbers: list):
                 f"compás {n} fuera de rango (se detectaron {len(bars)} "
                 f"compases; usa --list-bars para verlos)")
         b_start, b_end = bars[n - 1]
+        start = len(output)
+        state = {}      # último valor vigente antes del compás
+        sounding = {}   # (canal, nota) -> notas abiertas dentro del tramo
+        orphan = {}     # abiertas antes del tramo: su note_off se descarta
         for tick, msg in events_full:
-            if b_start <= tick < b_end:
+            is_on = msg.type == 'note_on' and msg.velocity > 0
+            is_off = msg.type == 'note_off' or (msg.type == 'note_on'
+                                                and msg.velocity == 0)
+            key = (msg.channel, msg.note) if is_on or is_off else None
+            if tick < b_start:
+                if is_on:
+                    orphan[key] = orphan.get(key, 0) + 1
+                elif is_off:
+                    orphan[key] = max(0, orphan.get(key, 0) - 1)
+                elif msg.type in ('set_tempo', 'time_signature', 'key_signature'):
+                    state[msg.type] = msg
+                elif msg.type in ('program_change', 'pitchwheel'):
+                    state[(msg.type, msg.channel)] = msg
+                elif msg.type == 'control_change':
+                    state[(msg.type, msg.channel, msg.control)] = msg
+            elif is_off:
+                if orphan.get(key):
+                    orphan[key] -= 1
+                elif tick <= b_end and sounding.get(key):
+                    sounding[key] -= 1
+                    output.append((cursor + (tick - b_start), msg))
+            elif tick < b_end:
+                if is_on:
+                    sounding[key] = sounding.get(key, 0) + 1
                 output.append((cursor + (tick - b_start), msg))
+            elif (tick == b_end and msg.type == 'control_change'
+                  and msg.control == 64 and msg.value < 64):
+                output.append((cursor + (tick - b_start), msg))
+        for (ch, note), count in sounding.items():   # notas que cruzan la barra
+            for _ in range(count):
+                output.append((cursor + (b_end - b_start),
+                               mido.Message('note_off', channel=ch, note=note)))
+        # delante del tramo: un cambio en la propia barra debe ganar al anterior
+        output[start:start] = [(cursor, m) for m in state.values()]
         cursor += (b_end - b_start)
 
-    output.sort(key=lambda x: (x[0], 0 if x[1].is_meta else 1))
+    output.sort(key=lambda x: (x[0], 0 if x[1].is_meta else
+                               1 if x[1].type == 'note_off' or
+                               (x[1].type == 'note_on' and x[1].velocity == 0) else 2))
     return output, cursor
 
 
@@ -565,6 +622,16 @@ def build_concat(stems: list, target_tpb: int, gap_beats: float,
             events   = flatten_events(scaled)
             duration = get_midi_duration_ticks(scaled)
             name     = base_name
+
+        # cada segmento sin tempo/compás en tick 0 usa los de defecto MIDI,
+        # no los heredados del segmento anterior
+        have = {msg.type for tick, msg in events if tick == 0}
+        if 'time_signature' not in have:
+            all_events.append((offset, MetaMessage('time_signature', numerator=4,
+                                                   denominator=4, time=0)))
+        if 'set_tempo' not in have:
+            all_events.append((offset, MetaMessage('set_tempo',
+                                                   tempo=DEFAULT_TEMPO, time=0)))
 
         for tick, msg in events:
             all_events.append((tick + offset, msg))

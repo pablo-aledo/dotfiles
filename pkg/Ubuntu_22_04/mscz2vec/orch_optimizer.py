@@ -138,11 +138,17 @@ def orchestrate(notes, bar_beats, timbre, slice_beats=2.0, beam=30, continuity=0
         t0, t1 = s * slice_beats, (s + 1) * slice_beats
         ns = [n for n in notes if t0 - 1e-9 <= n.on < t1 - 1e-9]
         if not ns: continue
-        ns.sort(key=lambda n: n.pitch)
-        if len(ns) > 4:
-            keep = [ns[0], ns[-1]] + sorted(ns[1:-1], key=lambda n: -n.vel)[:2]; ns = sorted(keep, key=lambda n: n.pitch)
-        pit = sorted({n.pitch for n in ns}); bar = t0 / bar_beats
-        slices.append((t0, ns, pit, target_at(timbre, bar)))
+        groups = [ns]
+        if len(ns) > 4:                    # el límite de 4 es por ataque simultáneo, no por rebanada
+            by_on = {}
+            for n in ns: by_on.setdefault(round(n.on, 6), []).append(n)
+            groups = [by_on[k] for k in sorted(by_on)]
+        for g in groups:
+            g.sort(key=lambda n: n.pitch)
+            if len(g) > 4:
+                keep = [g[0], g[-1]] + sorted(g[1:-1], key=lambda n: -n.vel)[:2]; g = sorted(keep, key=lambda n: n.pitch)
+            pit = sorted({n.pitch for n in g}); bar = t0 / bar_beats
+            slices.append((t0, g, pit, target_at(timbre, bar)))
     dp = []; probs = []
     for (t0, ns, pit, tgt) in slices:
         pr = slice_problem(pit, tgt, layers)

@@ -323,6 +323,7 @@ def cmd_loop(a) -> int:
     for i in range(a.n):
         seed = a.seed_start + i
         cdir = os.path.join(work, f"cand_{i:03d}_seed{seed}")
+        shutil.rmtree(cdir, ignore_errors=True)   # sin MIDIs de ejecuciones anteriores
         os.makedirs(cdir, exist_ok=True)
         out = os.path.join(cdir, "out.mid")
         cmd = _render_cmd(a.cmd, seed, out, i)

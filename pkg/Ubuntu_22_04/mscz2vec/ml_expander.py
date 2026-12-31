@@ -437,9 +437,22 @@ def beats_to_ticks(beats: float, tpb: int) -> int:
 #  (reutilizado de piano_expander.py)
 # ══════════════════════════════════════════════════════════════════════════════
 
+_BAR_TS = [4, 4]     # compás del MIDI de entrada
+
+
+def _set_bar_from(mid):
+    ts = next((m for t in mid.tracks for m in t if m.type == 'time_signature'), None)
+    _BAR_TS[:] = [ts.numerator, ts.denominator] if ts else [4, 4]
+
+
+def _bar_ticks(tpb):
+    return tpb * 4 * _BAR_TS[0] // _BAR_TS[1]
+
+
 def load_midi(path: str):
     """Carga un MIDI y devuelve (MidiFile, tpb, tempo)."""
     mid  = MidiFile(path)
+    _set_bar_from(mid)
     tpb  = mid.ticks_per_beat
     tempo = 500000
     for track in mid.tracks:
@@ -711,7 +724,7 @@ def segment_sections(notes: List[dict], tpb: int, sensitivity: float = 0.5) -> L
     """
     if not notes:
         return []
-    bar         = tpb * 4
+    bar         = _bar_ticks(tpb)
     max_tick    = max(n['tick'] + n['duration'] for n in notes)
     n_bars      = max(int(math.ceil(max_tick / bar)), 1)
     bd          = np.zeros(n_bars)
@@ -1983,7 +1996,7 @@ def _fig_bass_root(ts: int, te: int, tpb: int,
     Bajo raíz: ataca en tiempos 1 y 3. Más activo en tensión alta.
     Adaptado de gen_bass_root (piano_expander.py).
     """
-    bar  = tpb * 4
+    bar  = _bar_ticks(tpb)
     lo, hi = RANGES.get(instr_name, (28, 62))
     notes  = []
     root_pc = chord_pcs[0] if chord_pcs else 0
@@ -2020,7 +2033,7 @@ def _fig_bass_melodic(ts: int, te: int, tpb: int,
     lo, hi = RANGES.get(instr_name, (36, 76))
     notes  = []
     # Usar la nota más grave de cada compás como referencia de bajo
-    bar    = tpb * 4
+    bar    = _bar_ticks(tpb)
     cur    = ts
     prev_p = None
     while cur < te:
@@ -2110,11 +2123,11 @@ def _fig_harmony(ts: int, te: int, tpb: int,
                 t += tresillo
         else:  # E
             # Redondas
-            dur = tpb * 4
+            dur = _bar_ticks(tpb)
             notes.append({'tick': t, 'pitch': p,
                           'velocity': max(vel_base - 20, 18),
                           'duration': min(dur, te - t - 10), 'channel': 0})
-            t += tpb * 4
+            t += _bar_ticks(tpb)
     return notes
 
 
@@ -2137,7 +2150,7 @@ def _fig_pad(ts: int, te: int, tpb: int,
         p = fit_range(p, lo, hi) or lo
 
     vel = int(clamp(mean_vel * 0.90 * tension, 20, 95))
-    bar = tpb * 4
+    bar = _bar_ticks(tpb)
     t   = ts
     while t < te:
         block_end = min(t + bar * 4, te)
@@ -2482,7 +2495,7 @@ def build_midi(instr_notes: Dict, instr_cc: Dict, instruments: List[str],
     mid = MidiFile(type=1, ticks_per_beat=tpb)
     t0  = MidiTrack()
     t0.append(MetaMessage('set_tempo', tempo=tempo, time=0))
-    t0.append(MetaMessage('time_signature', numerator=4, denominator=4,
+    t0.append(MetaMessage('time_signature', numerator=_BAR_TS[0], denominator=_BAR_TS[1],
                            clocks_per_click=24, notated_32nd_notes_per_beat=8, time=0))
     mid.tracks.append(t0)
 

@@ -386,12 +386,22 @@ def analyze(text):
     if meters:
         F["meter"] = [k for k, _ in sorted(meters.items(), key=lambda kv: -kv[1])][:2]
 
+    # negación («sin X», «no usar X», «evitar X», «ni X») justo antes de un término
+    def negado(pos):
+        return bool(re.search(r"\b(?:sin|no|ni|evitar|evita|without)\b"
+                              r"(?:\s+(?:hay|usar|incluir|lleva|la|el|los|las|de|del))*\s+$",
+                              text[max(0, pos - 40):pos], re.I))
+    veto = []
+
     # instrumentos
     cnt, first = {}, {}
     for m in re.finditer(r"[\wáéíóúñü\-]+", text, re.I):
         w = m.group(0).lower()
         if w in INSTR and w not in _AMBIG:
             c = INSTR[w]
+            if negado(m.start()):
+                veto.append(c)
+                continue
             cnt[c] = cnt.get(c, 0) + 1
             first.setdefault(c, m.start())
             ev("instruments", m.start())
@@ -420,6 +430,8 @@ def analyze(text):
     diat = re.search(r"diat[oó]nic|pentat[oó]nic|modal\b", text, re.I)
     if chrom and diat:
         F["chromatic"] = "mid"; ev("chromatic", chrom.start())
+    elif chrom and negado(chrom.start()):
+        F["chromatic"] = "low"; ev("chromatic", chrom.start())
     elif chrom:
         F["chromatic"] = "high"; ev("chromatic", chrom.start())
     elif diat:
@@ -437,7 +449,8 @@ def analyze(text):
         F["accumulation"] = "yes"; ev("accumulation", m.start())
 
     # percusión
-    m = re.search(r"timbal|percusi[oó]n|bombo|platillo|tam-tam|timpani|percussion", text, re.I)
+    m = next((x for x in re.finditer(r"timbal|percusi[oó]n|bombo|platillo|tam-tam|timpani|percussion",
+                                     text, re.I) if not negado(x.start())), None)
     if m:
         F["percussion"] = "yes"; ev("percussion", m.start())
 
@@ -446,6 +459,9 @@ def analyze(text):
                   r"\bno\s+drums\b|\bwithout\s+drums\b", text, re.I)
     if m:
         F["avoid"] = ["drums"]; ev("avoid", m.start())
+    veto = [c for c in dict.fromkeys(veto) if c not in cnt]
+    if veto:
+        F["avoid"] = list(dict.fromkeys(F.get("avoid", []) + veto))
     return F, E
 
 

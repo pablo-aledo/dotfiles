@@ -238,6 +238,7 @@ def _compressor_mono(audio: np.ndarray, sr: int, threshold_db: float, ratio: flo
     attack_coef = np.exp(-1.0 / (sr * attack_ms / 1000))
     release_coef = np.exp(-1.0 / (sr * release_ms / 1000))
     smoothed = np.zeros_like(env_db)
+    smoothed[:1] = env_db[:1]   # arranca en el nivel de la señal, no en 0 dBFS
     for i in range(1, len(env_db)):
         coef = attack_coef if env_db[i] > smoothed[i - 1] else release_coef
         smoothed[i] = coef * smoothed[i - 1] + (1 - coef) * env_db[i]
@@ -269,7 +270,7 @@ def reverb(audio: np.ndarray, sr: int, size: float, decay: float, mix: float,
     noise = rng.standard_normal(ir_len)
     envelope = np.exp(-decay * np.linspace(0, size, ir_len))
     ir = noise * envelope
-    ir /= np.max(np.abs(ir)) + 1e-8
+    ir /= np.sqrt(np.sum(ir ** 2)) + 1e-8   # energía unidad: wet al nivel de dry
 
     def _mono(x):
         wet = signal.fftconvolve(x, ir)[: len(x)]
@@ -308,7 +309,8 @@ def delay(audio: np.ndarray, sr: int, delay_ms: float, feedback: float, mix: flo
     filtro. `feedback` debe mantenerse < 1 para estabilidad (ver manifest)."""
     signal = _import_scipy_signal()
     delay_samples = max(1, int(sr * delay_ms / 1000))
-    b = np.array([1.0])
+    b = np.zeros(delay_samples + 1)
+    b[-1] = 1.0   # wet = solo los ecos; la señal seca entra por (1 - mix)
     a = np.zeros(delay_samples + 1)
     a[0] = 1.0
     a[-1] = -feedback
@@ -381,6 +383,7 @@ def _noise_gate_mono(audio: np.ndarray, sr: int, threshold_db: float, attack_ms:
     attack_coef = np.exp(-1.0 / (sr * attack_ms / 1000))
     release_coef = np.exp(-1.0 / (sr * release_ms / 1000))
     smoothed = np.zeros_like(env_db)
+    smoothed[:1] = env_db[:1]   # arranca en el nivel de la señal, no en 0 dBFS
     for i in range(1, len(env_db)):
         coef = attack_coef if env_db[i] > smoothed[i - 1] else release_coef
         smoothed[i] = coef * smoothed[i - 1] + (1 - coef) * env_db[i]
@@ -424,6 +427,7 @@ def de_esser(audio: np.ndarray, sr: int, freq_hz: float, threshold_db: float,
         eps = 1e-8
         env_db = 20 * np.log10(np.abs(band) + eps)
         smoothed = np.zeros_like(env_db)
+        smoothed[:1] = env_db[:1]
         for i in range(1, len(env_db)):
             coef = attack_coef if env_db[i] > smoothed[i - 1] else release_coef
             smoothed[i] = coef * smoothed[i - 1] + (1 - coef) * env_db[i]

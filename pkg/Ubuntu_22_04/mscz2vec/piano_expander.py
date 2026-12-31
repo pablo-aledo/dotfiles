@@ -314,11 +314,21 @@ def make_note(pitch,tick,duration,velocity,instr_name):
 #  LECTURA Y ANÁLISIS
 # ══════════════════════════════════════════════════════════════════════════════
 
+_TEMPO_MAP=[]      # (tick, tempo) de la entrada
+
 def load_midi(path):
     mid=MidiFile(path); tpb=mid.ticks_per_beat; tempo=500000
     for track in mid.tracks:
         for msg in track:
             if msg.type=='set_tempo': tempo=msg.tempo; break
+    # mapa de tempo completo, para la pista conductora
+    changes=[]
+    for track in mid.tracks:
+        t=0
+        for msg in track:
+            t+=msg.time
+            if msg.type=='set_tempo': changes.append((t,msg.tempo))
+    _TEMPO_MAP[:]=sorted(changes,key=lambda c:c[0])
     return mid,tpb,tempo
 
 def extract_notes(mid):
@@ -338,7 +348,11 @@ def extract_notes(mid):
                     if dur>0:
                         notes.append({'tick':t0,'pitch':msg.note,
                                       'velocity':vel,'duration':dur,'channel':msg.channel})
-        if notes: result[name]=notes
+        if notes:
+            base, k = name, 2
+            while name in result:   # dos pistas con el mismo nombre no se pisan
+                name, k = f"{base} {k}", k + 1
+            result[name]=notes
     return result
 
 def split_hands(notes,split,tpb):
@@ -941,6 +955,8 @@ def conductor_track(meta, tempo=None):
     """Pista de conductor con tempo + los compases/armaduras recibidos."""
     trk = MidiTrack()
     events = [(0, MetaMessage('set_tempo', tempo=int(tempo)))] if tempo else []
+    if tempo and _TEMPO_MAP:
+        events += [(t, MetaMessage('set_tempo', tempo=us)) for t, us in _TEMPO_MAP]
     events += list(meta)
     events.sort(key=lambda e: e[0])
     prev = 0

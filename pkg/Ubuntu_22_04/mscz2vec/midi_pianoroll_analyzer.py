@@ -169,12 +169,18 @@ def tick_to_seconds(tick: int, tempo_map: List[Tuple[int, int]], tpb: int) -> fl
     t_sec += (tick - prev_tick) / tpb * prev_tempo / 1e6
     return t_sec
 
+def _quarters(num, den):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = num * 4 / den
+    return int(q) if q == int(q) else q
+
+
 def beats_per_bar(mid) -> float:
     """Returns beats per bar from first time signature, default 4."""
     for track in mid.tracks:
         for msg in track:
             if msg.type == 'time_signature':
-                return msg.numerator
+                return _quarters(msg.numerator, msg.denominator)
     return 4.0
 
 def extract_tracks(mid) -> List[Dict]:

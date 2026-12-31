@@ -215,20 +215,41 @@ def load_midi_notes(path, channel=None):
                   "o usa --notes para introducir las notas a mano.")
     mid = mido.MidiFile(path)
     notes = []
+    # El mapa de tempo es global (en formato 1 vive en la pista 0)
+    changes = [(0, 500000)]   # 120 BPM por defecto
     for track in mid.tracks:
-        t = 0.0
-        tempo = 500000  # 120 BPM por defecto
+        tick = 0
+        for msg in track:
+            tick += msg.time
+            if msg.type == 'set_tempo':
+                changes.append((tick, msg.tempo))
+    changes.sort(key=lambda c: c[0])
+
+    def seconds(tick):
+        total, last, tempo = 0.0, 0, 500000
+        for at, new in changes:
+            if at >= tick:
+                break
+            total += mido.tick2second(at - last, mid.ticks_per_beat, tempo)
+            last, tempo = at, new
+        return total + mido.tick2second(tick - last, mid.ticks_per_beat, tempo)
+
+    for track in mid.tracks:
+        tick = 0
         active = {}
         for msg in track:
-            t += mido.tick2second(msg.time, mid.ticks_per_beat, tempo)
-            if msg.type == 'set_tempo':
-                tempo = msg.tempo
-            elif msg.type == 'note_on' and msg.velocity > 0:
-                if channel is None or getattr(msg, 'channel', channel) == channel:
-                    active[msg.note] = (t, msg.velocity)
-            elif msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0):
-                if msg.note in active:
-                    start, vel = active.pop(msg.note)
+            tick += msg.time
+            t = seconds(tick)
+            if msg.type not in ('note_on', 'note_off'):
+                continue
+            if channel is not None and msg.channel != channel:
+                continue
+            key = (msg.channel, msg.note)
+            if msg.type == 'note_on' and msg.velocity > 0:
+                active.setdefault(key, []).append((t, msg.velocity))
+            else:
+                if active.get(key):
+                    start, vel = active[key].pop(0)
                     notes.append(dict(note=msg.note, start=start,
                                        dur=max(t - start, 0.03), vel=vel))
     notes.sort(key=lambda n: n['start'])
@@ -363,9 +384,10 @@ def resample_linear(data, ratio, target_len=None):
     if n_src < 2:
         return np.zeros(n_dst)
     x_old = np.arange(n_src)
-    x_new = np.linspace(0, n_src - 1, n_dst) * ratio
-    x_new = np.clip(x_new, 0, n_src - 1)
-    return np.interp(x_new, x_old, data)
+    # la lectura avanza siempre 'ratio' muestras: la duración pedida no altera
+    # la afinación; pasado el final de la muestra, silencio
+    x_new = np.arange(n_dst) * ratio
+    return np.interp(x_new, x_old, data, right=0.0)
 
 
 def make_demo_bank(outdir, sr=SR_DEFAULT):
@@ -377,7 +399,7 @@ def make_demo_bank(outdir, sr=SR_DEFAULT):
     regions = []
     for i, root in enumerate(roots):
         for layer, (lovel, hivel, brightness) in enumerate([(0, 63, 0.25), (64, 127, 0.6)]):
-            audio = waveguide_pluck_voice(root, 1.6, (lovel + hivel) // 2, brightness=brightness)
+            audio = waveguide_pluck_voice(root, 1.6, (lovel + hivel) // 2, brightness=brightness, sr=sr)
             fname = f"demo_{root}_{layer}.wav"
             write_wav(os.path.join(outdir, fname), audio.astype(np.float32), sr)
             lokey = 24 if i == 0 else (roots[i - 1] + root) // 2 + 1
@@ -413,7 +435,7 @@ def cmd_sample(args):
             cache[path] = load_wav_mono(path)
         data, _sr = cache[path]
         root = region.get('root', 60)
-        ratio = midi_to_freq(note) / midi_to_freq(root)
+        ratio = midi_to_freq(note) / midi_to_freq(root) * _sr / args.sr
         release = region.get('release', 0.4)
         n_needed = int((dur + release) * args.sr)
         shifted = resample_linear(data, ratio, target_len=n_needed)
@@ -651,9 +673,9 @@ def granulate(source, duration, density, grain_dur, pos_spread, pitch_spread, sr
         if onset < 0 or onset >= n_out:
             continue
         max_pos = src_len - grain_n
-        center = random.uniform(0, 1) * max_pos
         half_width = pos_spread * max_pos / 2
-        pos = int(np.clip(center, 0, max_pos))
+        center = max_pos / 2
+        pos = int(np.clip(center + random.uniform(-half_width, half_width), 0, max_pos))
         pitch_ratio = 1 + random.uniform(-pitch_spread, pitch_spread)
         read_idx = pos + np.arange(grain_n) * pitch_ratio
         read_idx = np.clip(read_idx, 0, src_len - 1).astype(int)

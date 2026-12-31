@@ -377,6 +377,7 @@ def _word_to_syllable_list(word):
     # de la silaba siguiente): oclusiva/labio-dental + r/l
     UNSPLITTABLE_CLUSTERS = {
         "pr", "pl", "br", "bl", "tr", "dr", "cr", "cl", "gr", "gl", "fr", "fl",
+        "ch", "ll", "rr",
     }
 
     # asignar cada grupo de consonantes entre dos nucleos: si son 0 o 1
@@ -453,7 +454,7 @@ def parse_default_len(l_field):
     return 1.0 / 8.0
 
 
-def count_notes_in_bar(bar_text):
+def count_notes_in_bar(bar_text, state=None):
     """Cuenta las SÍLABAS cantables de un compás ABC (texto entre barras):
     notas y acordes (1 por acorde); no cuenta silencios, notas de adorno {..},
     anotaciones ni la 2ª nota de una ligadura (C-C)."""
@@ -466,7 +467,8 @@ def count_notes_in_bar(bar_text):
     count = 0
     pos = 0
     n = len(cleaned)
-    tied = False          # la nota anterior estaba ligada a la siguiente
+    # la nota anterior estaba ligada a la siguiente (state la lleva entre compases)
+    tied = bool(state and state.get("tied"))
     while pos < n:
         ch = cleaned[pos]
         if ch in " \t()><.~":
@@ -498,6 +500,8 @@ def count_notes_in_bar(bar_text):
 
         pos += 1
 
+    if state is not None:
+        state["tied"] = tied
     return count
 
 
@@ -532,11 +536,16 @@ def parse_abc_for_writing(path):
     songs = []
     header_lines = []
     melody_lines = []
+    body_fields = []  # campos del cuerpo pendientes de la siguiente linea
     in_song = False
+    ties, voice = {}, ""   # ligadura pendiente por voz
 
     def flush_song():
         if header_lines or melody_lines:
-            songs.append(AbcSong(list(header_lines), list(melody_lines)))
+            song = AbcSong(list(header_lines), list(melody_lines))
+            song.trailing = list(body_fields)
+            songs.append(song)
+        body_fields.clear()
 
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         raw_lines = [l.rstrip("\n") for l in f]
@@ -547,6 +556,7 @@ def parse_abc_for_writing(path):
             header_lines = [line]
             melody_lines = []
             in_song = True
+            ties, voice = {}, ""
             continue
 
         if not in_song:
@@ -554,7 +564,13 @@ def parse_abc_for_writing(path):
             continue
 
         if re.match(r"^[A-Zx]:", line) and not line.strip().startswith("w:"):
-            header_lines.append(line)
+            # tras K: es cuerpo: el campo (V:, K:, M:...) conserva su posicion
+            if any(h.startswith("K:") for h in header_lines):
+                body_fields.append(line)
+                if line.startswith("V:"):
+                    voice = (line[2:].split() or [""])[0]
+            else:
+                header_lines.append(line)
             continue
 
         if line.strip().startswith("w:"):
@@ -566,7 +582,7 @@ def parse_abc_for_writing(path):
 
         # linea de melodia
         unit_len = 1.0 / 8.0
-        for h in header_lines:
+        for h in header_lines + [p for ml in melody_lines for p in ml.pre] + body_fields:
             if re.match(r"^L:", h):
                 unit_len = parse_default_len(h[2:])
 
@@ -578,14 +594,19 @@ def parse_abc_for_writing(path):
         if bar_texts and bar_texts[0].strip() == "":
             bar_texts.pop(0)
 
-        notes_per_bar = [count_notes_in_bar(b) for b in bar_texts]
+        # una ligadura puede cruzar la barra y el salto de línea (por voz)
+        tie = ties.setdefault(voice, {})
+        notes_per_bar = [count_notes_in_bar(b, tie) for b in bar_texts]
         # descartar compases sin notas (p.ej. solo anotaciones)
         # se conservan los compases sin sílabas (silencios) para no desalinear w:
         if not any(n > 0 for n in notes_per_bar):
             continue
         bar_texts2, notes_per_bar2 = bar_texts, notes_per_bar
 
-        melody_lines.append(AbcLine(line, list(bar_texts2), list(notes_per_bar2)))
+        ml = AbcLine(line, list(bar_texts2), list(notes_per_bar2))
+        ml.pre = list(body_fields)
+        body_fields.clear()
+        melody_lines.append(ml)
 
     flush_song()
     return songs
@@ -909,9 +930,11 @@ def write_abc_with_lyrics(songs, out_path):
     for song in songs:
         out_lines.extend(song.header_lines)
         for ml in song.melody_lines:
+            out_lines.extend(ml.pre)
             out_lines.append(ml.raw_line)
             w_bars = [syllabify_text_to_w_format(f) for f in ml.fragments]
             out_lines.append("w: " + " | ".join(w_bars))
+        out_lines.extend(song.trailing)
         out_lines.append("")  # separador entre canciones
 
     with open(_ensure_parent(out_path), "w", encoding="utf-8") as f:

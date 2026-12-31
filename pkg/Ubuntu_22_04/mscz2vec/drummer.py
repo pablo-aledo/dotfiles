@@ -1432,7 +1432,15 @@ def generate_fill_v3(tpb: int, bar: int, tension: float,
             fill_style = "sparse"
 
     fn = FILL_CATALOG.get(fill_style, _fill_descending)
-    return fn(tpb, bar, tension)
+    return _fit_fill(fn(tpb, bar, tension), tpb, bar)
+
+
+def _fit_fill(events, tpb, bar):
+    start = bar * _bar_ticks(tpb)
+    shift = start + _bar_ticks(tpb) - tpb * 4 - bar * tpb * 4
+    for e in events:
+        e.time_ticks += shift
+    return [e for e in events if e.time_ticks >= start]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1548,6 +1556,18 @@ class DrumEvent:
         return GM_INV.get(self.pitch, f"note_{self.pitch}")
 
 
+_BAR_TS = [4, 4]     # compás del MIDI de entrada
+
+
+def _set_bar_from(mid):
+    ts = next((m for t in mid.tracks for m in t if m.type == 'time_signature'), None)
+    _BAR_TS[:] = [ts.numerator, ts.denominator] if ts else [4, 4]
+
+
+def _bar_ticks(tpb):
+    return tpb * 4 * _BAR_TS[0] // _BAR_TS[1]
+
+
 @dataclass
 class RhythmPattern:
     """
@@ -1578,8 +1598,8 @@ class RhythmPattern:
     def to_events(self, ticks_per_beat: int = 480, start_bar: int = 0) -> list:
         """Convierte el grid a lista de DrumEvent."""
         events = []
-        ticks_per_bar = ticks_per_beat * 4  # asume 4/4
-        ticks_per_step = ticks_per_bar // self.resolution
+        ticks_per_bar = _bar_ticks(ticks_per_beat)
+        ticks_per_step = ticks_per_beat * 4 // self.resolution
 
         for instr, vel_array in self.grid.items():
             pitch = GM.get(instr)
@@ -1590,6 +1610,8 @@ class RhythmPattern:
                     continue
                 bar_offset = step // self.resolution
                 step_in_bar = step % self.resolution
+                if step_in_bar * ticks_per_step >= ticks_per_bar:
+                    continue
                 abs_bar = start_bar + bar_offset
                 t = abs_bar * ticks_per_bar + step_in_bar * ticks_per_step
                 velocity = int(np.clip(vel_float * 127, 1, 127))
@@ -1644,8 +1666,8 @@ def events_to_grid(events: list[tuple], tpb: int,
     Convierte lista de (tick, pitch, vel) a grids por instrumento.
     El grid tiene resolución * bars pasos totales.
     """
-    ticks_per_bar = tpb * 4
-    ticks_per_step = ticks_per_bar // resolution
+    ticks_per_bar = _bar_ticks(tpb)
+    ticks_per_step = tpb * 4 // resolution
     total_steps = resolution * bars
 
     grids = {}
@@ -1654,7 +1676,11 @@ def events_to_grid(events: list[tuple], tpb: int,
         if instr is None:
             continue
         # Posición en el grid global
-        step = round(tick / ticks_per_step) % total_steps
+        bar, rest = divmod(tick, ticks_per_bar)
+        in_bar = round(rest / ticks_per_step)
+        if in_bar * ticks_per_step >= ticks_per_bar:      # redondea al compás siguiente
+            bar, in_bar = bar + 1, 0
+        step = (bar * resolution + min(in_bar, resolution - 1)) % total_steps
         if instr not in grids:
             grids[instr] = [0.0] * total_steps
         # Tomar la velocity máxima si hay colisión
@@ -1818,6 +1844,7 @@ def cmd_learn(args):
     for path in mid_files:
         try:
             mid = mido.MidiFile(str(path))
+            _set_bar_from(mid)
             bpm, tpb = get_tempo_and_tpb(mid)
             perc_events = extract_percussion_track(mid)
 
@@ -1963,6 +1990,7 @@ def cmd_learn(args):
 def cmd_analyze(args):
     """Analiza la percusión de un MIDI y muestra un informe."""
     mid = mido.MidiFile(args.input)
+    _set_bar_from(mid)
     bpm, tpb = get_tempo_and_tpb(mid)
     events = extract_percussion_track(mid)
 
@@ -1970,7 +1998,7 @@ def cmd_analyze(args):
         print(f"[analyze] {args.input}: no contiene pista de percusión (canal 10).")
         return
 
-    total_bars = int(math.ceil(events[-1][0] / (tpb * 4))) + 1
+    total_bars = int(math.ceil(events[-1][0] / _bar_ticks(tpb))) + 1
     grids = events_to_grid(events, tpb, resolution=16, bars=total_bars)
 
     # Combinar en un grid global (primer compás)
@@ -1992,7 +2020,7 @@ def cmd_analyze(args):
     fill_events = [e for e in events if e[1] in fill_pitches]
     n_fills = 0
     if fill_events:
-        tpb4 = tpb * 4  # ticks por compás
+        tpb4 = _bar_ticks(tpb)
         bars_with_toms = set(e[0] // tpb4 for e in fill_events)
         n_fills = len(bars_with_toms)
 
@@ -2004,7 +2032,7 @@ def cmd_analyze(args):
     swing_ratio = 1.0
     if len(hihat_events) >= 4:
         tpb16 = tpb // 4
-        positions = [e[0] % (tpb * 4) for e in hihat_events]
+        positions = [e[0] % _bar_ticks(tpb) for e in hihat_events]
         even_pos = [p for p in positions if (p // tpb16) % 2 == 0]
         odd_pos  = [p for p in positions if (p // tpb16) % 2 == 1]
         swing_ratio = len(odd_pos) / (len(even_pos) + 1e-6)
@@ -2091,7 +2119,7 @@ def detect_polyrhythm_hints(events: list, tpb: int) -> list[str]:
         return hints
 
     avg_interval = np.mean(intervals)
-    tpb4 = tpb * 4  # ticks por compás
+    tpb4 = _bar_ticks(tpb)
 
     # ¿El intervalo medio divide el compás en 3, 5 o 7 partes?
     for n in [3, 5, 7]:
@@ -2118,6 +2146,7 @@ def cmd_add(args):
         return
 
     mid = mido.MidiFile(args.input)
+    _set_bar_from(mid)
     bpm, tpb = get_tempo_and_tpb(mid)
 
     # Parámetros v0.3
@@ -2150,8 +2179,8 @@ def cmd_add(args):
             if abs_tick > max_tick:
                 max_tick = abs_tick
     if max_tick == 0:
-        max_tick = tpb * 4 * 8   # fallback: 8 compases
-    total_bars = int(math.ceil(max_tick / (tpb * 4))) + 1
+        max_tick = _bar_ticks(tpb) * 8   # fallback: 8 compases
+    total_bars = int(math.ceil(max_tick / _bar_ticks(tpb))) + 1
 
     # Cargar fingerprint si existe
     tension_curve = None
@@ -2304,8 +2333,9 @@ def generate_groove_events(pattern: RhythmPattern, tpb: int,
       - section_index: índice de la sección (0=intro, 1=desarrollo, 2+=clímax)
     """
     events = []
-    ticks_per_bar = tpb * 4
-    ticks_per_step = ticks_per_bar // pattern.resolution
+    ticks_per_bar = _bar_ticks(tpb)
+    ticks_per_step = tpb * 4 // pattern.resolution
+    steps_in_bar = -(-ticks_per_bar // ticks_per_step)
 
     # Si se usan capas, separar y evolucionar la subdivisión según la sección
     working_grid = pattern.grid
@@ -2340,7 +2370,8 @@ def generate_groove_events(pattern: RhythmPattern, tpb: int,
             if pitch is None:
                 continue
 
-            for step, vel_f in enumerate(bar_steps):
+            for step in range(steps_in_bar):
+                vel_f = bar_steps[step % len(bar_steps)]
                 if vel_f <= 0.0:
                     continue
 
@@ -2373,6 +2404,10 @@ def generate_groove_events(pattern: RhythmPattern, tpb: int,
         events.extend(fill)
 
     return events
+
+
+def _generate_fill_fit(tpb, bar, tension):
+    return _fit_fill(generate_fill(tpb, bar, tension), tpb, bar)
 
 
 def generate_fill(tpb: int, bar: int, tension: float) -> list[DrumEvent]:
@@ -2462,6 +2497,7 @@ def humanize_events(events: list[DrumEvent], tpb: int,
 def cmd_transform(args):
     """Transforma la percusión existente de un MIDI."""
     mid = mido.MidiFile(args.input)
+    _set_bar_from(mid)
     bpm, tpb = get_tempo_and_tpb(mid)
     events = extract_percussion_track(mid)
 
@@ -2469,7 +2505,7 @@ def cmd_transform(args):
         print(f"[transform] El MIDI no tiene percusión en canal 10.")
         sys.exit(1)
 
-    total_bars = int(math.ceil(events[-1][0] / (tpb * 4))) + 1
+    total_bars = int(math.ceil(events[-1][0] / _bar_ticks(tpb))) + 1
     print(f"[transform] {len(events)} eventos, {total_bars} compases, {bpm:.1f} BPM")
 
     grids = events_to_grid(events, tpb, resolution=16, bars=total_bars)
@@ -2581,7 +2617,7 @@ def cmd_transform(args):
     if curves.get("activity"):
         buildup_bars = ci.build_up_bars(threshold=0.30)
         for bar in buildup_bars:
-            fill_evts = generate_fill(tpb, bar,
+            fill_evts = _generate_fill_fit(tpb, bar,
                                        ci.get("tension", bar))
             new_events.extend(fill_evts)
         if buildup_bars:
@@ -2611,6 +2647,7 @@ def cmd_extract(args):
     desvían significativamente del patrón más frecuente.
     """
     mid = mido.MidiFile(args.input)
+    _set_bar_from(mid)
     bpm, tpb = get_tempo_and_tpb(mid)
     events = extract_percussion_track(mid)
 
@@ -2618,7 +2655,7 @@ def cmd_extract(args):
         print(f"[extract] {args.input}: no tiene canal de percusión.")
         sys.exit(1)
 
-    total_bars = int(math.ceil(events[-1][0] / (tpb * 4))) + 1
+    total_bars = int(math.ceil(events[-1][0] / _bar_ticks(tpb))) + 1
     grids = events_to_grid(events, tpb, resolution=16, bars=total_bars)
 
     print(f"[extract] {total_bars} compases, {bpm:.1f} BPM, "
@@ -2944,6 +2981,7 @@ def cmd_morph(args):
     """
     # ── Cargar los dos MIDIs ──────────────────────────────────────────────
     mid_a = mido.MidiFile(args.input_a)
+    _set_bar_from(mid_a)
     mid_b = mido.MidiFile(args.input_b)
     bpm_a, tpb_a = get_tempo_and_tpb(mid_a)
     bpm_b, tpb_b = get_tempo_and_tpb(mid_b)
@@ -3326,7 +3364,7 @@ def grids_to_events(grids: dict, tpb: int) -> list[DrumEvent]:
     Cada posición del grid corresponde a una subdivisión de 1/16 de compás.
     """
     events = []
-    ticks_per_bar  = tpb * 4
+    ticks_per_bar  = _bar_ticks(tpb)
     ticks_per_step = ticks_per_bar // 16
 
     for instr, arr in grids.items():
@@ -3416,7 +3454,7 @@ def apply_swing_dynamic(events: list[DrumEvent], tpb: int,
     Versión dinámica: el swing ratio cambia compás a compás siguiendo
     la curva 'swing' de CurveInterpolator.
     """
-    ticks_per_bar = tpb * 4
+    ticks_per_bar = _bar_ticks(tpb)
     result = []
 
     # Agrupar eventos por compás para aplicar swing con el ratio correcto
@@ -3464,7 +3502,7 @@ def apply_velocity_dynamic(events: list[DrumEvent],
                             curve_interp: CurveInterpolator,
                             tpb: int) -> list[DrumEvent]:
     """Escala la velocity de cada golpe según la curva 'register'."""
-    ticks_per_bar = tpb * 4
+    ticks_per_bar = _bar_ticks(tpb)
     result = []
     for e in events:
         bar    = e.time_ticks // ticks_per_bar

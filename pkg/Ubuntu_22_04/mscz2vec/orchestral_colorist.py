@@ -194,6 +194,9 @@ def detect_roles(tracks_notes, mid) -> dict:
         poly = total / span
         stats[idx] = (mean_p, poly)
     rest = list(stats)
+    if len(rest) == 1:                       # piano o melodía sola: no es un "bajo"
+        only = rest.pop()
+        roles[only] = "melodia" if max(n.pitch for n in tracks_notes[only]) >= 60 else "bajo"
     if rest:
         bass = min(rest, key=lambda i: stats[i][0])
         roles[bass] = "bajo"
@@ -289,6 +292,12 @@ def colorize_midi(path: str, emotion: str, out_path: Optional[str] = None,
         raise ValueError("el MIDI no contiene notas")
     roles = detect_roles(tracks_notes, mid)
 
+    def _recolored(i):
+        return not (i in keep or roles[i] == "percusion" or roles[i] not in palette)
+
+    # canales ocupados por lo que no se toca; cada pista recoloreada recibe uno propio
+    used = {9} | {n.channel for i, ns in tracks_notes.items() if not _recolored(i) for n in ns}
+
     table = []
     for idx, ns in tracks_notes.items():
         role = roles[idx]
@@ -326,6 +335,16 @@ def colorize_midi(path: str, emotion: str, out_path: Optional[str] = None,
                       "dyn": (vlo, vhi)})
         if not report_only:
             ch = ns[0].channel
+            if ch in used:
+                ch = next((c for c in range(16) if c not in used), ch)
+            used.add(ch)
+            for e in mid.tracks[idx].events:
+                if e.kind in ("note_on", "note_off", "channel"):
+                    e.channel = ch
+                    if e.kind == "channel" and e.data:
+                        e.data = bytes([(e.data[0] & 0xF0) | ch]) + e.data[1:]
+            for n in ns:
+                n.channel = ch
             _set_program(mid.tracks[idx], ch, program)
             _set_name(mid.tracks[idx], new_name)
             _rebuild(mid.tracks[idx], ns)
@@ -403,6 +422,8 @@ def main():
         dyn = f"{row['dyn'][0]}–{row['dyn'][1]}" if "dyn" in row else "—"
         print(f"  [{row['track']}]{'':<4}{row['old']:<22}{row['role']:<14}"
               f"{row['new']:<26}{shift:<5}{dyn}")
+        if row.get("mono_fixed"):
+            print(f"      (instrumento monofónico: {row['mono_fixed']} notas de acordes descartadas o recortadas)")
     if res["output"]:
         print(f"\n  {_c('GRN')}MIDI coloreado: {res['output']}{R}")
     else:

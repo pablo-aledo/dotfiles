@@ -115,6 +115,7 @@ class Piece:
         self.tracks = []
         for idx, tr in enumerate(mid.tracks):
             t, open_, notes, name, chans = 0, defaultdict(list), [], "", set()
+            drums = []
             for m in tr:
                 t += m.time
                 if m.type == "track_name" and not name:
@@ -128,10 +129,15 @@ class Piece:
                     q = open_.get((m.channel, m.note))
                     if q:
                         s, v = q.pop(0)
-                        notes.append((s, max(t, s + 1), m.note, v))
+                        (drums if m.channel == 9 else notes).append(
+                            (s, max(t, s + 1), m.note, v))
+            # pista mixta: fuera la percusión; pista solo de batería: se conserva
+            is_drum = chans == {9}
+            if is_drum:
+                notes = drums
             notes.sort()
             self.tracks.append({"index": idx, "name": name, "notes": notes,
-                                "drum": chans == {9}})
+                                "drum": is_drum})
         self.tpbar = max(1, int(self.tpb * 4 * ts[0] / ts[1]))
         allnotes = [n for t in self.tracks for n in t["notes"]]
         self.end = max((n[1] for n in allnotes), default=0)

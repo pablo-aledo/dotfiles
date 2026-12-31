@@ -528,13 +528,15 @@ class Fragment:
         k = TPB / src_tpb                       # factor de normalización de ticks
         ts_num, ts_den = 4, 4
         max_tick = 0
+        tempo_seen = False
 
         for ti, track in enumerate(mid.tracks):
             t = 0
             pending = {}                        # (ch,note) -> (t_on, vel)
             for msg in track:
                 t += msg.time
-                if msg.type == "set_tempo" and self.tempo_bpm == 120.0:
+                if msg.type == "set_tempo" and not tempo_seen:
+                    tempo_seen = True
                     self.tempo_bpm = round(60_000_000 / msg.tempo, 1)
                 elif msg.type == "time_signature":
                     ts_num, ts_den = msg.numerator, msg.denominator

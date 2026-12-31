@@ -550,6 +550,8 @@ def read_midi_notes(path: str):
                 tempos.append((abs_tick, msg.tempo))
             elif msg.type == "time_signature":
                 time_sig = (msg.numerator, msg.denominator)
+            elif getattr(msg, "channel", None) == 9:
+                continue                      # percusión: fuera del análisis armónico
             elif msg.type == "note_on" and msg.velocity > 0:
                 active.setdefault(msg.note, []).append(abs_tick)
             elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):

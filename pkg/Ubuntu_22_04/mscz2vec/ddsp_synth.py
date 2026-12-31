@@ -815,14 +815,14 @@ def prepare_example(audio, sample_rate, segment_samples, frame_size, hop, n_mels
 
 
 def chunk_audio(audio, segment_samples):
-    n_full = len(audio) // segment_samples
     chunks = []
-    for i in range(max(n_full, 0)):
-        chunks.append(audio[i * segment_samples : (i + 1) * segment_samples])
-    if not chunks and len(audio) > 0:
-        pad = np.zeros(segment_samples, dtype=np.float32)
-        pad[: len(audio)] = audio
-        chunks.append(pad)
+    for start in range(0, len(audio), segment_samples):
+        chunk = audio[start : start + segment_samples]
+        if len(chunk) < segment_samples:  # ultimo trozo parcial: rellenar con ceros
+            pad = np.zeros(segment_samples, dtype=np.float32)
+            pad[: len(chunk)] = chunk
+            chunk = pad
+        chunks.append(chunk)
     return chunks
 
 

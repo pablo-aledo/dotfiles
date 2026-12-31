@@ -292,7 +292,7 @@ def extract_notes_from_midi(midi_path: str) -> list[tuple]:
                 tick += msg.time
                 if msg.type == 'note_on' and msg.velocity > 0:
                     active[msg.note] = (tick, msg.velocity)
-                elif msg.type in ('note_off', 'note_on') and msg.velocity == 0:
+                elif (msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0)):
                     if msg.note in active:
                         onset, vel = active.pop(msg.note)
                         notes.append((msg.note, vel, onset, tick - onset))

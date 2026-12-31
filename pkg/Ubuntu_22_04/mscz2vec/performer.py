@@ -207,8 +207,10 @@ def build_warp(phrases: List[Phrase], total_ticks: int, tpb: int,
             f[b] *= 1 - 0.020 * intensity
         # ritardando en el cierre (último 15 %)
         r0 = int(b0 + length * 0.85)
-        for k, b in enumerate(range(r0, min(int(b1) + 1, n_beats))):
-            f[b] *= 1 + (0.030 + 0.040 * k) * intensity
+        tail = range(r0, min(int(b1) + 1, n_beats))
+        norm = min(1.0, 3.0 / max(1, len(tail) - 1))   # rit máximo fijo, sin importar la longitud
+        for k, b in enumerate(tail):
+            f[b] *= 1 + (0.030 + 0.040 * k * norm) * intensity
         # agógica: el pico melódico se alarga
         pk = ph.notes[ph.peak_idx]
         f[min(int(pk.start / tpb), n_beats - 1)] *= 1 + 0.045 * intensity
@@ -365,6 +367,11 @@ def perform_midi(path: str, out_path: Optional[str] = None,
     for idx, trk in enumerate(mid.tracks):
         notes = tracks_notes.get(idx)
         if not notes:
+            # pista sin notas (conductor): tempo/compás/marcadores también se deforman
+            for e in trk.events:
+                if e.abs > 0:
+                    e.abs = warp(e.abs)
+            _rebuild(trk, [], [])
             continue
         inst = detect_instrument(trk)
         fam = INSTRUMENT_DB[inst]["family"]
@@ -422,6 +429,7 @@ def perform_midi(path: str, out_path: Optional[str] = None,
                         extra.append(_cc(t, ch, 11, swell))
                         extra.append(_cc(t, ch, 1, vib))
                     extra.append(_cc(n.end, ch, 1, 0))
+                    extra.append(_cc(n.end, ch, 11, 127))
             cc_events_n += len(extra) - n_pedal_here
 
         # warp del resto de eventos de la pista (CCs previos, programas...)

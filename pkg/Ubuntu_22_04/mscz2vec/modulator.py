@@ -608,12 +608,17 @@ class ModulationEngine:
         buckets = self._collect()
         new_buckets = [[] for _ in self.mid.tracks]
         for ti, evs in enumerate(buckets):
+            active = {}  # (canal, nota original) -> notas nuevas pendientes de off
             for at, msg in evs:
-                key = (ti, at, msg.note) if hasattr(msg, "note") else None
-                if key and key in pitch_map and msg.type in ("note_on", "note_off"):
-                    new_buckets[ti].append((at, msg.copy(note=pitch_map[key])))
-                else:
-                    new_buckets[ti].append((at, msg))
+                if msg.type == "note_on" and msg.velocity > 0:
+                    new = pitch_map.get((ti, at, msg.note), msg.note)
+                    active.setdefault((msg.channel, msg.note), []).append(new)
+                    msg = msg.copy(note=new)
+                elif msg.type in ("note_on", "note_off"):
+                    pending = active.get((msg.channel, msg.note))
+                    if pending:
+                        msg = msg.copy(note=pending.pop(0))
+                new_buckets[ti].append((at, msg))
         self._rebuild(new_buckets)
 
     # ── [3] density ───────────────────────────────────────────────────────────

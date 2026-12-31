@@ -759,6 +759,8 @@ def cmd_add(a):
             keep.append(tr)
         mid.tracks[:] = keep
     mid.tracks += build_tracks(ev, work["tpb"], a.split, km)
+    if mid.type == 0:
+        mid.type = 1
     out = a.out or os.path.splitext(a.midi)[0] + "_perc.mid"
     mid.save(_ensure_parent(out))
     print(f"{sum(len(v) for v in ev.values())} golpes añadidos → {out}")

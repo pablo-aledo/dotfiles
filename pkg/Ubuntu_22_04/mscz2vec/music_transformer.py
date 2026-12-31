@@ -742,7 +742,8 @@ class MidiDataset:
 
 def _save_checkpoint(model_dir: str, model: 'MusicTransformer',
                      scheduler: NoamScheduler, epoch: int,
-                     best_loss: float, cfg: dict):
+                     best_loss: float, cfg: dict,
+                     fname: str = CHECKPOINT_FNAME):
     os.makedirs(model_dir, exist_ok=True)
     torch.save({
         'epoch':      epoch,
@@ -750,7 +751,7 @@ def _save_checkpoint(model_dir: str, model: 'MusicTransformer',
         'step':       scheduler._step,
         'model':      model.state_dict(),
         'optimizer':  scheduler.opt.state_dict(),
-    }, os.path.join(model_dir, CHECKPOINT_FNAME))
+    }, os.path.join(model_dir, fname))
     with open(os.path.join(model_dir, CONFIG_FNAME), 'w') as f:
         json.dump(cfg, f, indent=2)
 
@@ -801,7 +802,8 @@ def cmd_preprocess(args):
     ok = errors = 0
 
     for path in midi_files:
-        name = os.path.splitext(os.path.basename(path))[0]
+        # ruta relativa: dos 'track01.mid' de carpetas distintas no se pisan
+        name = os.path.splitext(os.path.relpath(path, args.input))[0].replace(os.sep, '__')
         out  = os.path.join(args.output, name + '.pickle')
         try:
             data = encode_midi(path)
@@ -930,7 +932,9 @@ def cmd_train(args):
               f"lr={scheduler.lr:.2e}  {elapsed:.1f}s")
 
     # Checkpoint final
-    _save_checkpoint(args.model_dir, model, scheduler, args.epochs - 1, best_loss, cfg)
+    # si hubo un mejor checkpoint (eval), el ultimo modelo no lo pisa
+    _save_checkpoint(args.model_dir, model, scheduler, args.epochs - 1, best_loss, cfg,
+                     'last.pt' if best_loss < float('inf') else CHECKPOINT_FNAME)
     print(f"\nEntrenamiento completado. Modelo guardado en {args.model_dir}/")
 
 

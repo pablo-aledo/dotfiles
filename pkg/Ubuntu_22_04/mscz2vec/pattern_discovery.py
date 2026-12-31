@@ -162,8 +162,12 @@ def print_table(rows, total):
     cum = 0
     for r in rows:
         cum += r["coverage"]
-        occ = ", ".join(f"c{o['bar']}:{o['beat']:g}{'' if o['transpose']==0 else f' {o['transpose']:+d}st'}"
-                        f"{'' if o['match']>=0.999 else f' ~{o['match']:.2f}'}" for o in r["occurrences"])
+        items = []
+        for o in r["occurrences"]:
+            tr = "" if o["transpose"] == 0 else f" {o['transpose']:+d}st"
+            mt = "" if o["match"] >= 0.999 else f" ~{o['match']:.2f}"
+            items.append(f"c{o['bar']}:{o['beat']:g}{tr}{mt}")
+        occ = ", ".join(items)
         print(f"#{r['id']:<2} {r['notes']:>2} notas · {r['span_beats']:>4g} pulsos · ×{len(r['occurrences'])}"
               f" · gana {r['gain']:>3} · cobertura acum. {min(cum,1):.0%}\n     {occ}")
 

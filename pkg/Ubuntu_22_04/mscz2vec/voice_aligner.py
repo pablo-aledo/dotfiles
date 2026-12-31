@@ -157,6 +157,12 @@ CHORD_INTERVALS = {
 VOICE_PROGRAMS = [0, 40, 41, 42, 73, 68, 56, 48]
 
 
+def _quarters(num, den):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = num * 4 / den
+    return int(q) if q == int(q) else q
+
+
 def _ensure_parent(path):
     """Contrato de la suite: toda salida crea su directorio padre.
     Devuelve `path` sin modificar (solo actúa sobre rutas, no sobre ficheros)."""
@@ -206,7 +212,7 @@ def load_midi_voice(midi_path, verbose=False):
     if not notes_by_ch:
         raise RuntimeError(f"Sin notas en {midi_path}")
 
-    main_ch = max(notes_by_ch, key=lambda c:(len(notes_by_ch[c]),
+    main_ch = max([c for c in notes_by_ch if c != 9] or notes_by_ch, key=lambda c:(len(notes_by_ch[c]),
                   np.mean([n[1] for n in notes_by_ch[c]])))
     notes = sorted(notes_by_ch[main_ch], key=lambda n: n[0])
     tempo_bpm = round(60_000_000/max(tempo_us,1), 2)
@@ -421,7 +427,7 @@ def melodic_smoothness(notes_orig, notes_mod):
 def compute_consonance_metrics(all_notes, time_sig,
                                orig_notes_list=None, melody_weight=0.25,
                                verbose=False, label=""):
-    beats_per_bar = time_sig[0]
+    beats_per_bar = _quarters(*time_sig)
     events = build_event_grid(all_notes)
     if not events:
         return {'consonance_score':1.0,'dissonance_rate':0.0,
@@ -474,7 +480,7 @@ def compute_consonance_metrics(all_notes, time_sig,
             'n_events':len(events),'event_scores':ev_sc}
 
 def find_conflict_events(all_notes, time_sig, threshold=0.60):
-    beats_per_bar = time_sig[0]
+    beats_per_bar = _quarters(*time_sig)
     out = []
     for ev in build_event_grid(all_notes):
         s = score_event_vertical(ev['active'])
@@ -523,7 +529,7 @@ def apply_local_time_shifts(all_notes, vi, conflicts, time_sig, imp,
                             freeze=None, verbose=False):
     if freeze and vi in freeze: return all_notes[vi]
     notes = [list(n) for n in all_notes[vi]]
-    bpb   = time_sig[0]
+    bpb   = _quarters(*time_sig)
     cf_times = {cf['t'] for cf in conflicts if vi in cf['active']}
     modified = 0
     for i, note in enumerate(notes):
@@ -780,7 +786,7 @@ def chord_tone_substitution(all_notes, time_sig, conflicts, windows,
 def apply_ornaments(all_notes, time_sig, conflicts, windows,
                     importances, protect=0.7,
                     freeze=None, verbose=False):
-    bpb = time_sig[0]
+    bpb = _quarters(*time_sig)
     mod = [[list(n) for n in voice] for voice in all_notes]
     total_ins = defaultdict(int)
 
@@ -872,7 +878,7 @@ def align_voices(all_notes, time_sig, windows, orig_notes_list,
             print(f"\n  ✓ Score inicial ({score:.4f}) ≥ umbral. Sin ajustes.")
         return logs
 
-    importances = [compute_note_importance(notes, time_sig[0])
+    importances = [compute_note_importance(notes, _quarters(*time_sig))
                    for notes in all_notes]
 
     for it in range(1, max_iter+1):
@@ -965,7 +971,7 @@ def align_voices(all_notes, time_sig, windows, orig_notes_list,
                 ins = len(new_all[vi])-len(all_notes[vi])
                 if ins:
                     all_notes[vi]=new_all[vi]
-                    importances[vi]=compute_note_importance(all_notes[vi],time_sig[0])
+                    importances[vi]=compute_note_importance(all_notes[vi],_quarters(*time_sig))
                     log_op(vi,'ornament',inserted=ins)
             score = cur_score()
             if verbose: print(f"      → score={score:.4f}")
@@ -1007,7 +1013,7 @@ def _hdr_track(tempo_bpm, time_sig):
     hdr=mido.MidiTrack()
     hdr.append(mido.MetaMessage('set_tempo',tempo=tu,time=0))
     hdr.append(mido.MetaMessage('time_signature',
-               numerator=time_sig[0],denominator=4,
+               numerator=time_sig[0],denominator=time_sig[1],
                clocks_per_click=24,notated_32nd_notes_per_beat=8,time=0))
     hdr.append(mido.MetaMessage('end_of_track',time=0))
     return hdr
@@ -1100,7 +1106,7 @@ def run_voice_aligner(midi_paths,
 
     # ── Importancia ───────────────────────────────────────────────────────────
     print(f"\n  [3/5] Calculando importancia…")
-    importances = [compute_note_importance(notes, time_sig[0])
+    importances = [compute_note_importance(notes, _quarters(*time_sig))
                    for notes in all_notes]
     if verbose:
         for vi,imp in enumerate(importances):

@@ -632,7 +632,7 @@ def read_midi_notes(midi_path: str) -> Tuple[List[Tuple], int, int]:
                 tempo_us = msg.tempo
             elif msg.type == "note_on" and msg.velocity > 0 and msg.channel != 9:
                 pending[(msg.channel, msg.note)] = (abs_t, msg.velocity)
-            elif msg.type in ("note_off", "note_on") and msg.velocity == 0:
+            elif (msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0)):
                 key = (msg.channel, msg.note)
                 if key in pending:
                     on_t, vel = pending.pop(key)

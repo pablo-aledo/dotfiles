@@ -196,17 +196,17 @@ def _notes_in_bar(notes, bar0, bar_ticks):
     return [n for n in notes if t0 <= n.start < t1]
 
 
-def apply_cadencia_rota(tracks_notes, cad, bar_ticks, key_pc, bass_idx):
+def apply_cadencia_rota(tracks_notes, cad, bar_ticks, key_pc, bass_idx, mode="major"):
     """V→I pasa a V→vi: la dominante de la llegada sube +2; el bajo tónica −3."""
     changed = 0
     dom_pc, ton_pc = (key_pc + 7) % 12, key_pc
     for idx, notes in tracks_notes.items():
         for n in _notes_in_bar(notes, cad.bar_i - 1, bar_ticks):
             if idx == bass_idx and n.pitch % 12 == ton_pc:
-                n.pitch -= 3                                   # tónica → submediante
+                n.pitch -= 4 if mode == "minor" else 3         # tónica → submediante
                 changed += 1
             elif n.pitch % 12 == dom_pc:
-                n.pitch += 2                                   # 5ª → 6ª grado
+                n.pitch += 1 if mode == "minor" else 2         # 5ª → 6ª grado
                 changed += 1
     return changed
 
@@ -249,12 +249,12 @@ def apply_appoggiatura(tracks_notes, cad, bar_ticks, key_pc, mel_idx, tpb):
     return 1
 
 
-def apply_evasion(tracks_notes, cad, bar_ticks, key_pc, bass_idx):
+def apply_evasion(tracks_notes, cad, bar_ticks, key_pc, bass_idx, mode="major"):
     """I en primera inversión: el bajo tónica se mueve a la tercera."""
     changed = 0
     for n in _notes_in_bar(tracks_notes[bass_idx], cad.bar_i - 1, bar_ticks):
         if n.pitch % 12 == key_pc:
-            n.pitch += 4
+            n.pitch += 3 if mode == "minor" else 4
             changed += 1
     return changed
 
@@ -264,7 +264,8 @@ def apply_evasion(tracks_notes, cad, bar_ticks, key_pc, bass_idx):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _rebuild(trk, notes):
-    others = [e for e in trk.events if e.kind not in ("note_on", "note_off")]
+    others = [e for e in trk.events
+              if e.kind not in ("note_on", "note_off") or e.channel == 9]
     evs = list(others)
     for n in notes:
         evs.append(MidiEvent(abs=n.start, kind="note_on", channel=n.channel,
@@ -294,15 +295,15 @@ def _load_info_dynamics():
                            "en el mismo directorio")
 
 
-def _apply_device(dev, tracks_notes, cad, bar_ticks, key_pc, mel_idx, bass_idx, tpb):
+def _apply_device(dev, tracks_notes, cad, bar_ticks, key_pc, mel_idx, bass_idx, tpb, mode="major"):
     if dev == "cadencia_rota":
-        return apply_cadencia_rota(tracks_notes, cad, bar_ticks, key_pc, bass_idx)
+        return apply_cadencia_rota(tracks_notes, cad, bar_ticks, key_pc, bass_idx, mode)
     if dev == "suspension":
         return apply_suspension(tracks_notes, cad, bar_ticks, key_pc, mel_idx, tpb)
     if dev == "appoggiatura":
         return apply_appoggiatura(tracks_notes, cad, bar_ticks, key_pc, mel_idx, tpb)
     if dev == "evasion":
-        return apply_evasion(tracks_notes, cad, bar_ticks, key_pc, bass_idx)
+        return apply_evasion(tracks_notes, cad, bar_ticks, key_pc, bass_idx, mode)
     return 0
 
 
@@ -331,7 +332,7 @@ def _surprise_cost(level, target, changed, n_notes, lam):
 
 
 def choose_by_surprise(mid, tracks_notes, cadences, devices, target, key_pc,
-                       mel_idx, bass_idx, bar_ticks, tpb, lam=0.05, min_gain=1e-4):
+                       mel_idx, bass_idx, bar_ticks, tpb, lam=0.05, min_gain=1e-4, mode="major"):
     """Greedy cadencia a cadencia. Devuelve (tracks_notes final, decisiones, J0, J1)."""
     id_mod = _load_info_dynamics()
     n_notes = sum(len(v) for v in tracks_notes.values())
@@ -344,7 +345,7 @@ def choose_by_surprise(mid, tracks_notes, cadences, devices, target, key_pc,
             best = (j_cur, None, None, 0)
             for dev in devices:
                 trial = copy.deepcopy(cur)
-                ch = _apply_device(dev, trial, cad, bar_ticks, key_pc, mel_idx, bass_idx, tpb)
+                ch = _apply_device(dev, trial, cad, bar_ticks, key_pc, mel_idx, bass_idx, tpb, mode)
                 if ch == 0:
                     continue
                 lv = _info_level(mid, trial, id_mod, tmpdir)
@@ -380,7 +381,8 @@ def process_midi(path: str, out_path: Optional[str] = None,
     num, den = mid.timesig_map[0][1], mid.timesig_map[0][2]
     bar_ticks = tpb * 4 * num // den
 
-    tracks_notes = {i: extract_notes(t) for i, t in enumerate(mid.tracks)}
+    tracks_notes = {i: [n for n in extract_notes(t) if n.channel != 9]
+                    for i, t in enumerate(mid.tracks)}
     tracks_notes = {i: ns for i, ns in tracks_notes.items() if ns}
     if not tracks_notes:
         raise ValueError("el MIDI no contiene notas")
@@ -402,7 +404,7 @@ def process_midi(path: str, out_path: Optional[str] = None,
         if surprise_target is not None:
             tracks_notes, decisions, j0, j1, changed, lvl = choose_by_surprise(
                 mid, tracks_notes, treatable, devices, surprise_target, key_pc,
-                mel_idx, bass_idx, bar_ticks, tpb, lam=surprise_lambda)
+                mel_idx, bass_idx, bar_ticks, tpb, lam=surprise_lambda, mode=mode)
             surprise_info = {"cost_before": j0, "cost_after": j1, "decisions": decisions,
                              "level_after": [round(float(x), 3) for x in lvl]}
         else:
@@ -413,7 +415,7 @@ def process_midi(path: str, out_path: Optional[str] = None,
                 dev = devices[j % len(devices)]
                 cad.device = dev
                 changed += _apply_device(dev, tracks_notes, cad, bar_ticks,
-                                         key_pc, mel_idx, bass_idx, tpb)
+                                         key_pc, mel_idx, bass_idx, tpb, mode)
         if climax_resolve and len(cadences) > 1:
             last = cadences[-1]
             last.device = "resolucion_plena"

@@ -289,6 +289,7 @@ def cmd_tokenize(args: argparse.Namespace) -> None:
         "scheme": args.scheme,
         "source": str(src),
         "one_token_stream": one_stream,
+        "config": overrides,
         "tracks": [
             {"tokens": s.tokens, "ids": s.ids} for s in seqs
         ],
@@ -311,7 +312,7 @@ def cmd_detokenize(args: argparse.Namespace) -> None:
     if not scheme:
         fail("el fichero de tokens no indica 'scheme'; pásalo con --scheme")
 
-    tokenizer = build_tokenizer(mtk, scheme, args.tokenizer, {})
+    tokenizer = build_tokenizer(mtk, scheme, args.tokenizer, data.get("config") or {})
 
     # los tokenizadores "one_token_stream" (p.ej. MuMIDI) esperan los ids
     # de la única pista sin envolver en una lista de pistas; el resto

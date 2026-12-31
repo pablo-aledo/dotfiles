@@ -273,6 +273,7 @@ def generate_dataset(gp, engine_name: str, n_samples: int, seed: int = 0
 
     _random.seed(seed)
     np.random.seed(seed)
+    gp._RNG.seed(seed)
 
     thetas = np.zeros((n_samples, len(specs)), dtype=np.float64)
     feats = None
@@ -414,6 +415,7 @@ def train_from_dataset(gp, torch, nn, engine_name: str, thetas: np.ndarray, feat
         sys.exit(f"Dataset demasiado pequeño ({n_samples} pares) -- se necesitan al menos "
                   f"20 para separar un val_fraction razonable.")
 
+    torch.manual_seed(seed)
     theta_norm = _normalize_theta(thetas, specs)
     feat_mean = feats.mean(axis=0)
     feat_std = feats.std(axis=0) + 1e-6
@@ -559,6 +561,10 @@ def sample_from_target(target_wav: str, checkpoint_path: str, n: int, seed: int 
     audio, sr = sf.read(target_wav, dtype="float64", always_2d=False)
     if audio.ndim == 2:
         audio = audio.mean(axis=1)
+    if sr != 44100:                      # el flujo se entreno a 44100 Hz
+        from scipy.signal import resample_poly
+        audio = resample_poly(audio, 44100, sr)
+        sr = 44100
     feat = gp._extract_internal_features(audio, sr)
     if len(feat) != ckpt["feat_dim"]:
         sys.exit(f"Dimension de features del objetivo ({len(feat)}) no coincide "

@@ -142,11 +142,13 @@ def read_midi(path):
                 sl, j = _read_vlq(chunk, j); j += sl
             else:
                 hi, ch = status & 0xF0, status & 0x0F
-                if hi in (0xC0,0xD0): j += 1
+                if hi in (0xC0,0xD0):
+                    trk.events.append(MidiEvent(abs=t,kind="ctl",channel=ch,data=bytes([status,chunk[j]]))); j += 1
                 else:
                     d1, d2 = chunk[j], chunk[j+1]; j += 2
                     if hi == 0x90 and d2 > 0: trk.events.append(MidiEvent(abs=t,kind="note_on",channel=ch,pitch=d1,vel=d2))
                     elif hi == 0x80 or (hi == 0x90 and d2 == 0): trk.events.append(MidiEvent(abs=t,kind="note_off",channel=ch,pitch=d1,vel=d2))
+                    elif hi in (0xB0,0xE0): trk.events.append(MidiEvent(abs=t,kind="ctl",channel=ch,data=bytes([status,d1,d2])))
         mid.tracks.append(trk)
     if not mid.tempo_map: mid.tempo_map = [(0,500000)]
     mid.tempo_map.sort()
@@ -779,7 +781,15 @@ def _var_armonica(records, tc, tonic_pc, mode, spans, rng, prob=0.3):
             t0, t1 = int(sp.start_beat * tc.tpb), int(sp.end_beat * tc.tpb)
             for i, n in enumerate(new_notes):
                 if t0 <= n.start < t1 and n.pitch < 60:
-                    new_notes[i] = Note(n.pitch + shift, n.start, n.end, n.vel, n.channel)
+                    # por grados de la escala (no paralelo): se mantiene en tono
+                    scale = MAJOR_SCALE if mode == "maj" else MINOR_SCALE
+                    r = (n.pitch - tonic_pc) % 12
+                    if r in scale and rel in scale and subs[rel] in scale:
+                        j = scale.index(r) + scale.index(subs[rel]) - scale.index(rel)
+                        pitch = n.pitch - r + scale[j % 7] + 12 * (j // 7)
+                    else:
+                        pitch = n.pitch + shift
+                    new_notes[i] = Note(pitch, n.start, n.end, n.vel, n.channel)
             changes.append(f"sustitución {rel}→{subs[rel]} en compás {tc.bar(t0)+1}")
     new_notes.sort(key=lambda n: (n.start, n.pitch))
     return new_notes, changes
@@ -790,15 +800,9 @@ def _var_modo(records, tc, tonic_pc, mode, rng):
     notes = _records_to_notes(records)
     new_mode = "min" if mode == "maj" else "maj"
     old_scale = MAJOR_SCALE if mode == "maj" else MINOR_SCALE
-    new_scale = MINOR_SCALE if new_mode == "maj" else MAJOR_SCALE
-    # mapeo de grados: cada nota se mueve al grado más cercano del nuevo modo
-    degree_map = {}
-    for i, old_iv in enumerate(old_scale):
-        best_j, best_d = 0, 99
-        for j, new_iv in enumerate(new_scale):
-            d = abs(new_iv - old_iv)
-            if d < best_d: best_j, best_d = j, d
-        degree_map[old_iv] = new_scale[best_j]
+    new_scale = MAJOR_SCALE if new_mode == "maj" else MINOR_SCALE
+    # mapeo de grados: cada grado pasa al mismo grado del nuevo modo
+    degree_map = dict(zip(old_scale, new_scale))
     new_notes = []
     n_changed = 0
     for n in notes:
@@ -827,11 +831,11 @@ def _var_articulacion(records, tc, rng, style="staccato"):
     elif style == "legato":
         new_notes = []
         sorted_notes = sorted(notes, key=lambda n: n.start)
-        for i, n in enumerate(sorted_notes):
-            if i + 1 < len(sorted_notes) and sorted_notes[i+1].start > n.start:
-                new_end = min(n.end, sorted_notes[i+1].start)
-            else:
-                new_end = n.end
+        for n in sorted_notes:
+            # hasta el siguiente ataque de la misma mano; las tenidas no se truncan
+            nxt = next((m.start for m in sorted_notes if m.start > n.start
+                        and (m.channel, m.pitch < 60) == (n.channel, n.pitch < 60)), None)
+            new_end = max(n.end, nxt) if nxt is not None else n.end
             new_notes.append(Note(n.pitch, n.start, new_end, n.vel, n.channel))
         changes.append(f"legato global: {len(notes)} notas extendidas")
     else:  # "dinamica"
@@ -914,8 +918,16 @@ def _conductor_track(tempo_map, timesig_map):
     trk.events.sort(key=lambda e: e.abs)
     return trk
 
-def export_variation_midi(records, tpb, out_path, tempo_map, timesig_map):
+def export_variation_midi(records, tpb, out_path, tempo_map, timesig_map, controls=()):
     trk_rh = MidiTrackData(name="MD"); trk_lh = MidiTrackData(name="MI")
+    # pedal/CC/programa del original, replicados en el canal de cada mano
+    for trk, ch in ((trk_rh, 0), (trk_lh, 1)):
+        seen = set()
+        for e in sorted(controls, key=lambda e: e.abs):
+            data = bytes([(e.data[0] & 0xF0) | ch]) + e.data[1:]
+            if (e.abs, data) not in seen:
+                seen.add((e.abs, data))
+                trk.events.append(MidiEvent(abs=e.abs, kind="ctl", channel=ch, data=data))
     for r in records:
         trk = trk_rh if r.hand == "rh" else trk_lh
         n = r.note
@@ -998,7 +1010,8 @@ def main():
     stem = Path(args.midi).stem
     # exportar versión simplificada limpia
     base_path = outdir / f"{stem}_grade{args.grade}_base.mid"
-    export_variation_midi(records, mid.tpb, str(base_path), mid.tempo_map, mid.timesig_map)
+    export_variation_midi(records, mid.tpb, str(base_path), mid.tempo_map, mid.timesig_map,
+                          [e for t in mid.tracks for e in t.events if e.kind == "ctl"])
     # generar variaciones
     results = generate_all_variations(records, tc, mid, tonic_pc, mode, spans,
                                       args.grade, args.variations, args.types, args.seed)
@@ -1008,7 +1021,8 @@ def main():
         idx = sum(1 for r in results if r.vtype == vr.vtype and r.records and
                   results.index(r) <= results.index(vr))
         out_path = outdir / f"{stem}_grade{args.grade}_{vr.vtype}_{idx}.mid"
-        export_variation_midi(vr.records, mid.tpb, str(out_path), mid.tempo_map, mid.timesig_map)
+        export_variation_midi(vr.records, mid.tpb, str(out_path), mid.tempo_map, mid.timesig_map,
+                          [e for t in mid.tracks for e in t.events if e.kind == "ctl"])
     # informe
     base_grade, _ = whole_piece_grade(rh, lh, tc)
     print_variation_report(args.midi, args.grade, base_grade, results, outdir, stem)

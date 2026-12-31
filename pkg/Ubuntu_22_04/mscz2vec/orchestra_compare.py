@@ -340,6 +340,8 @@ def _describe(bars, M, R, label):
     """Diferencias de un tramo (usa el primer compás como representante)."""
     m, r = M[0], R[0]
     diffs = []
+    if m is None and r is None:
+        return diffs
     if m is None or r is None:
         who, other = ("tu versión", label) if m is None else (label, "tu versión")
         diffs.append(dict(kind="silencio", severity="info",

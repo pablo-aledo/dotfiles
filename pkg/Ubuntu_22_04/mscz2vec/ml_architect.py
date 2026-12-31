@@ -600,12 +600,18 @@ def _quantize_duration(dur: float) -> int:
 #  CARGA MIDI
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _quarters(num, den):
+    """Negras por compás (6/8 -> 3); entero cuando es exacto."""
+    q = num * 4 / den
+    return int(q) if q == int(q) else q
+
+
 def _load_midi_raw(path: str) -> Tuple[mido.MidiFile,int,int,int]:
     mid = mido.MidiFile(path)
     tpb=mid.ticks_per_beat; tempo_us=500_000; bpb=4
     for msg in mid.tracks[0]:
         if msg.type=="set_tempo":       tempo_us=msg.tempo
-        elif msg.type=="time_signature": bpb=msg.numerator
+        elif msg.type=="time_signature": bpb=_quarters(msg.numerator, msg.denominator)
     return mid, tpb, round(60_000_000/tempo_us), bpb
 
 def _parse_track_to_notes(track, tpb: int, voice: int=0) -> List[RawNote]:
