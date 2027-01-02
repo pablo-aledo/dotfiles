@@ -491,4 +491,5 @@ avl_progress_dunst(){
 avxrecover(){
 for a in $(seq 1 30); do wget https://avxhome.st/ebooks/pages/$a ; done
 for a in $(seq 1 8); do cat $a | grep --color title-link | sed 's/^[^"]*"\([^"]*\)"[^>]*>\([^<]*\)<.*/\1|\2/g' | grep --color '|' > $a.links; done
+comm -13 <(cat received | sed 's|.kword. *||g' | sort -u) <(cat *.links | cut -d'|' -f2 | sed 's|.kword. *||g' | sort -u) > pending
 }
