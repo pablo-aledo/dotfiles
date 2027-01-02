@@ -2,7 +2,12 @@
 r"""
 ml_inpainter.py — Ml Inpainter: relleno inteligente de compases vacíos en
 obras MIDI multi-pista
-(versión 2.0).
+(versión 2.1).
+
+v2.1 — primero la REPETICIÓN: antes de generar nada se busca un periodo en los
+compases que sí tienen notas. Si la evidencia es clara, el hueco se copia de
+los compases equivalentes (estrategia «repeat», que «auto» prueba primero).
+Markov/interpolación quedan para material sin estructura repetida.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -62,6 +67,7 @@ Modos de uso
 
   ESTRATEGIAS (--strategy):
     auto          — elige según estilo detectado de la pista
+    repeat        — copia los compases equivalentes según el periodo detectado
     markov_bi     — Markov bidireccional con análisis de estilo
     interpolate   — interpolación de contorno entre bordes del hueco
     contour_blend — combinación ponderada de markov_bi e interpolate
@@ -197,7 +203,7 @@ input         file  io=in ext=mid required  # MIDI de entrada
 [fill]
 input                   file  io=in ext=mid required  # MIDI de entrada
 --gaps                  list  of=int  # IDs de huecos a rellenar
---strategy              enum  default=auto values=auto|markov_bi|interpolate|contour_blend|ml_guided
+--strategy              enum  default=auto values=auto|repeat|markov_bi|interpolate|contour_blend|ml_guided
 --length                str   default=keep  # Longitud: keep | auto | N (nº compases)
 --min-density           float default=0.0 typical=0..1
 --checkpoint-dir        dir   io=in  # Directorio con modelo entrenado
@@ -209,7 +215,7 @@ input                   file  io=in ext=mid required  # MIDI de entrada
 input                   file  io=in ext=mid required  # MIDI de entrada
 --n                     int   default=6  # Número de variantes (def: 6)
 --gaps                  list  of=int
---strategies            list  of=enum values=all|markov_bi|interpolate|contour_blend|ml_guided
+--strategies            list  of=enum values=all|repeat|markov_bi|interpolate|contour_blend|ml_guided
 --seeds                 list  of=int
 --length                str   default=keep
 --min-density           float default=0.0 typical=0..1
@@ -1515,6 +1521,52 @@ def _generate_notes_ml(
 #  BLOQUE 5 — COORDINACIÓN MULTI-PISTA
 # ══════════════════════════════════════════════════════════════════════════════
 
+def find_repetition(ctx: PieceContext, gap: GapRegion, n_bars_fill: int,
+                    threshold: float = 0.75) -> Optional[Tuple[int, float, Dict[int, List[RawNote]]]]:
+    """
+    Rellena el hueco copiando los compases equivalentes si la pieza es
+    periódica fuera del hueco. Devuelve (periodo, similitud, notas por pista)
+    o None si no hay evidencia suficiente.
+    """
+    bpb = ctx.bpb
+    bars: Dict[int, set] = {}
+    for ti in ctx.tracks:
+        for n in ti.notes:
+            bar = int((n.offset + 0.02) // bpb) + 1
+            bars.setdefault(bar, set()).add(
+                (ti.idx, int(round((n.offset - (bar - 1) * bpb) * 4)), n.pitch))
+    missing = set(range(gap.bar_start, gap.bar_end + 1))
+    known = {b for b in bars if b not in missing}
+    scores = {}
+    for p in range(1, min(32, ctx.n_bars // 2) + 1):
+        pairs = [(b, b - p) for b in known if b - p in known]
+        if len(pairs) < max(3, min(p, 8)):
+            continue
+        scores[p] = sum(len(bars[a] & bars[b]) / len(bars[a] | bars[b])
+                        for a, b in pairs) / len(pairs)
+    if not scores or max(scores.values()) < threshold:
+        return None
+    best = max(scores.values())
+    period = min(p for p, v in scores.items() if v >= best - 0.02)
+
+    result: Dict[int, List[RawNote]] = {ti: [] for ti in gap.affected_tracks}
+    for i in range(n_bars_fill):
+        target = gap.bar_start + i
+        span = range(1, ctx.n_bars // period + 2)
+        source = next((target - k * period for k in span if target - k * period in known), None)
+        if source is None:
+            source = next((target + k * period for k in span if target + k * period in known), None)
+        if source is None:
+            return None
+        shift = (target - source) * bpb
+        for ti in ctx.tracks:
+            if ti.idx in result:
+                result[ti.idx].extend(
+                    RawNote(n.pitch, n.duration, n.velocity, n.offset + shift, ti.idx)
+                    for n in ti.notes if int((n.offset + 0.02) // bpb) + 1 == source)
+    return period, best, result
+
+
 def fill_gap_multitrack(ctx: PieceContext, gap: GapRegion,
                          strategy: str = 'auto', seed: int = 42,
                          length_mode: str = 'keep', length_bars: int = 0,
@@ -1546,8 +1598,17 @@ def fill_gap_multitrack(ctx: PieceContext, gap: GapRegion,
     else:
         n_bars_fill = gap.n_bars
 
-    # Resolver estrategia
-    if strategy == 'auto':
+    # Resolver estrategia: la repetición manda sobre la generación
+    if strategy in ('auto', 'repeat'):
+        found = find_repetition(ctx, gap, n_bars_fill,
+                                threshold=0.75 if strategy == 'auto' else 0.4)
+        if found:
+            period, similarity, notes = found
+            print(f'    [GAP-{gap.gap_id}] periodo de {period} compases '
+                  f'(similitud {similarity:.2f}): se copia la repetición')
+            return notes
+        if strategy == 'repeat':
+            print(f'    [GAP-{gap.gap_id}] sin periodo reconocible; se genera')
         strategy = gap.recommended_strategy
 
     bpb = ctx.bpb
@@ -2517,7 +2578,7 @@ def mode_fill(args):
                   f'Usando contour_blend.')
             strat = 'contour_blend'
         print(f'  [GAP-{g.gap_id}] compases {g.bar_start}-{g.bar_end}  '
-              f'estrategia={strat if strat != "auto" else g.recommended_strategy}  '
+              f'estrategia={strat}  '
               f'pistas={len(g.affected_tracks)}')
         fills[g.gap_id] = fill_gap_multitrack(
             ctx, g, strategy=strat, seed=args.seed,
@@ -2548,7 +2609,7 @@ def mode_variants(args):
     model_data = _load_model(args.checkpoint_dir)
 
     # Determinar estrategias a usar
-    all_strats = ['markov_bi', 'interpolate', 'contour_blend']
+    all_strats = ['repeat', 'markov_bi', 'interpolate', 'contour_blend']
     if model_data is not None:
         all_strats.append('ml_guided')
     if args.strategies and args.strategies != ['all']:
@@ -2823,7 +2884,7 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument('--gaps', type=int, nargs='+', default=None,
                     help='IDs de huecos a rellenar (default: todos)')
     pf.add_argument('--strategy', default='auto',
-                    choices=['auto', 'markov_bi', 'interpolate',
+                    choices=['auto', 'repeat', 'markov_bi', 'interpolate',
                              'contour_blend', 'ml_guided'],
                     help='Estrategia de generación (def: auto)')
     pf.add_argument('--length', default='keep',
@@ -2847,7 +2908,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help='Número de variantes (def: 6)')
     pv.add_argument('--gaps', type=int, nargs='+', default=None)
     pv.add_argument('--strategies', nargs='+', default=['all'],
-                    choices=['all', 'markov_bi', 'interpolate',
+                    choices=['all', 'repeat', 'markov_bi', 'interpolate',
                              'contour_blend', 'ml_guided'],
                     help='Estrategias a usar (def: all)')
     pv.add_argument('--seeds', type=int, nargs='+', default=None)

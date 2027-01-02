@@ -1,7 +1,12 @@
 """
 arc_supervisor.py — Arc Supervisor: supervisor de arco emocional para obras
 MIDI multi-sección
-(versión 1.0).
+(versión 1.1).
+
+v1.1 — las medidas se CALIBRAN a la escala 0-1 del plan (antes un «climax» de
+tensión 0.90 era inalcanzable y unos acordes tenidos ya daban actividad alta).
+La actividad cuenta ataques, no notas. Con --calibrate DIR la escala son los
+percentiles de tu corpus (0.9 = percentil 90).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -66,6 +71,7 @@ Opciones
                               peak_level, release_position, release_sharpness,
                               register_weight, harmony_weight. Ej:
                               "climax_position=0.85,sharpness=10,plateau_level=0.2,peak_level=0.95"
+  --calibrate DIR             Escala 0-1 = percentiles de un corpus MIDI propio
   --lexicon LEXICON           Léxico emocional propio (.json)
   --contrast-min CONTRAST_MIN
                               Contraste mínimo entre secciones (default: 0.25)
@@ -98,6 +104,7 @@ inputs           list  of=str required  # MIDIs de sección (uno por sección) o
 --arc            str    # Palabras por sección: "calma tension climax resolucion"
 --tension        str    # Shorthand numérico para tensión: "0.2,0.6,0.95,0.3"
 --climax-arc     kv    format=K=V  # Arco de clímax explosivo (meseta + salto abrupto, no lineal)…
+--calibrate      str    # Carpeta MIDI cuyo percentil define la escala 0-1
 --lexicon        str    # Léxico emocional propio (.json)
 --contrast-min   float default=0.25  # Contraste mínimo entre secciones
 --contrast-max   float default=0.8  # Contraste máximo tolerable
@@ -361,34 +368,23 @@ def compute_tension(notes: List[dict]) -> float:
 
 def compute_activity(notes: List[dict], total_beats: float) -> float:
     """
-    Densidad rítmica: notas por beat × velocity media normalizada.
-    Normalizado a [0,1] usando referencia de 2 notas/beat a vel=90 → ~1.0
+    Densidad rítmica bruta: ataques por beat × velocity media.
+    La escala 0-1 la pone calibrate().
     """
     if not notes or total_beats <= 0:
         return 0.0
 
-    notes_per_beat = len(notes) / total_beats
+    onsets_per_beat = len({round(n['start_beat'] * 8) for n in notes}) / total_beats
     vel_mean = np.mean([n['velocity'] for n in notes]) / 127.0
-
-    raw = notes_per_beat * vel_mean
-    # Normalizar: 2 notas/beat a vel media = 1.0 como referencia
-    return float(min(1.0, raw / (2.0 * (90.0 / 127.0))))
+    return float(onsets_per_beat * vel_mean)
 
 
 def compute_register(notes: List[dict]) -> float:
-    """
-    Registro melódico: pitch medio ponderado por duración.
-    Normalizado al rango MIDI [21, 108] (A0–C8).
-    """
-    if not notes:
+    """Registro medio ponderado por duración, en la escala calibrada del plan."""
+    total_dur = sum(n['duration_beat'] for n in notes) if notes else 0
+    if not total_dur:
         return 0.5
-
-    total_dur = sum(n['duration_beat'] for n in notes)
-    if total_dur == 0:
-        return 0.5
-
-    weighted_pitch = sum(n['pitch'] * n['duration_beat'] for n in notes) / total_dur
-    return float((weighted_pitch - 21) / (108 - 21))
+    return calibrate('register', sum(n['pitch'] * n['duration_beat'] for n in notes) / total_dur)
 
 
 def compute_harmony(notes: List[dict], total_beats: float) -> float:
@@ -423,6 +419,64 @@ def compute_harmony(notes: List[dict], total_beats: float) -> float:
     return float(0.5 * chromaticism + 0.5 * density_score)
 
 
+# ── Calibración (medida bruta -> escala 0-1 del plan) ─────────────────────────
+# Sin ella el plan y la medida vivían en escalas distintas: ni el material más
+# disonante llegaba a la tensión que pide un «climax». Cada par es
+# (valor bruto, valor en la escala del plan); se interpola entre ellos.
+DEFAULT_CALIBRATION = {
+    'tension':  [(0.0, 0.05), (0.10, 0.35), (0.25, 0.70), (0.42, 1.0)],
+    'activity': [(0.0, 0.0), (0.15, 0.15), (0.50, 0.40), (1.20, 0.75), (2.0, 1.0)],
+    'register': [(36, 0.0), (48, 0.20), (60, 0.45), (72, 0.75), (84, 1.0)],
+    'harmony':  [(0.0, 0.0), (0.29, 0.30), (0.60, 0.70), (0.90, 1.0)],
+}
+CALIBRATION = dict(DEFAULT_CALIBRATION)
+
+
+def calibrate(dim: str, raw: float) -> float:
+    xs, ys = zip(*CALIBRATION[dim])
+    return float(np.interp(raw, xs, ys))
+
+
+def raw_measures(notes: List[dict], total_beats: float) -> Dict[str, float]:
+    total_dur = sum(n['duration_beat'] for n in notes)
+    mean_pitch = (sum(n['pitch'] * n['duration_beat'] for n in notes) / total_dur
+                  if total_dur else 60.0)
+    return {'tension': compute_tension(notes),
+            'activity': compute_activity(notes, total_beats),
+            'register': mean_pitch,
+            'harmony': compute_harmony(notes, total_beats)}
+
+
+def calibrate_from_corpus(folder: str, limit: int = 500, seed: int = 0) -> None:
+    """Usa los percentiles de un corpus propio: 0.9 = percentil 90."""
+    import glob
+    import random
+    files = [f for f in glob.glob(os.path.join(folder, '**', '*'), recursive=True)
+             if f.lower().endswith(('.mid', '.midi'))]
+    random.Random(seed).shuffle(files)
+    values = {d: [] for d in DEFAULT_CALIBRATION}
+    for path in files:
+        if len(values['tension']) >= limit:
+            break
+        try:
+            mid = mido.MidiFile(path)
+            notes = [n for n in extract_notes(mid) if n['channel'] != 9]
+            beats = max(sum(m.time for m in t) for t in mid.tracks) / _ticks_to_beats(mid)
+            if len(notes) >= 16 and beats > 0:
+                for dim, value in raw_measures(notes, beats).items():
+                    values[dim].append(value)
+        except Exception:
+            continue
+    if len(values['tension']) < 20:
+        print(f"  AVISO: solo {len(values['tension'])} MIDIs útiles en {folder}; "
+              "se usa la calibración por defecto")
+        return
+    points = np.linspace(0, 100, 11)
+    for dim, data in values.items():
+        CALIBRATION[dim] = list(zip(np.percentile(data, points), points / 100))
+    print(f"  Calibrado con {len(values['tension'])} MIDIs de {folder}")
+
+
 def analyze_midi_file(path: str, name: str = None) -> SectionVector:
     """Extrae el vector emocional completo de un archivo MIDI."""
     if name is None:
@@ -443,12 +497,15 @@ def analyze_midi_file(path: str, name: str = None) -> SectionVector:
     if not melodic_notes:
         melodic_notes = notes  # fallback si solo hay percusión
 
+    measures = {d: calibrate(d, v)
+                for d, v in raw_measures(melodic_notes, total_beats).items()}
+
     return SectionVector(
         name=name,
-        tension=compute_tension(melodic_notes),
-        activity=compute_activity(melodic_notes, total_beats),
-        register=compute_register(melodic_notes),
-        harmony=compute_harmony(melodic_notes, total_beats),
+        tension=measures['tension'],
+        activity=measures['activity'],
+        register=measures['register'],
+        harmony=measures['harmony'],
         n_bars=n_bars,
         n_notes=len(melodic_notes),
     )
@@ -976,7 +1033,7 @@ def print_report(diagnoses: List[SectionDiagnosis],
 
     print()
     print("═" * W)
-    print(f"  ARC SUPERVISOR v1.0")
+    print(f"  ARC SUPERVISOR v1.1")
     print("═" * W)
 
     # Tabla resumen
@@ -1186,6 +1243,8 @@ def main():
                              'peak_level, release_position, release_sharpness, register_weight, '
                              'harmony_weight. Ej: '
                              '"climax_position=0.85,sharpness=10,plateau_level=0.2,peak_level=0.95"')
+    parser.add_argument('--calibrate', default=None, metavar='DIR',
+                        help='Calibrar la escala 0-1 con los percentiles de un corpus MIDI')
     parser.add_argument('--lexicon', default=None,
                         help='Léxico emocional propio (.json)')
 
@@ -1262,6 +1321,8 @@ def main():
 
     # ── Construir plan emocional ──────────────────────────────────────────────
     lexicon = load_lexicon(args.lexicon)
+    if args.calibrate:
+        calibrate_from_corpus(args.calibrate)
     plan_source = "inferred"
     plans: List[PlanVector] = []
 

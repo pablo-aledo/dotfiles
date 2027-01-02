@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """
 morpher.py — Morpher: morphing gradual entre dos obras MIDI
-(versión 1.1).
+(versión 1.2).
+
+v1.2 — el morphing respeta la distancia tonal real:
+  · La armadura avanza por el CÍRCULO DE QUINTAS. Tonalidades relativas
+    (Do mayor / La menor) no se transportan.
+  · La melodía emparejada se interpola por GRADOS de la escala intermedia,
+    no en semitonos.
+  · Los acordes emparejados cambian UNA VOZ CADA VEZ, conservando las notas
+    comunes (antes la media de Do y Lam daba Mi mayor).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -812,19 +820,91 @@ def _align_pairs(notes_a: list, notes_b: list, bar_beats: float, key_shift: int 
     return pairs, free_a, free_b
 
 
+_MAJOR_STEPS = (0, 2, 4, 5, 7, 9, 11)
+
+
+def _fifth_shifts(wa: dict, wb: dict, alpha: float):
+    """(shift_a, shift_b, armadura intermedia) recorriendo el círculo de quintas."""
+    def signature(w):
+        return (w['tonic'] + (3 if w['mode'] == 'minor' else 0)) % 12
+    def semis(fifths):
+        return (7 * fifths + 6) % 12 - 6
+    sa, sb = signature(wa), signature(wb)
+    d = ((sb * 7 - sa * 7) + 6) % 12 - 6
+    k = int(np.floor(alpha * d + 0.5)) if d >= 0 else -int(np.floor(-alpha * d + 0.5))
+    shift_a, shift_b = semis(k), semis(k - d)
+    return shift_a, shift_b, (sa + shift_a) % 12
+
+
+def _lerp_degree(pa: int, pb: int, alpha: float, sig: int) -> int:
+    """Interpola entre dos alturas por grados de la escala de armadura `sig`."""
+    def degree(p):
+        rel = p - sig
+        octave, pc = divmod(rel, 12)
+        return 7 * octave + max(i for i, st in enumerate(_MAJOR_STEPS) if st <= pc)
+    da, db = degree(pa), degree(pb)
+    d = int(np.floor((1 - alpha) * da + alpha * db + 0.5))
+    if d == da and alpha < 0.5:
+        return pa
+    if d == db and alpha >= 0.5:
+        return pb
+    octave, step = divmod(d, 7)
+    return int(np.clip(sig + 12 * octave + _MAJOR_STEPS[step], 0, 127))
+
+
+def _morph_chord(a: list, b: list, alpha: float) -> list:
+    """Conducción parsimoniosa: cambia las voces de A a las de B de una en una,
+    empezando por las que menos se mueven. Las notas comunes no cambian."""
+    def pc_dist(x, y):
+        return min((x - y) % 12, (y - x) % 12)
+    free, match = list(range(len(b))), {}
+    for dist, i, j in sorted((pc_dist(x, y), i, j) for i, x in enumerate(a) for j, y in enumerate(b)):
+        if i not in match and j in free:
+            match[i] = j
+            free.remove(j)
+    changed = sorted((i for i in match if a[i] % 12 != b[match[i]] % 12),
+                     key=lambda i: (pc_dist(a[i], b[match[i]]), a[i]))
+    switched = set(changed[:int(np.floor(alpha * len(changed) + 0.5))])
+    out = []
+    for i, x in enumerate(a):
+        if i not in match or (i in changed and i not in switched):
+            out.append(x)
+            continue
+        y = b[match[i]]
+        target = (1 - alpha) * x + alpha * y
+        out.append(int(np.clip(y + 12 * round((target - y) / 12), 0, 127)))
+    return out
+
+
+def _paired_pitches(wa: dict, wb: dict, pairs: list, alpha: float,
+                    shift_a: int, shift_b: int, sig: int) -> dict:
+    """{índice en A: altura del paso intermedio} para las notas emparejadas."""
+    groups = {}
+    for i, j in pairs:
+        start, _, _, _, channel = wa['notes'][i]
+        if channel != 9:
+            groups.setdefault((round(start * 4), channel), []).append((i, j))
+    result = {}
+    for members in groups.values():
+        a = [wa['notes'][i][2] + shift_a for i, _ in members]
+        b = [wb['notes'][j][2] + shift_b for _, j in members]
+        if len(members) == 1:
+            pitches = [_lerp_degree(a[0], b[0], alpha, sig)]
+        else:
+            pitches = _morph_chord(a, b, alpha)
+        for (i, _), p in zip(members, pitches):
+            result[i] = int(np.clip(p, 0, 127))
+    return result
+
+
 def _write_notes_state(wa: dict, wb: dict, alpha: float, dims: list,
                        path: str, seed: int = 7, aligned=None) -> int:
     """Escribe el paso intermedio de alpha y devuelve el nº de notas."""
     tpb = 480
     bb = wa['bar_beats']
     win = max(wa['win_beats'], wb['win_beats'])
-    d = (wb['tonic'] - wa['tonic'] + 6) % 12 - 6
     do_p = 'pitch' in dims
-    # A y B deben converger a la MISMA tónica intermedia: shift_b = shift_a - d.
-    # (Redondear por separado alpha*d y -(1-alpha)*d podía dar una diferencia
-    # de 1 semitono en los empates .5 por el redondeo bancario de Python.)
-    shift_a = int(round(alpha * d)) if do_p else 0
-    shift_b = (shift_a - d) if do_p else 0
+    shift_a, shift_b, sig = _fifth_shifts(wa, wb, alpha) if do_p else (0, 0, 0)
     do_d = 'dynamics' in dims
     va = np.mean([n[3] for n in wa['notes']]) if wa['notes'] else 64
     vb = np.mean([n[3] for n in wb['notes']]) if wb['notes'] else 64
@@ -841,6 +921,7 @@ def _write_notes_state(wa: dict, wb: dict, alpha: float, dims: list,
         free = {'A': set(free_a), 'B': set(free_b)}
         # notas emparejadas: A se TRANSFORMA en B (ataque, duración, altura y
         # velocidad interpolados); el instrumento cambia a mitad del camino
+        morphed = _paired_pitches(wa, wb, pairs, alpha, shift_a, shift_b, sig) if do_p else {}
         for i, j in pairs:
             sa_, da_, pa_, v_a, ca_ = wa['notes'][i]
             sb_, db_, pb_, v_b, cb_ = wb['notes'][j]
@@ -850,9 +931,7 @@ def _write_notes_state(wa: dict, wb: dict, alpha: float, dims: list,
             if ca_ == 9:
                 pp = pa_
             else:
-                pa2 = pa_ + shift_a
-                pb2 = pb_ + shift_b
-                pp = int(np.clip(round((1 - alpha) * pa2 + alpha * pb2), 0, 127))
+                pp = morphed.get(i, pa_ if alpha < 0.5 else pb_)
             vv0 = (1 - alpha) * v_a + alpha * v_b
             vv = int(np.clip(vv0, 1, 127))
             ev.setdefault((tag, ch), []).append(

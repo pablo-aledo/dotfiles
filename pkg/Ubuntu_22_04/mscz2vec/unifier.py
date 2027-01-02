@@ -2,7 +2,15 @@
 """
 unifier.py — Unifier: fusión coherente de secciones-ancla MIDI en una obra
 unificada
-(versión 3.0).
+(versión 3.1).
+
+v3.1 — el ancla es el hogar:
+  · El plan tonal por emoción no mueve el ancla (salvo que --key lo pida) y
+    las demás secciones solo viajan a tonalidades vecinas (±1 alteración en
+    la armadura o la relativa).
+  · «auto» usa el plan por emoción solo si se indican emociones (--emotions);
+    las deducidas ya no lo activan.
+  · Puentes y métricas toman como referencia la tonalidad del ancla.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -773,17 +781,36 @@ def plan_tonal_emotion(fragments, anchor, target_key):
     else:
         home_pc = key_to_midi_root(anchor.key)
         home_minor = "minor" in anchor.key
+    home_sig = (home_pc + (3 if home_minor else 0)) % 12
     decisions = []
     for f in fragments:
         bias = EMOTION_KEY_BIAS.get(f.emotion or "serenidad",
                                     {"shift": 0, "mode": "same"})
-        target_pc = (home_pc + bias["shift"]) % 12
-        if bias["mode"] == "same":
-            target_mode = "minor" if "minor" in f.key else "major"
-        elif bias["mode"] == "major":
-            target_mode = "major"
+        own_minor = "minor" in f.key
+        if f is anchor:
+            # el ancla es el hogar: solo se mueve si --key fija otra tonalidad
+            target_mode = "minor" if own_minor else "major"
+            if not target_key:
+                target_pc = key_to_midi_root(f.key) % 12
+            elif own_minor == home_minor:
+                target_pc = home_pc % 12
+            else:
+                target_pc = (home_pc + (9 if own_minor else 3)) % 12
         else:
-            target_mode = "minor"
+            if bias["mode"] == "same":
+                target_mode = "minor" if own_minor else "major"
+            else:
+                target_mode = "minor" if bias["mode"] == "minor" else "major"
+            minor = target_mode == "minor"
+            if bias["shift"] == 0:
+                # sin desplazamiento: la tonalidad hogar o su relativa
+                target_pc = (home_sig + (9 if minor else 0)) % 12
+            else:
+                goal = (home_pc + bias["shift"]) % 12
+                near = [(home_sig + 7 * k + (9 if minor else 0)) % 12 for k in (0, 1, -1)]
+                target_pc = min(near, key=lambda pc: (
+                    abs(_minimal_shift(goal, pc)),
+                    abs(_minimal_shift(key_to_midi_root(f.key), pc))))
         f.target_key = f"{NOTE_NAMES[target_pc]} {target_mode}"
         f_root = key_to_midi_root(f.key)
         shift = _minimal_shift(f_root, target_pc)
@@ -1856,7 +1883,7 @@ def main():
     # decidir plan tonal
     plan_mode = args.tonal_plan
     if plan_mode == "auto":
-        any_emotion = any(f.emotion for f in fragments)
+        any_emotion = any(e.lower() in EMOTIONS for e in emo_list)
         plan_mode = "emotion" if any_emotion else "global"
     if plan_mode == "emotion":
         if args.key and args.tonal_plan != "emotion":
@@ -1867,7 +1894,7 @@ def main():
         tonal_decisions = plan_tonal_emotion(fragments, anchor,
                                              args.key if args.key else None)
         # la tonalidad efectiva para puentes/score es la del ancla
-        bridge_key = fragments[0].target_key or target_key
+        bridge_key = anchor.target_key or target_key
     else:
         tonal_decisions = plan_tonal(fragments, target_key)
         bridge_key = target_key
@@ -1960,7 +1987,7 @@ def main():
         bridges = []
         if bridge_bars > 0:
             print(f"\n{B}[6] PUENTES{R}  ({bridge_bars} compases: "
-                  f"fin-de-A → IV → V7 → inicio-de-B en {bridge_key})")
+                  f"fin-de-A → IV → V7 → inicio-de-B, en la tonalidad de B)")
             vel_ref = float(np.mean([f.vel_mean for f in fragments]))
             for i in range(len(fragments) - 1):
                 crossfade(fragments[i], fragments[i + 1])

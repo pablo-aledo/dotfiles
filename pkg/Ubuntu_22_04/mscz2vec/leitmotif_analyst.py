@@ -2,7 +2,17 @@
 """
 leitmotif_analyst.py — Leitmotif Analyst: identificación de leitmotifs y sus
 transformaciones en una obra MIDI
-(versión 1.2).
+(versión 1.3).
+
+v1.3 — menos falsos positivos y transformaciones bien nombradas:
+  · El umbral se sube, si hace falta, hasta lo que una ventana AL AZAR (con
+    los mismos intervalos y duraciones de la obra) casi nunca alcanza. Probar
+    8 formas de cada motivo contra cada ventana hacía coincidir al azar.
+    --no-null vuelve a los umbrales fijos.
+  · Aumentación y disminución se reconocen por la duración real (la huella
+    rítmica normalizada las confundía con el original) y la transposición se
+    distingue del original.
+  · Las apariciones no se solapan: gana la de mayor similitud.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -36,6 +46,7 @@ Opciones
   --threshold F       Umbral de similitud para detectar apariciones
                       (0-1, default: 0.55)
   --var-threshold F   Umbral para reconocer una variación (def: 0.50)
+  --no-null           Umbrales fijos, sin el ajuste frente al azar
   --top N             Número máximo de leitmotifs a identificar (def: 8)
   --report            Guardar reporte JSON
   --save-leitmotifs   Guardar forma fundamental de cada leitmotif como MIDI
@@ -65,6 +76,7 @@ midi              file  io=in ext=mid required  # Archivo MIDI de la obra a anal
 --max-bars        int   default=8 min=0 unit=compases  # Longitud máxima de leitmotif en compases
 --threshold       float default=0.55  # Umbral de similitud para forma original
 --var-threshold   float default=0.5  # Umbral de similitud para variaciones
+--no-null         bool  default=false  # No subir el umbral según lo que se obtiene al azar
 --top             int   default=8 min=0  # Número máximo de leitmotifs en modo automático
 --report          bool  default=false  # Guardar reporte JSON con el análisis completo
 --map-cols        int   default=1  # Compases por columna en el mapa de apariciones
@@ -138,7 +150,7 @@ try:
 except ImportError:
     SCIPY_OK = False
 
-VERSION = "1.2"
+VERSION = "1.3"
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  NOMBRES DESCRIPTIVOS PARA LAS VARIACIONES
@@ -1094,11 +1106,40 @@ def _fallback_motifs(notes: list, seq: list, tpb: int,
     return result
 
 
+def null_threshold(leitmotif: dict, variation_fps: dict, notes: list,
+                   tpb: int, window: int, samples: int = 4000,
+                   seed: int = 0) -> float:
+    """
+    Similitud que casi nunca alcanza una ventana aleatoria construida con los
+    intervalos y duraciones de la propia obra (como mucho ~0.5 falsos
+    positivos esperados en toda la pieza).
+    """
+    intervals = [b[0] - a[0] for a, b in zip(notes, notes[1:])]
+    durations = [n[3] for n in notes]
+    if len(intervals) < window:
+        return 0.0
+    rng = np.random.default_rng(seed)
+    refs = [leitmotif["fingerprint"]] + [fp for _, fp in variation_fps.values()]
+    sims = []
+    for _ in range(samples):
+        pitch, fake = 60, []
+        deltas = rng.choice(intervals, size=window)
+        for k, dur in enumerate(rng.choice(durations, size=window)):
+            fake.append((pitch, 80, 0, int(dur)))
+            pitch += int(deltas[k])
+        fp = make_fingerprint(fake, tpb)
+        sims.append(max(motif_similarity(ref, fp) for ref in refs))
+    n_windows = max(1, len(notes) - window + 1)
+    q = max(0.99, 1.0 - 0.5 / n_windows)
+    return min(1.0, float(np.quantile(sims, q)) + 0.001)
+
+
 def trace_leitmotif(leitmotif: dict, notes: list, tpb: int,
                      bar_ticks: int, total_ticks: int,
                      threshold: float = 0.55,
                      var_threshold: float = 0.50,
-                     verbose: bool = False) -> list:
+                     verbose: bool = False,
+                     use_null: bool = True) -> list:
     """
     Busca todas las apariciones de un leitmotif (y sus variaciones) a lo
     largo de la obra mediante sliding window.
@@ -1123,67 +1164,62 @@ def trace_leitmotif(leitmotif: dict, notes: list, tpb: int,
         except Exception:
             pass
 
-    appearances = []
     # La ventana tiene el mismo número de notas que el leitmotif
-    window = n_notes_motif
-    if window < 2:
-        window = 2
+    window = max(2, n_notes_motif)
+    floor = (null_threshold(leitmotif, variation_fps, notes, tpb, window)
+             if use_null else 0.0)
+    if floor >= 0.999:
+        floor = 0.999                      # solo coincidencias exactas
+    if verbose and floor:
+        print(f"    [{lm_id}] umbral frente al azar: {floor:.2f}")
+    ref_notes = leitmotif["notes"][:16]
+    ref_dur = float(np.mean([n[3] for n in ref_notes])) or 1.0
+    ref_pitch = ref_notes[0][0]
 
-    # Para evitar duplicados cercanos
-    MIN_DISTANCE_BARS = 1
-
+    candidates = []
     for start_idx in range(len(notes) - window + 1):
         window_notes = notes[start_idx: start_idx + window]
         w_fp = make_fingerprint(window_notes, tpb)
-        onset_tick = window_notes[0][2]
-        bar = tick_to_bar(onset_tick, bar_ticks)
+        ratio = float(np.mean([n[3] for n in window_notes[:16]])) / ref_dur
 
-        # --- Comprobar similitud con el original ---
+        best_type, best_sim = None, 0.0
         sim_orig = motif_similarity(fp_ref, w_fp)
-        best_type = None
-        best_sim = 0.0
-
-        if sim_orig >= threshold:
-            best_type = "original"
-            best_sim = sim_orig
-        else:
-            # --- Comprobar similitud con cada variación ---
-            for var_code, (var_name, var_fp) in variation_fps.items():
-                sim_var = motif_similarity(var_fp, w_fp)
-                if sim_var >= var_threshold and sim_var > best_sim:
-                    best_type = var_code
-                    best_sim = sim_var
-
+        if sim_orig >= max(threshold, floor):
+            best_type, best_sim = "original", sim_orig
+        for var_code, (_, var_fp) in variation_fps.items():
+            if var_code in ("V04", "V05", "V08"):
+                continue                   # se deciden por duración y altura
+            sim_var = motif_similarity(var_fp, w_fp)
+            if sim_var >= max(var_threshold, floor) and sim_var > best_sim:
+                best_type, best_sim = var_code, sim_var
         if best_type is None:
             continue
+        if best_type == "original":
+            if ratio >= 1.6:
+                best_type = "V04"
+            elif ratio <= 0.65:
+                best_type = "V05"
+            elif (window_notes[0][0] - ref_pitch) % 12:
+                best_type = "V08"
+        candidates.append((best_sim, start_idx, best_type, window_notes[0][2]))
 
-        # Comprobar que no hay ya una aparición muy cercana del mismo tipo
-        too_close = any(
-            a["bar"] == bar or
-            (a["type"] == best_type and abs(a["bar"] - bar) < MIN_DISTANCE_BARS)
-            for a in appearances
-        )
-        if too_close:
-            # Actualizar si la nueva similitud es mejor
-            for a in appearances:
-                if a["bar"] == bar and a["similarity"] < best_sim:
-                    a["type"] = best_type
-                    a["type_name"] = VARIATION_NAMES.get(best_type, best_type)
-                    a["similarity"] = round(best_sim, 3)
+    appearances, taken = [], []
+    for sim, start_idx, kind, onset_tick in sorted(candidates, key=lambda c: (-c[0], c[1])):
+        if any(abs(start_idx - other) <= window // 2 for other in taken):
             continue
-
-        type_name = VARIATION_NAMES.get(best_type, best_type)
+        taken.append(start_idx)
+        bar = tick_to_bar(onset_tick, bar_ticks)
+        type_name = VARIATION_NAMES.get(kind, kind)
         appearances.append({
             "bar":        bar,
-            "type":       best_type,
+            "type":       kind,
             "type_name":  type_name,
-            "similarity": round(best_sim, 3),
+            "similarity": round(sim, 3),
             "onset_tick": onset_tick,
             "note_idx":   start_idx,
         })
-
         if verbose:
-            print(f"    [{lm_id}] compás {bar:3d}: {type_name:<18} sim={best_sim:.2f}")
+            print(f"    [{lm_id}] compás {bar:3d}: {type_name:<18} sim={sim:.2f}")
 
     appearances.sort(key=lambda x: x["bar"])
     return appearances
@@ -1338,7 +1374,8 @@ def analyse(midi_path: str,
              save_all: bool = False,
              save_dir: str = None,
              verbose: bool = False,
-             voice: str = "skyline") -> dict:
+             voice: str = "skyline",
+             use_null: bool = True) -> dict:
     """
     Análisis completo de leitmotifs en un MIDI.
 
@@ -1417,6 +1454,7 @@ def analyse(midi_path: str,
             threshold=threshold,
             var_threshold=var_threshold,
             verbose=verbose,
+            use_null=use_null,
         )
         all_appearances[lm["id"]] = aprs
         n_orig = sum(1 for a in aprs if a["type"] == "original")
@@ -1599,6 +1637,8 @@ Ejemplos:
                    help="Umbral de similitud para forma original (default: 0.55)")
     p.add_argument("--var-threshold",  type=float, default=0.50,
                    help="Umbral de similitud para variaciones (default: 0.50)")
+    p.add_argument("--no-null",        action="store_true",
+                   help="No subir el umbral según lo que se obtiene al azar")
     p.add_argument("--top",            type=int,   default=8,
                    help="Número máximo de leitmotifs en modo automático (default: 8)")
     p.add_argument("--report",         action="store_true",
@@ -1664,6 +1704,7 @@ def main():
         save_dir=args.save_dir,
         verbose=args.verbose,
         voice=args.voice,
+        use_null=not args.no_null,
     )
 
 

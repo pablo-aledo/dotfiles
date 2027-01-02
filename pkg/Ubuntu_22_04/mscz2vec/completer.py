@@ -2,7 +2,18 @@
 """
 completer.py — Completer: continuación inteligente de obras musicales
 incompletas
-(versión 1.1).
+(versión 2.0).
+
+v2.0 — la continuación trabaja sobre la TEXTURA COMPLETA:
+  · La unidad es el compás con todas sus pistas. Se detecta el periodo del
+    fragmento y la continuación hereda acompañamiento, ritmo, instrumentos y
+    batería de los compases que tocan según ese periodo.
+  · Las estrategias melódicas solo aportan ALTURAS: el ritmo es el del
+    fuente y las notas en tiempo fuerte se ajustan al acorde que suena.
+  · Estrategia nueva «structural» (repite la estructura con variación).
+  · blend prueba todas las estrategias y avisa de las que fallan.
+  · La puntuación compara la continuación con las estadísticas del fuente
+    (antes premiaba notas repetidas).
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -13,6 +24,8 @@ tonalidad, ritmo, contorno melódico, curvas emocionales, densidad,
 registro, carácter y posición narrativa dentro de una forma mayor.
 
 ESTRATEGIAS DE COMPLETADO:
+[S0] structural  — Continúa el periodo detectado, con variación melódica en
+                   las partes débiles
 [S1] markov      — Cadena de Markov entrenada sobre el fragmento fuente
                    Continuación estilísticamente fiel, orgánica
 [S2] contour     — Extrapola el contorno melódico (arco, dirección)
@@ -58,11 +71,11 @@ Opciones
 ────────────────────────────────────────────────────────────────────────────
   fragmento.mid          MIDI de entrada (fragmento a completar)
   --bars N               Compases de continuación a generar (default: auto)
-  --strategy S           Estrategia: markov|contour|phrase|variation|
+  --strategy S           Estrategia: structural|markov|contour|phrase|variation|
                          harvest|narrative|evolve|blend (default: blend)
   --mode M               Modo: extend|fill|develop|recapitulate|coda
                          (default: extend)
-  --candidates N         Candidatos a generar y evaluar (default: 3)
+  --candidates N         Estrategias que prueba blend (default: 6)
   --fill-to FILE         MIDI destino para modo fill (A → ? → B)
   --collection DIR       Carpeta de MIDIs para estrategia harvest
   --arc NAME             Arco narrativo: hero|tragedy|romance|sonata|…
@@ -94,9 +107,9 @@ sin límite conocido. Se verifica contra el argparse con «suite_index.py lint
 [*]
 source               file  io=in ext=mid required  # MIDI de entrada (fragmento a completar)
 --bars               int   min=0 unit=compases alias=-b  # Compases a generar
---strategy           enum  default=blend values=markov|contour|phrase|variation|harvest|narrative|evolve|blend alias=-s
+--strategy           enum  default=blend values=structural|markov|contour|phrase|variation|harvest|narrative|evolve|blend alias=-s
 --mode               enum  default=extend values=extend|fill|develop|recapitulate|coda alias=-m
---candidates         int   default=3 min=0 alias=-c  # Candidatos a evaluar en modo blend
+--candidates         int   default=6 min=1 alias=-c  # Candidatos a evaluar en modo blend
 --fill-to            file  io=in ext=mid  # MIDI destino para modo fill (A → ? → B)
 --collection         dir   io=in  # Directorio de MIDIs para estrategia harvest
 --arc                enum  default=hero values=hero|tragedy|romance|mystery|meditation|rondo|sonata|custom
@@ -243,6 +256,7 @@ class Note:
     start: float     # beats (float)
     duration: float  # beats (float)
     channel: int = 0
+    track: int = 0
 
 
 @dataclass
@@ -390,60 +404,9 @@ def _snap_to_scale(pitch: int, scale_pcs: List[int]) -> int:
 def extract_dna_from_midi(midi_path: str, verbose: bool = False) -> SourceDNA:
     """
     Extrae el ADN musical completo de un MIDI.
-    Usa midi_dna_unified.UnifiedDNA si está disponible; si no, extracción propia.
     """
     dna = SourceDNA(path=midi_path)
-
-    # ── Intentar usar UnifiedDNA del ecosistema ───────────────────────────────
-    unified = _import_ecosystem('midi_dna_unified')
-    if unified and M21_OK:
-        try:
-            udna = unified.UnifiedDNA(midi_path)
-            udna.extract(verbose=False)
-
-            # Trasvasar datos al SourceDNA
-            dna.tempo_bpm = udna.tempo_bpm or 120.0
-            _ts = getattr(udna, 'time_sig', (4, 4)) or (4, 4)
-            dna.beats_per_bar = getattr(udna, 'beats_per_bar', None) or \
-                max(1, int(round(_ts[0] * 4 / _ts[1])))
-            dna.n_bars = udna.n_bars or 8
-            dna.total_beats = dna.n_bars * dna.beats_per_bar
-
-            if udna.key_obj:
-                tonic = udna.key_obj.tonic
-                if tonic:
-                    pc = CHROMATIC_SCALE.index(str(tonic.name).replace('-','b').replace('##','').rstrip('#'))
-                    dna.key_root = 60 + pc
-                mode_str = str(getattr(udna.key_obj, 'mode', 'major')).lower()
-                dna.key_mode = mode_str if mode_str in MODE_INTERVALS else 'major'
-
-            if udna.pitches:
-                dna.pitches = list(udna.pitches)
-                dna.intervals = list(udna.intervals) if udna.intervals else []
-                dna.durations = list(udna.durations) if udna.durations else []
-
-            if udna.tension_curve:
-                dna.tension_curve = list(udna.tension_curve)
-            if udna.arousal_curve:
-                dna.arousal_curve = list(udna.arousal_curve)
-
-            # Markov del ecosistema
-            if udna.markov and udna.markov.transitions:
-                dna.markov_transitions = dict(udna.markov.transitions)
-                dna.markov_starts = list(udna.markov.start_states.keys())
-                dna.markov_unigram = dict(getattr(udna.markov, 'unigram', {}))
-                dna.markov_copy_ngrams = list(getattr(udna.markov, 'copy_ngrams', []))
-
-            if verbose:
-                print(f"  [DNA] Extraído con UnifiedDNA: {len(dna.pitches)} notas, "
-                      f"tonalidad {dna.key_root%12}={CHROMATIC_SCALE[dna.key_root%12]} {dna.key_mode}, "
-                      f"tempo {dna.tempo_bpm:.0f} BPM")
-        except Exception as e:
-            if verbose:
-                print(f"  [DNA] UnifiedDNA falló ({e}), usando extracción propia")
-            _extract_dna_own(midi_path, dna, verbose)
-    else:
-        _extract_dna_own(midi_path, dna, verbose)
+    _extract_dna_own(midi_path, dna, verbose)
 
     # ── Post-procesar ADN ─────────────────────────────────────────────────────
     _compute_dna_statistics(dna)
@@ -1004,15 +967,14 @@ def strategy_phrase(dna: SourceDNA, n_bars: int, mode: str,
             motif = _notes_to_phrase_motif(dna, phrase_builder)
             if motif:
                 key_str = f"{CHROMATIC_SCALE[dna.key_root % 12]} {dna.key_mode}"
-                root_pc = dna.key_root % 12
                 form_type = _mode_to_phrase_form(mode)
                 try:
                     result = phrase_builder.build_phrase(
                         motif=motif,
-                        root_pc=root_pc,
-                        mode=dna.key_mode,
+                        key=key_str,
                         form=form_type,
                         bars=n_bars,
+                        beats_per_bar=dna.beats_per_bar,
                         seed=seed,
                     )
                     notes = _phrase_result_to_notes(result, dna)
@@ -1022,11 +984,10 @@ def strategy_phrase(dna: SourceDNA, n_bars: int, mode: str,
                                   f"({form_type}): {len(notes)} notas")
                         return notes
                 except Exception as e:
-                    if verbose:
-                        print(f"  [Phrase] phrase_builder falló ({e}), "
-                              "usando frase sintáctica propia")
-        except Exception:
-            pass
+                    print(f"  [AVISO] phrase_builder falló ({e}); "
+                          "uso la frase sintáctica propia")
+        except Exception as e:
+            print(f"  [AVISO] no se pudo usar phrase_builder ({e})")
 
     # Frase sintáctica propia: consecuente que responde al antecedente
     return _generate_consequent(dna, n_bars, mode, seed, verbose)
@@ -1520,55 +1481,245 @@ def strategy_evolve(dna: SourceDNA, n_bars: int, mode: str,
     return strategy_markov(dna, n_bars, mode, position, seed, verbose)
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+#  TEXTURA COMPLETA (v2.0): compases con todas sus pistas
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class Texture:
+    bar_len: float                  # negras por compás
+    n_bars: int
+    melody: Dict[int, List[Note]]   # compás -> línea melódica (inicio relativo)
+    backing: Dict[int, List[Note]]  # compás -> resto de notas (inicio relativo)
+    melody_track: int
+    period: int                     # compases
+    period_sim: float
+
+
+def read_texture(path: str) -> Texture:
+    """Lee el MIDI conservando pista y canal de cada nota y lo parte en compases."""
+    mid = mido.MidiFile(path)
+    tpb = mid.ticks_per_beat
+    num, den, notes = 4, 4, []
+    seen_ts = False
+    for ti, track in enumerate(mid.tracks):
+        t, active = 0, defaultdict(list)
+        for msg in track:
+            t += msg.time
+            if msg.type == 'time_signature' and not seen_ts:
+                num, den, seen_ts = msg.numerator, msg.denominator, True
+            elif msg.type == 'note_on' and msg.velocity > 0:
+                active[(msg.channel, msg.note)].append((t, msg.velocity))
+            elif msg.type in ('note_off', 'note_on') and active.get((msg.channel, msg.note)):
+                st, vel = active[(msg.channel, msg.note)].pop(0)
+                if (t - st) / tpb > 0.05:
+                    notes.append(Note(msg.note, vel, st / tpb, (t - st) / tpb,
+                                      msg.channel, ti))
+    bar_len = num * 4.0 / den
+    end = max((n.start + n.duration for n in notes), default=bar_len)
+    n_bars = max(1, int(math.ceil((end - 0.05) / bar_len)))
+
+    pitched = [n for n in notes if n.channel != 9]
+    by_track = defaultdict(list)
+    for n in pitched:
+        by_track[n.track].append(n)
+    melody_track, line = 0, []
+    if by_track:
+        most = max(len(v) for v in by_track.values())
+        cands = [t for t, v in by_track.items() if len(v) >= 0.25 * most]
+        melody_track = max(cands, key=lambda t: sum(n.pitch for n in by_track[t]) / len(by_track[t]))
+        line = _skyline_notes(by_track[melody_track])
+    in_line = {id(n) for n in line}
+    melody, backing = defaultdict(list), defaultdict(list)
+    for n in notes:
+        bar = min(n_bars - 1, int((n.start + 0.02) // bar_len))
+        rel = Note(n.pitch, n.velocity, max(0.0, n.start - bar * bar_len),
+                   n.duration, n.channel, n.track)
+        (melody if id(n) in in_line else backing)[bar].append(rel)
+    for d in (melody, backing):
+        for v in d.values():
+            v.sort(key=lambda n: (n.start, n.pitch))
+    period, sim = _detect_period(melody, backing, n_bars)
+    return Texture(bar_len, n_bars, melody, backing, melody_track, period, sim)
+
+
+def _bar_signature(melody, backing, b):
+    return {(round(n.start * 4), n.pitch, n.channel == 9)
+            for n in melody.get(b, []) + backing.get(b, [])}
+
+
+def _detect_period(melody, backing, n_bars):
+    """Periodo más corto cuyos compases se parecen; si no hay, la última frase."""
+    sigs = [_bar_signature(melody, backing, b) for b in range(n_bars)]
+    harm = [{p % 12 for _, p, drum in s if not drum} for s in sigs]
+    def jac(a, b):
+        return len(a & b) / len(a | b) if (a | b) else 1.0
+    scores = {}
+    for p in (1, 2, 4, 8, 16):
+        if p * 2 > n_bars:
+            break
+        pairs = range(p, n_bars)
+        scores[p] = sum(0.5 * jac(sigs[i], sigs[i - p]) + 0.5 * jac(harm[i], harm[i - p])
+                        for i in pairs) / len(pairs)
+    if scores:
+        best = max(scores.values())
+        if best >= 0.45:
+            p = min(q for q, v in scores.items() if v >= best - 0.05)
+            return p, scores[p]
+    for p in (8, 4, 2, 1):
+        if p <= n_bars:
+            return p, 0.0
+    return 1, 0.0
+
+
+def _source_bar(tex: Texture, k: int) -> int:
+    """Compás del fuente que corresponde al compás k de la continuación."""
+    return tex.n_bars - tex.period + (k % tex.period)
+
+
+def _chord_pcs(tex: Texture, b: int, onset: float) -> set:
+    return {n.pitch % 12 for n in tex.backing.get(b, [])
+            if n.channel != 9 and n.start <= onset + 0.02 < n.start + n.duration}
+
+
+def _nearest_pc(pitch: int, pcs: set) -> int:
+    for d in (0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, 6):
+        if (pitch + d) % 12 in pcs:
+            return pitch + d
+    return pitch
+
+
+def build_continuation(tex: Texture, dna: SourceDNA, n_bars: int,
+                       pitches: Optional[List[int]], seed: int) -> List[Note]:
+    """Monta la continuación: acompañamiento y ritmo del fuente; alturas de la
+    estrategia (pitches) o, si es None, las del fuente con variación."""
+    rng = random.Random(seed)
+    out, idx = [], 0
+    lo, hi = dna.pitch_min - 3, dna.pitch_max + 3
+    for k in range(n_bars):
+        b = _source_bar(tex, k)
+        t0 = k * tex.bar_len
+        for n in tex.backing.get(b, []):
+            out.append(Note(n.pitch, n.velocity, t0 + n.start, n.duration, n.channel, n.track))
+        slots = tex.melody.get(b, [])
+        for i, n in enumerate(slots):
+            strong = abs(n.start) < 0.1 or abs(n.start - tex.bar_len / 2) < 0.1
+            pitch = n.pitch
+            if pitches is not None:
+                if pitches:
+                    pitch = pitches[idx % len(pitches)]
+                    idx += 1
+                while pitch < lo:
+                    pitch += 12
+                while pitch > hi:
+                    pitch -= 12
+            elif (k >= min(tex.period, n_bars // 2) and not strong
+                  and i + 1 < len(slots) and rng.random() < 0.35):
+                # variación: nota de escala vecina, entre la anterior y la siguiente
+                step = rng.choice((-2, -1, 1, 2))
+                pitch = _snap_to_scale(n.pitch + step, dna.scale_pitches)
+            chord = _chord_pcs(tex, b, n.start)
+            if chord and (strong and (pitches is not None) or
+                          k == n_bars - 1 and i == len(slots) - 1):
+                pitch = _nearest_pc(pitch, chord)
+            out.append(Note(max(0, min(127, pitch)), n.velocity, t0 + n.start,
+                            n.duration, n.channel, n.track))
+    return out
+
+
+def write_midi_tracks(source_path: str, notes: List[Note], out_path: str,
+                      tex: Texture, append: bool, tempo_bpm: Optional[float] = None):
+    """Escribe la continuación en las MISMAS pistas e instrumentos del fuente."""
+    src = mido.MidiFile(source_path)
+    tpb = src.ticks_per_beat
+    offset = int(round(tex.n_bars * tex.bar_len * tpb)) if append else 0
+    out = mido.MidiFile(type=src.type, ticks_per_beat=tpb)
+    for ti, track in enumerate(src.tracks):
+        events, t = [], 0
+        for msg in track:
+            t += msg.time
+            if msg.type == 'end_of_track':
+                continue
+            is_note = msg.type in ('note_on', 'note_off')
+            if append:
+                events.append((t, 1, msg.copy()))
+            elif not is_note and (msg.is_meta or t == 0 or msg.type == 'program_change'):
+                if msg.type == 'set_tempo' and tempo_bpm:
+                    msg = msg.copy(tempo=mido.bpm2tempo(tempo_bpm))
+                events.append((0, 1, msg.copy()))
+        for n in notes:
+            if n.track != ti and not (n.track >= len(src.tracks) and ti == len(src.tracks) - 1):
+                continue
+            a = offset + int(round(n.start * tpb))
+            z = offset + max(int(round((n.start + n.duration) * tpb)), int(round(n.start * tpb)) + 1)
+            events.append((a, 2, mido.Message('note_on', note=n.pitch, velocity=max(1, min(127, n.velocity)), channel=n.channel)))
+            events.append((z, 0, mido.Message('note_off', note=n.pitch, velocity=0, channel=n.channel)))
+        events.sort(key=lambda e: (e[0], e[1]))
+        new, prev = mido.MidiTrack(), 0
+        for tick, _, msg in events:
+            new.append(msg.copy(time=tick - prev))
+            prev = tick
+        out.tracks.append(new)
+    out.save(_ensure_parent(out_path))
+
+
 def strategy_blend(dna: SourceDNA, n_bars: int, mode: str,
                    position: float, seed: int, verbose: bool,
                    collection_dir: Optional[str] = None,
                    arc: str = 'hero',
-                   n_candidates: int = 3) -> List[Note]:
+                   n_candidates: int = 6,
+                   tex: Optional[Texture] = None) -> List[Note]:
     """
-    [S8] Combina todas las estrategias disponibles y elige la mejor
-    según score de coherencia musical y compatibilidad con el fuente.
+    [S8] Prueba las estrategias (todas por defecto), monta cada una sobre la
+    textura del fuente y elige la que mejor conserva sus estadísticas.
     """
-    strategies = [
-        ('markov',    lambda s: strategy_markov(dna, n_bars, mode, position, s, verbose)),
-        ('contour',   lambda s: strategy_contour(dna, n_bars, mode, position, s, verbose)),
-        ('phrase',    lambda s: strategy_phrase(dna, n_bars, mode, position, s, verbose)),
-        ('variation', lambda s: strategy_variation(dna, n_bars, mode, position, s, verbose)),
-        ('narrative', lambda s: strategy_narrative(dna, n_bars, mode, position, s, verbose, arc)),
-    ]
-
-    if verbose:
-        print(f"  [Blend] Probando {min(n_candidates, len(strategies))} estrategias...")
-
+    tex = tex or read_texture(dna.path)
+    names = ['structural', 'markov', 'contour', 'phrase', 'variation', 'narrative']
+    if collection_dir:
+        names.append('harvest')
+        n_candidates = max(n_candidates, len(names))
     candidates = []
-    used_strategies = strategies[:n_candidates]
-
-    for i, (name, fn) in enumerate(used_strategies):
+    for i, name in enumerate(names[:max(1, n_candidates)]):
         try:
-            notes = fn(seed + i * 137)
+            notes = run_strategy(name, tex, dna, n_bars, mode, position,
+                                 seed + i * 137, verbose, collection_dir, arc)
             if notes:
-                score = score_continuation(notes, dna, n_bars)
+                score = score_continuation(notes, dna, n_bars, tex)
                 candidates.append((name, notes, score))
                 if verbose:
-                    print(f"  [Blend] {name}: score={score:.3f}, "
-                          f"{len(notes)} notas")
+                    print(f"  [Blend] {name}: score={score:.3f}, {len(notes)} notas")
         except Exception as e:
-            if verbose:
-                print(f"  [Blend] {name} falló: {e}")
-
+            print(f"  [AVISO] la estrategia {name} falló: {e}")
     if not candidates:
-        return strategy_markov(dna, n_bars, mode, position, seed, verbose)
-
-    # Elegir el mejor
+        return build_continuation(tex, dna, n_bars, None, seed)
     best_name, best_notes, best_score = max(candidates, key=lambda x: x[2])
-    if verbose:
-        print(f"  [Blend] ✓ Mejor estrategia: {best_name} (score={best_score:.3f})")
-
+    print(f"[Completer] Estrategia elegida: {best_name} (score={best_score:.3f})")
     return best_notes
 
 
+def run_strategy(name: str, tex: Texture, dna: SourceDNA, n_bars: int, mode: str,
+                 position: float, seed: int, verbose: bool,
+                 collection_dir: Optional[str] = None, arc: str = 'hero') -> List[Note]:
+    if name == 'structural':
+        return build_continuation(tex, dna, n_bars, None, seed)
+    fns = {
+        'markov':    lambda: strategy_markov(dna, n_bars, mode, position, seed, verbose),
+        'contour':   lambda: strategy_contour(dna, n_bars, mode, position, seed, verbose),
+        'phrase':    lambda: strategy_phrase(dna, n_bars, mode, position, seed, verbose),
+        'variation': lambda: strategy_variation(dna, n_bars, mode, position, seed, verbose),
+        'harvest':   lambda: strategy_harvest(dna, n_bars, mode, position, seed, verbose, collection_dir),
+        'narrative': lambda: strategy_narrative(dna, n_bars, mode, position, seed, verbose, arc),
+        'evolve':    lambda: strategy_evolve(dna, n_bars, mode, position, seed, verbose),
+    }
+    line = fns[name]()
+    if not line:
+        return []
+    pitches = [n.pitch for n in sorted(line, key=lambda n: n.start)]
+    return build_continuation(tex, dna, n_bars, pitches, seed)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
-#  DISEÑO DE CURVAS DE TENSIÓN PARA LA CONTINUACIÓN
+#  SCORING DE CALIDAD
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _design_continuation_tension(dna: SourceDNA, n_bars: int,
@@ -1620,92 +1771,57 @@ def _design_continuation_tension(dna: SourceDNA, n_bars: int,
     return [dna.tension_mean] * n_bars
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  SCORING DE CALIDAD
-# ═══════════════════════════════════════════════════════════════════════════════
+def _line_profile(line: List[Note], scale: set) -> Tuple[List[float], float]:
+    hist = [0.0] * 5
+    for x, y in zip(line, line[1:]):
+        d = abs(y.pitch - x.pitch)
+        hist[0 if d == 0 else 1 if d <= 2 else 2 if d <= 4 else 3 if d <= 7 else 4] += 1
+    total = sum(hist) or 1.0
+    in_scale = sum(n.pitch % 12 in scale for n in line) / max(1, len(line))
+    return [h / total for h in hist], in_scale
 
-def score_continuation(notes: List[Note], dna: SourceDNA, n_bars: int) -> float:
+
+def score_continuation(notes: List[Note], dna: SourceDNA, n_bars: int,
+                       tex: Optional[Texture] = None) -> float:
     """
-    Puntúa la calidad de una continuación.
-    Combina múltiples métricas de coherencia musical.
+    Cuánto conserva la continuación las estadísticas melódicas del fuente:
+    reparto de intervalos (incluidas las notas repetidas), notas de la escala,
+    apoyo en el acorde, registro y enlace con la última nota. Mide coherencia,
+    no calidad.
     """
     if not notes:
         return 0.0
+    tex = tex or read_texture(dna.path)
+    scale = set(dna.scale_pitches)
+    src = [Note(n.pitch, n.velocity, b * tex.bar_len + n.start, n.duration, n.channel, n.track)
+           for b in sorted(tex.melody) for n in tex.melody[b]]
+    line = sorted((n for n in notes if n.track == tex.melody_track and n.channel != 9),
+                  key=lambda n: (n.start, -n.pitch))
+    line = _skyline_notes(line)
+    if not src or not line:
+        return 0.0
 
-    score = 0.0
-    weights = 0.0
+    def fit(seq, barmap):
+        hits = total = 0
+        for n in seq:
+            k = int((n.start + 0.02) // tex.bar_len)
+            chord = _chord_pcs(tex, barmap(k), n.start - k * tex.bar_len)
+            if chord:
+                total += 1
+                hits += n.pitch % 12 in chord
+        return hits / total if total else 1.0
 
-    pitches = [n.pitch for n in notes]
-    durations = [n.duration for n in notes]
-    velocities = [n.velocity for n in notes]
-
-    # 1. Compatibilidad tonal (% de notas en la escala)
-    scale_pcs = set(dna.scale_pitches)
-    in_scale = sum(1 for p in pitches if p % 12 in scale_pcs)
-    tonal_score = in_scale / len(pitches)
-    score += tonal_score * 0.25
-    weights += 0.25
-
-    # 2. Coherencia de rango (diferencia de pitch_mean con el fuente)
-    cont_mean = sum(pitches) / len(pitches)
-    range_diff = abs(cont_mean - dna.pitch_mean) / max(dna.pitch_range, 1)
-    range_score = max(0.0, 1.0 - range_diff)
-    score += range_score * 0.15
-    weights += 0.15
-
-    # 3. Suavidad del contorno (evitar saltos excesivos)
-    if len(pitches) > 1:
-        intervals = [abs(pitches[i+1] - pitches[i]) for i in range(len(pitches)-1)]
-        large_leaps = sum(1 for iv in intervals if iv > 7)
-        smoothness = 1.0 - (large_leaps / len(intervals))
-        score += smoothness * 0.15
-        weights += 0.15
-
-    # 4. Variedad rítmica
-    if durations:
-        dur_set = set(round(d * 4) / 4 for d in durations)
-        rhythm_variety = min(1.0, len(dur_set) / 4)
-        score += rhythm_variety * 0.10
-        weights += 0.10
-
-    # 5. Coherencia de densidad con el fuente
-    total_beats = n_bars * dna.beats_per_bar
-    cont_density = len(notes) / total_beats
-    density_ratio = min(cont_density, dna.density) / max(cont_density, dna.density, 0.01)
-    score += density_ratio * 0.15
-    weights += 0.15
-
-    # 6. Conexión con el final del fuente (primera nota de la continuación)
-    if pitches and dna.last_pitch:
-        first_interval = abs(pitches[0] - dna.last_pitch)
-        connection_score = 1.0 if first_interval <= 2 else (
-            0.7 if first_interval <= 5 else 0.4 if first_interval <= 7 else 0.1
-        )
-        score += connection_score * 0.20
-        weights += 0.20
-
-    # Normalizar
-    if weights > 0:
-        score = score / weights
-    else:
-        score = 0.5
-
-    # Usar score_candidate del ecosistema si disponible (más sofisticado)
-    unified = _import_ecosystem('midi_dna_unified')
-    if unified and M21_OK and dna.key_mode in ('major', 'minor'):
-        try:
-            key_str = f"{CHROMATIC_SCALE[dna.key_root % 12]} {dna.key_mode}"
-            key_obj = m21.key.Key(CHROMATIC_SCALE[dna.key_root % 12], dna.key_mode)
-            notes_fmt = [(n.pitch, n.velocity, n.start, n.duration, n.channel)
-                         for n in notes]
-            eco_score = unified.score_candidate(notes_fmt, [], key_obj)
-            if eco_score and eco_score > 0:
-                # Blend entre nuestra métrica y la del ecosistema
-                score = 0.4 * score + 0.6 * min(1.0, eco_score / 10.0)
-        except Exception:
-            pass
-
-    return score
+    h_src, sc_src = _line_profile(src, scale)
+    h_new, sc_new = _line_profile(line, scale)
+    intervals = 1.0 - sum(abs(x - y) for x, y in zip(h_src, h_new)) / 2.0
+    tonal = 1.0 - min(1.0, abs(sc_src - sc_new) * 3)
+    harmony = 1.0 - min(1.0, abs(fit(src, lambda k: k) - fit(line, lambda k: _source_bar(tex, k))))
+    mean_src = sum(n.pitch for n in src) / len(src)
+    mean_new = sum(n.pitch for n in line) / len(line)
+    register = max(0.0, 1.0 - abs(mean_src - mean_new) / 12.0)
+    leap = abs(line[0].pitch - src[-1].pitch)
+    link = 1.0 if leap <= 4 else 0.6 if leap <= 7 else 0.2
+    return 0.35 * intervals + 0.20 * tonal + 0.25 * harmony + 0.10 * register + 0.10 * link
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2025,7 +2141,7 @@ def complete(
     strategy: str = 'blend',
     mode: str = 'extend',
     n_bars: Optional[int] = None,
-    candidates: int = 3,
+    candidates: int = 6,
     fill_to: Optional[str] = None,
     collection_dir: Optional[str] = None,
     arc: str = 'hero',
@@ -2086,32 +2202,40 @@ def complete(
               f"bars={n_bars}, posición={position:.2f}")
 
     # ── Seleccionar y ejecutar estrategia ─────────────────────────────────────
-    strategy_fns = {
-        'markov':    lambda: strategy_markov(dna, n_bars, mode, position, seed, verbose),
-        'contour':   lambda: strategy_contour(dna, n_bars, mode, position, seed, verbose),
-        'phrase':    lambda: strategy_phrase(dna, n_bars, mode, position, seed, verbose),
-        'variation': lambda: strategy_variation(dna, n_bars, mode, position, seed, verbose),
-        'harvest':   lambda: strategy_harvest(dna, n_bars, mode, position, seed, verbose, collection_dir),
-        'narrative': lambda: strategy_narrative(dna, n_bars, mode, position, seed, verbose, arc),
-        'evolve':    lambda: strategy_evolve(dna, n_bars, mode, position, seed, verbose),
-        'blend':     lambda: strategy_blend(dna, n_bars, mode, position, seed, verbose,
-                                             collection_dir, arc, candidates),
-    }
-
-    fn = strategy_fns.get(strategy, strategy_fns['blend'])
+    tex = read_texture(source_path)
+    if tex.period_sim:
+        print(f"[Completer] Periodo detectado: {tex.period} compases "
+              f"(similitud {tex.period_sim:.2f})")
     print(f"[Completer] Generando continuación ({strategy})...")
-    notes = fn()
+    if strategy == 'blend':
+        notes = strategy_blend(dna, n_bars, mode, position, seed, verbose,
+                               collection_dir, arc, candidates, tex)
+    else:
+        notes = run_strategy(strategy, tex, dna, n_bars, mode, position, seed,
+                             verbose, collection_dir, arc)
 
     if not notes:
-        print("[Completer] ⚠ Estrategia no produjo notas; usando Markov de fallback")
-        notes = strategy_markov(dna, n_bars, mode, position, seed + 999, verbose)
+        print("[Completer] ⚠ La estrategia no produjo notas; uso la estructural")
+        notes = build_continuation(tex, dna, n_bars, None, seed)
 
     # ── Añadir coda/cadencia final si se solicita ─────────────────────────────
     if end_with:
-        notes = _append_ending(notes, dna, end_with, n_bars, seed)
+        n_before = len(notes)
+        line = sorted((n for n in notes if n.track == tex.melody_track and n.channel != 9),
+                      key=lambda n: n.start)
+        if end_with == 'fade':
+            notes = _append_ending(sorted(notes, key=lambda n: n.start), dna, end_with, n_bars, seed)
+        elif line:
+            extra = _append_ending(list(line), dna, end_with, n_bars, seed)[len(line):]
+            end_beat = max(n.start + n.duration for n in notes)
+            shift = end_beat - extra[0].start if extra else 0.0
+            for n in extra:
+                n.start += shift
+                n.track, n.channel = tex.melody_track, line[-1].channel
+            notes = notes[:n_before] + extra
 
     # ── Calcular score ────────────────────────────────────────────────────────
-    score = score_continuation(notes, dna, n_bars)
+    score = score_continuation(notes, dna, n_bars, tex)
 
     # ── Determinar ruta de salida ─────────────────────────────────────────────
     if output_path is None:
@@ -2119,27 +2243,11 @@ def complete(
         suffix = f'_{mode}' if mode != 'extend' else '_completed'
         output_path = f"{base}{suffix}.mid"
 
-    # ── Guardar la continuación ───────────────────────────────────────────────
-    cont_path = output_path
-    if append and not no_stitch:
-        # Guardar continuación en temporal y luego concatenar
-        cont_path = output_path.replace('.mid', '_cont_only.mid')
-
-    save_midi(notes, cont_path, dna.tempo_bpm,
-              time_sig=(dna.beats_per_bar, 4))
-    print(f"[Completer] Continuación guardada: {cont_path}")
-
-    # ── Concatenar con el fuente si --append ──────────────────────────────────
-    if append and not no_stitch:
-        print(f"[Completer] Uniendo fuente + continuación...")
-        concatenate_midis(source_path, cont_path, output_path, verbose)
-        # Limpiar temporal
-        if os.path.exists(cont_path) and cont_path != output_path:
-            os.remove(cont_path)
-        print(f"[Completer] ✓ Obra completa guardada: {output_path}")
-    elif no_stitch:
-        output_path = cont_path
-        print(f"[Completer] ✓ Solo continuación: {output_path}")
+    # ── Guardar (mismas pistas e instrumentos que el fuente) ──────────────────
+    full = append and not no_stitch
+    write_midi_tracks(source_path, notes, output_path, tex, full, tempo_override)
+    print(f"[Completer] ✓ {'Obra completa' if full else 'Solo continuación'} "
+          f"guardada: {output_path}")
 
     # ── Exportar fingerprint si se solicita ───────────────────────────────────
     if export_fingerprint:
@@ -2277,27 +2385,26 @@ def complete_fill(source_a: str, source_b: str,
     dna_a.tension_curve = bridge_tension
 
     # Usar blend pero con orientación hacia B
-    notes = strategy_blend(
-        dna_a, n_bars, 'fill', 0.5, seed, verbose,
-        n_candidates=3
-    )
+    tex_a = read_texture(source_a)
+    notes = strategy_blend(dna_a, n_bars, 'fill', 0.5, seed, verbose, tex=tex_a)
 
     # Ajustar el final hacia la tonalidad de B
     if notes:
         scale_pcs_b = _get_scale_pitches(dna_b.key_root, dna_b.key_mode)
-        for i, n in enumerate(notes[-max(3, len(notes)//5):]):
+        tail = [n for n in sorted(notes, key=lambda n: n.start)
+                if n.track == tex_a.melody_track and n.channel != 9]
+        for i, n in enumerate(tail[-max(3, len(notes)//5):]):
             progress = i / max(1, len(notes) // 5)
             n.pitch = int(n.pitch * (1-progress) +
                           _snap_to_scale(n.pitch, scale_pcs_b) * progress)
 
-    score = score_continuation(notes, dna_a, n_bars)
+    score = score_continuation(notes, dna_a, n_bars, tex_a)
 
     if output_path is None:
         base_a = source_a.replace('.mid', '').replace('.midi', '')
         output_path = f"{base_a}_fill.mid"
 
-    save_midi(notes, output_path, dna_a.tempo_bpm,
-              time_sig=(dna_a.beats_per_bar, 4))
+    write_midi_tracks(source_a, notes, output_path, tex_a, append=False)
 
     # Si hay stitcher, ensamblar A + fill + B
     full_path = output_path.replace('_fill.mid', '_full.mid')
@@ -2328,7 +2435,7 @@ def complete_fill(source_a: str, source_b: str,
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description='Completer v1.1 — Continuación inteligente de obras MIDI',
+        description='Completer v2.0 — Continuación inteligente de obras MIDI',
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog='Códigos de salida (contrato de la suite): 0 = ejecución correcta, aunque haya hallazgos; 1 = error de ejecución o de entrada; 2 = uso incorrecto o entrada ilegible; 3 = hallazgos o puerta no superada (con --strict, o en los modos cuyo fin es validar).')
 
     p.add_argument('source', help='MIDI de entrada (fragmento a completar)')
@@ -2336,7 +2443,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--bars', '-b', type=int, default=None,
                    help='Compases a generar (default: auto según fuente y modo)')
     p.add_argument('--strategy', '-s',
-                   choices=['markov','contour','phrase','variation',
+                   choices=['structural','markov','contour','phrase','variation',
                             'harvest','narrative','evolve','blend'],
                    default='blend',
                    help='Estrategia de completado (default: blend)')
@@ -2344,8 +2451,8 @@ def build_parser() -> argparse.ArgumentParser:
                    choices=['extend','fill','develop','recapitulate','coda'],
                    default='extend',
                    help='Modo de completado (default: extend)')
-    p.add_argument('--candidates', '-c', type=int, default=3,
-                   help='Candidatos a evaluar en modo blend (default: 3)')
+    p.add_argument('--candidates', '-c', type=int, default=6,
+                   help='Estrategias que prueba blend (default: 6, todas)')
 
     p.add_argument('--fill-to', metavar='FILE',
                    help='MIDI destino para modo fill (A → ? → B)')

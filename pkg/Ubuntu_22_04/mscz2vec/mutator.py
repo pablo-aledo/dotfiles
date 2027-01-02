@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """
 mutator.py — Mutator: mutación semántica de MIDIs guiada por lenguaje natural
-(versión 1.1).
+(versión 1.2).
+
+v1.2 — el motor direct también AÑADE material sacado del propio MIDI: más
+densidad = acompañamiento arpegiado o rearticulado; más ornamentación (antes
+delegada en variation_engine) = notas de paso y bordaduras en la melodía.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -16,7 +20,7 @@ FLUJO:
 [3] Resuelve deltas relativos sobre el estado actual
 [4] Aplica los parámetros EDITANDO las notas del original (--engine direct,
     default: modo/tónica, tempo, dinámica, registro, swing, aclarado de
-    densidad y --scope). Lo que exige material nuevo se avisa; con
+    densidad, ornamentación y --scope). Lo que no sabe hacer se avisa; con
     --engine dna se regenera con midi_dna_unified. Necesita mu_core.py.
       python mutator.py obra.mid "más oscuro" --scope 8:16
       python mutator.py obra.mid "más urgente" --engine dna
@@ -1534,6 +1538,125 @@ def _remap_pitch(pitch: int, tonic_pc: int, old_mode: str, new_mode: str,
     return max(0, min(127, pitch + transpose))
 
 
+def _add_material(tracks: list, tpb: int, lo: float, hi: float, density: float,
+                  ornament: float, tonic_pc: int, mode: str) -> tuple[int, int]:
+    """
+    Añade material derivado del propio MIDI, sin cambiar la armonía ni la forma:
+      densidad      -> el acompañamiento sostenido se arpegia / rearticula
+      ornamentación -> notas de paso o bordaduras al final de notas largas de la melodía
+    Devuelve (notas añadidas al acompañamiento, notas añadidas a la melodía).
+    """
+    notes = []                                    # [pista, i_on, i_off]
+    for ti, events in enumerate(tracks):
+        open_notes = {}
+        for i, (_, msg) in enumerate(events):
+            if msg.type == "note_on" and msg.velocity > 0:
+                open_notes.setdefault((msg.channel, msg.note), []).append(i)
+            elif msg.type in ("note_off", "note_on"):
+                stack = open_notes.get((msg.channel, msg.note))
+                if stack and msg.channel != 9:
+                    notes.append((ti, stack.pop(0), i))
+    if not notes:
+        return 0, 0
+
+    def info(n):
+        ti, on, off = n
+        return tracks[ti][on][0], tracks[ti][off][0], tracks[ti][on][1]
+
+    groups = {}
+    for n in notes:
+        groups.setdefault((n[0], info(n)[2].channel), []).append(n)
+    most = max(len(v) for v in groups.values())
+    main = max((k for k, v in groups.items() if len(v) >= 0.25 * most),
+               key=lambda k: sum(info(n)[2].note for n in groups[k]) / len(groups[k]))
+    top = {}
+    for n in groups[main]:
+        t, _, msg = info(n)
+        if t not in top or msg.note > info(top[t])[2].note:
+            top[t] = n
+    melody = sorted(top.values(), key=lambda n: info(n)[0])
+    in_melody = set(melody)
+
+    new_events = [[] for _ in tracks]
+
+    def add(ti, a, z, template, pitch, velocity):
+        new_events[ti].append([a, template.copy(note=pitch, velocity=max(1, velocity))])
+        new_events[ti].append([z, mido.Message("note_off", channel=template.channel,
+                                               note=pitch, velocity=0)])
+
+    def shorten(n, new_end):
+        ti, _, off = n
+        tracks[ti][off][0] = new_end
+
+    orn = 0
+    scale = [(tonic_pc + st) % 12 for st in _MODE_STEPS.get(mode, _MODE_STEPS["major"])]
+    if ornament > 0.05:
+        acc = 0.0
+        for n, nxt in zip(melody, melody[1:] + [None]):
+            start, end, msg = info(n)
+            if not lo <= start < hi or end - start < tpb:
+                continue
+            acc += min(1.0, ornament * 2.5)
+            if acc < 1.0:
+                continue
+            acc -= 1.0
+            target = info(nxt)[2].note if nxt else msg.note
+            between = [p for p in range(min(msg.note, target) + 1, max(msg.note, target))
+                       if p % 12 in scale]
+            if between:
+                pitch = min(between, key=lambda p: abs(p - target))
+            else:
+                pitch = next(p for p in range(msg.note + 1, msg.note + 5) if p % 12 in scale)
+            cut = end - min(tpb // 2, (end - start) // 2)
+            shorten(n, cut)
+            add(n[0], cut, end, msg, min(127, pitch), msg.velocity - 10)
+            orn += 1
+
+    dense = 0
+    if density > 0.05:
+        step = tpb // 2 if density >= 0.25 else tpb
+        chords = {}
+        for n in notes:
+            if n not in in_melody:
+                start, end, msg = info(n)
+                if lo <= start < hi and end - start >= 2 * step:
+                    chords.setdefault((n[0], msg.channel, start), []).append(n)
+        acc = 0.0
+        for key in sorted(chords, key=lambda k: (k[2], k[0], k[1])):
+            acc += min(1.0, density * 3)
+            if acc < 1.0:
+                continue
+            acc -= 1.0
+            members = sorted(chords[key], key=lambda n: info(n)[2].note)
+            held, moving = (members[:1], members[1:]) if len(members) > 2 else ([], members)
+            start = key[2]
+            end = min(info(n)[1] for n in moving)
+            pitches = [info(n)[2].note for n in moving]
+            pattern = pitches + pitches[-2:0:-1]
+            template = info(moving[0])[2]
+            count = max(1, int((end - start) // step))
+            first = {}
+            for k in range(count):
+                a = start + k * step
+                z = end if k == count - 1 else a + step
+                i = k % len(pattern)
+                if k < len(pitches):
+                    first[k] = (a, z)
+                else:
+                    add(moving[0][0], a, z, template, pattern[i], template.velocity - 8)
+                    dense += 1
+            for k, n in enumerate(moving):
+                ti, on, off = n
+                if k in first:
+                    tracks[ti][on][0], tracks[ti][off][0] = first[k]
+                else:
+                    shorten(n, min(end, start + step))
+
+    for events, extra in zip(tracks, new_events):
+        events.extend(extra)
+    return dense, orn
+
+
 def _apply_direct(resolved: dict, params: dict, source_midi: str, state: dict,
                   scope: tuple, verbose: bool = False) -> tuple[bool, list, list]:
     """
@@ -1617,6 +1740,11 @@ def _apply_direct(resolved: dict, params: dict, source_midi: str, state: dict,
         if drop:
             events[:] = [e for i, e in enumerate(events) if i not in drop]
 
+    dense_added, orn_added = _add_material(
+        tracks, tpb, lo, hi,
+        params.get("density_delta", 0.0), params.get("ornament_density_delta", 0.0),
+        _PC[resolved["new_tonic"].replace("-", "b")], new_mode)
+
     if resolved["tempo_changed"]:
         factor = resolved["new_tempo"] / max(state["tempo_bpm"], 1.0)
         conductor = tracks[0]
@@ -1678,11 +1806,17 @@ def _apply_direct(resolved: dict, params: dict, source_midi: str, state: dict,
         done.append("swing")
     if removed:
         done.append(f"densidad: {removed} notas fuera de pulso eliminadas")
-    for key, label in (("density_delta", "añadir densidad"),
-                       ("ornament_density_delta", "ornamentación"),
-                       ("harmony_complexity_delta", "complejidad armónica")):
-        if params.get(key, 0.0) > 0.05:
+    if dense_added:
+        done.append(f"densidad: +{dense_added} notas (acompañamiento arpegiado)")
+    if orn_added:
+        done.append(f"ornamentación: +{orn_added} notas de paso/bordadura")
+    for key, label, added in (("density_delta", "añadir densidad", dense_added),
+                              ("ornament_density_delta", "ornamentación", orn_added),
+                              ("harmony_complexity_delta", "complejidad armónica", 0)):
+        if params.get(key, 0.0) > 0.05 and not added:
             missing.append(label)
+    if thin > 0.05 and not removed:
+        missing.append("aclarar densidad (no hay notas fuera del pulso)")
     if 0.05 < abs(reg) < 0.25:
         missing.append("registro (cambio menor de una octava)")
     if done:                                   # sin cambios no se escribe nada
@@ -1984,7 +2118,10 @@ def run_single_mutation(source_midi: str, instruction: str,
     )
     # ── 8. Aplicar ────────────────────────────────────────────────────────────
     engine = getattr(args, "engine", "direct")
-    if engine == "direct" and not resolved["variation_type"]:
+    # la ornamentación (V06) ya la hace el motor directo sobre el original
+    if engine == "direct" and resolved["variation_type"] in (None, "V06"):
+        if resolved["variation_type"] == "V06" and all_params.get("ornament_density_delta", 0.0) <= 0.05:
+            all_params["ornament_density_delta"] = 0.4
         success, done, missing = _apply_direct(
             resolved, all_params, source_midi, state,
             (scope_start_bar, scope_end_bar), verbose=verbose)

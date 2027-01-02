@@ -2,7 +2,14 @@
 """
 song_architect.py — Song Architect: frases musicales → estructura de canción
 completa y coherente
-(versión 2.0).
+(versión 3.0).
+
+v3.0 — la armonía sale de TUS frases, no solo de la plantilla:
+  · Cada compás elige entre los acordes diatónicos del MODO real (mayor o
+    menor) el que mejor encaja con la melodía; la plantilla del estilo solo
+    inclina la elección.
+  · Las frases de otro modo se llevan a la tonalidad relativa (sin alterar
+    sus intervalos) en lugar de forzar nota a nota sobre la escala.
 
 ────────────────────────────────────────────────────────────────────────────
 Fundamento
@@ -145,7 +152,7 @@ except ImportError:
     print("[ERROR] mido no encontrado. Instálalo con: pip install mido")
     sys.exit(1)
 
-VERSION = "2.0"
+VERSION = "3.0"
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  CONSTANTES MUSICALES
@@ -658,6 +665,86 @@ def snap_to_scale(pitch: int, root_pc: int, mode: str) -> int:
     return pitch
 
 
+# ── Armonización guiada por la melodía (v3.0) ─────────────────────────────────
+_DIATONIC = {
+    "major": ["I", "ii", "iii", "IV", "V", "vi"],
+    "minor": ["i", "bIII", "iv", "v", "V", "bVI", "bVII"],
+}
+_SEVENTH = {"I": "IM7", "IV": "IVM7", "ii": "ii7", "iii": "iii7", "vi": "vi7",
+            "V": "V7", "i": "i7", "iv": "iv7", "bIII": "bIIIM7", "bVI": "bVIM7",
+            "bVII": "bVII7", "v": "v7"}
+_EXTRA_NUMERALS = {
+    "i": (0, "m"), "bIII": (3, "M"), "iv": (5, "m"), "v": (7, "m"),
+    "bVI": (8, "M"), "i7": (0, "m7"), "iv7": (5, "m7"), "v7": (7, "m7"),
+    "bIIIM7": (3, "M7"), "bVIM7": (8, "M7"), "bVII7": (10, "7"), "IVM7": (5, "M7"),
+}
+
+
+for _k, _v in _EXTRA_NUMERALS.items():
+    NUMERAL_MAP.setdefault(_k, _v)
+
+
+def _template_in_mode(numeral: str, mode: str) -> Tuple[int, str]:
+    """Acorde de la plantilla como (semitonos sobre la tónica, tríada). En menor
+    la plantilla se lee sobre la relativa mayor (I V vi IV -> bIII bVII i bVI)."""
+    semitone, quality = NUMERAL_MAP.get(numeral, (0, "M"))
+    if mode == "minor":
+        semitone = (semitone + 3) % 12
+    return semitone, ("m" if quality.startswith("m") else "d" if quality == "d" else "M")
+
+
+def harmonize(melody: List[Note], template: List[Tuple[str, int]], key_pc: int,
+              mode: str, bars: int, beats_per_bar: int,
+              name: str, sevenths: bool) -> List[Tuple[str, int]]:
+    """Un acorde por compás: encaje con la melodía + plantilla + cadencias."""
+    pool = list(_DIATONIC["minor" if mode == "minor" else "major"])
+    if mode != "minor":
+        for numeral, _ in template:        # préstamos propios del estilo (bVII…)
+            base = numeral.replace("M7", "").replace("7", "")
+            if base.startswith("b") and base in NUMERAL_MAP and base not in pool:
+                pool.append(base)
+    tonic = pool[0]
+    chosen: List[str] = []
+    for bar in range(bars):
+        start, end = bar * beats_per_bar, (bar + 1) * beats_per_bar
+        sounding = []
+        for n in melody:
+            overlap = min(end, n.offset + n.duration) - max(start, n.offset)
+            if overlap > 0:
+                weight = overlap * (2.0 if abs(n.offset - start) < 0.1 else 1.0)
+                sounding.append((n.pitch % 12, weight))
+        total = sum(w for _, w in sounding) or 1.0
+        wanted = _template_in_mode(template[bar % len(template)][0], mode)
+
+        def score(numeral):
+            semitone, quality = NUMERAL_MAP[numeral]
+            root = (key_pc + semitone) % 12
+            tones = {(root + i) % 12 for i in CHORD_INTERVALS[quality]}
+            fit = 0.0
+            for pc, w in sounding:
+                if pc in tones:
+                    fit += w
+                elif (pc - 1) % 12 in tones or (pc + 1) % 12 in tones and quality == "M":
+                    fit -= 0.5 * w
+            value = fit / total
+            if (semitone, quality) == wanted:
+                value += 0.30
+            if chosen and chosen[-1] == numeral:
+                value -= 0.10
+            if (bar == 0 or bar == bars - 1) and numeral == tonic and name != "prechorus":
+                value += 0.25 if bar == 0 else 0.60
+            if bar == bars - 1 and name == "prechorus" and numeral == "V":
+                value += 0.60
+            if chosen and chosen[-1] == "V" and numeral == tonic:
+                value += 0.15
+            return value
+
+        chosen.append(max(pool, key=score))
+    if sevenths:
+        chosen = [_SEVENTH.get(c, c) for c in chosen]
+    return [(c, beats_per_bar) for c in chosen]
+
+
 def numeral_to_root(numeral: str, key_pc: int) -> Tuple[int, str]:
     entry = NUMERAL_MAP.get(numeral)
     if entry is None:
@@ -1064,6 +1151,9 @@ def build_section(name: str,
     }
     transformed = vary_phrase(base_notes, transformation_map.get(name, "parallel"),
                               key_pc, mode, rng)
+    if transformation_map.get(name) == "inversion":
+        transformed = [Note(snap_to_scale(n.pitch, key_pc, mode), n.duration,
+                            n.velocity, n.offset) for n in transformed]
 
     total_beats = bars * beats_per_bar
     if transformed:
@@ -1083,19 +1173,8 @@ def build_section(name: str,
         "solo": "bass_only",   "outro": "bass_only",
     }.get(name, "block")
 
-    beats_needed = bars * beats_per_bar
-    prog_beats = sum(d for _, d in progression)
-    reps = max(1, math.ceil(beats_needed / max(prog_beats, 1)))
-    full_prog = progression * reps
-
-    prog_truncated = []
-    acc_cursor = 0.0
-    for numeral, dur in full_prog:
-        if acc_cursor >= beats_needed:
-            break
-        actual_dur = min(dur, beats_needed - acc_cursor)
-        prog_truncated.append((numeral, actual_dur))
-        acc_cursor += actual_dur
+    prog_truncated = harmonize(transformed, progression, key_pc, mode, bars,
+                               beats_per_bar, name, style in ("jazz", "rnb"))
 
     acc_vel = max(20, vel_base - 20)
     acc_notes = build_chord_accompaniment(prog_truncated, key_pc, beats_per_bar,
@@ -1684,12 +1763,20 @@ def main():
     phrases_in_key = []
     for i, phrase_notes in enumerate(all_phrases_notes):
         src_pc, src_mode = detect_key(phrase_notes)
-        if src_pc != key_pc or src_mode != mode:
-            transposed = transpose_to_key(phrase_notes, src_pc, key_pc, src_mode, mode)
-            if args.verbose:
-                print(f"  Frase {i+1}: {NOTE_NAMES[src_pc]} {src_mode} → {key_name} {mode}")
-        else:
-            transposed = phrase_notes
+        target_pc = key_pc
+        if src_mode == "major" and mode == "minor":
+            target_pc = (key_pc + 3) % 12
+        elif src_mode == "minor" and mode == "major":
+            target_pc = (key_pc + 9) % 12
+        semitones = (target_pc - src_pc) % 12
+        if semitones > 6:
+            semitones -= 12
+        transposed = [Note(n.pitch + semitones, n.duration, n.velocity, n.offset)
+                      for n in phrase_notes]
+        if args.verbose and (semitones or src_mode != mode):
+            print(f"  Frase {i+1}: {NOTE_NAMES[src_pc]} {src_mode} → "
+                  f"{NOTE_NAMES[target_pc]} {src_mode} ({semitones:+d} st, "
+                  f"canción en {key_name} {mode})")
         phrases_in_key.append(transposed)
 
     # 8. Secciones
