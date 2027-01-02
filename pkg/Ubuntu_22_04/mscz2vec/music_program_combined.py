@@ -5,16 +5,16 @@ legible que lo genera nota a nota (inducción de programas con criterio MDL)
 (versión 3.0: unión de dos motores).
 
 ────────────────────────────────────────────────────────────────────────────
-Dos motores, un programa
+Dos motores, un lenguaje
 ────────────────────────────────────────────────────────────────────────────
-  figuras  lenguaje «mprog 1»: figuras sobre una armonía, variaciones finas
-           (alt, ornament, divide, rest, add), mix, double, call y frases.
-  acordes  lenguaje «mprog 2»: cada uso de una figura lleva su acorde; motivos
-           con alt/len/split/drop; phrase/use jerárquico y transportado.
-compress y report usan --engine auto: prueban los dos y guardan el programa
-más corto según una vara común (neutral_bits, heurística). render y verify
-reconocen el lenguaje por la cabecera. «variations» usa el motor acordes y
-«audit» el motor figuras. --tol sin indicar: 1.0 en figuras, 0.75 en acordes.
+Hay dos BÚSQUEDAS distintas que escriben el mismo lenguaje, «mprog 3», leído
+por un único intérprete:
+  figuras  figuras sobre una armonía, variaciones finas, mix, double, seq/call.
+  acordes  cada uso de una figura lleva su acorde; phrase/use transportado.
+compress y report usan --engine auto: prueban las dos y guardan el programa
+más corto según una vara común (neutral_bits, heurística).
+«variations» usa el motor acordes y «audit» el motor figuras.
+--tol sin indicar: 1.0 en figuras, 0.75 en acordes.
 Sin harmonic_analyzer.py se usa un estimador interno de acordes, más simple.
 
 ────────────────────────────────────────────────────────────────────────────
@@ -61,20 +61,54 @@ El lenguaje (.mprog)
 Tiempos y duraciones en PULSOS (negras), enteros o fracciones (3/2). C4 = 60.
 «#» al principio de línea o tras un espacio abre un comentario.
 
-  mprog 1
-  tpb 480                              # resolución del fichero
-  voice v1 track=1 channel=0
-  motif A = 0:0:1 1:2:1 2:4:1/2        # ataque:semitonos:duración
+Convenios (iguales en todas las sentencias): voces, notas de un motivo o
+figura, órdenes, posiciones de acorde, huecos, sentencias y compases se cuentan
+desde 1. En los operadores, «+1» es un grado de la escala («key») y «+1c» un
+semitono.
 
-  play  A v1 @0 C4                     # A desde el pulso 0; su nota 0 es C4
-  play  A v2 @8 G4 invert retro stretch=2 drop=3
+  mprog 3
+  tpb 480
+  voice v1 track=1 channel=0
+  key C
+  harmony @0 C                         # línea de armonía, editable
+  motif   A = 0:0:1 1:2:1 2:4:1/2      # ataque:semitonos:duración
+  degrees B = 0:0:1 1:1:1 2:2:1        # ataque:GRADOS:duración
+  figure  F = 0:1:1/4 1/4:2:1/4        # ataque:orden:duración
+
+  # ── motivos ──
+  play  A v1 @0 C4                     # A desde el pulso 0; su nota 1 es C4
+  play  A v2 @8 G4 invert retro stretch=2 rest 3=-
+  play  A v1 @12 C4 alt 2=+1c divide 3=0c,+2c len 1=1/2
   every A v1 @16 C4 period=4 times=6 step=2       # secuencia: +2 st cada vez
   canon A @0 C4 voices=v1,v2,v3 delay=2 interval=7
   phase A @0 C4 voices=v1,v2 periods=3,25/8 times=8 interval=0
-  degrees B = 0:0:1 1:1:1 2:2:1        # ataque:GRADOS:duración
   every B v1 @24 C4 scale=C period=4 times=3 step=1   # C D E, D E F, E F G
-  play  B v1 @36 A3 scale=Am           # el mismo motivo en modo menor
-  note v1 @40 F#4 1/2                  # nota literal (residuo)
+  note  v1 @40 F#4 1/2                 # nota literal (residuo)
+
+  # ── figuras: posiciones sobre la línea de armonía («on=») o acorde en línea ──
+  fill  F v1 @0 on=1,2
+  fill  F v1 @4 Dm7^C4{1,2,4~+1}       # acorde^referencia{posiciones~semitonos}
+  prog  F v1 @8 every=1 G7^B3 C^C4{1,3} C/E^C4
+  var   F v1 @12 on=1,2 alt 2=+1 ornament 1=upper divide 2=0,1,0
+  var   F v1 @16 on=1,2 rest 2=- add 1=1/2:+1:1/2 every=4 times=4
+  mix   rhythm=F1 pitch=F2 v1 @8 on=1,2
+  double v2 @8 of=v1 interval=-2       # en grados de la escala
+  seq   S = F G F G                    # sucesión de figuras
+  call  S v1 @20 len=4 on=1,2/1,2/1,2/1,2 sub 2=F alt 3.2=+1   # hueco.nota
+
+  # ── frases: bloques de sentencias cualesquiera ──
+  phrase P @16 C4                      # origen: pulso y altura de referencia
+    play A v1 @16 C4
+  end
+  use P @48 D4 without=1               # se coloca y transporta; sin la sentencia 1
+
+ACORDE: (mayor) m dim aug sus4 sus2 7 maj7 m7 m7b5 dim7 6 m6, con bajo «/X»
+opcional. Posición 1 = primera nota del acorde en o sobre la referencia «^»
+(sin «^»: el bajo en la octava 4); 0 y negativas quedan por debajo. Sin
+{posiciones} son 1..n. Cambiar el acorde REARMONIZA la figura.
+
+Tiempos y duraciones en PULSOS (negras), enteros o fracciones (3/2). C4 = 60.
+«#» al principio de línea o tras un espacio abre un comentario.
 
 Un motivo «degrees» se mide en grados de la escala de cada aparición, y sus
 step/interval/invert también: es la transposición TONAL. Escalas: C, Db … B
@@ -84,9 +118,11 @@ afirma que la pieza esté en esa tonalidad (un motivo corto cabe en varias).
 
 Transformaciones (siempre en este orden): retro invierte el tiempo del motivo;
 invert refleja los semitonos; stretch=k multiplica ataques y duraciones.
-«vel» guarda las velocidades (en orden voz, ataque, altura, duración) y «event»
-los mensajes que no son notas (tempo, compás, programa, CC, pitch bend…).
-En percusión (canal 10) no se transporta ni se invierte.
+Operadores: alt, len=duración, divide=pasos[:pesos], rest, ornament
+(upper|lower|passing), add=desfase:paso:duración (desfase y duración como
+fracción de la nota). «vel» guarda las velocidades (en orden voz, ataque,
+altura, duración) y «event» los mensajes que no son notas. En percusión (canal
+10) no se transporta ni se invierte.
 Puedes EDITAR el texto y ejecutar «render»: cambiar un motivo cambia todas sus
 apariciones. Si cambia el número de notas, se usa la velocidad más frecuente.
 
@@ -128,48 +164,13 @@ derivación como «otra disposición».
 Se prueban el programa clásico y la capa (varios tamaños de segmento) y se
 guarda el de menos BITS. Los bits usan frecuencias adaptativas y deciden entre
 explicaciones, entre motivos y entre programas.
+Figuras, armonía y variaciones (--layers on, por defecto en el motor figuras):
   harmony obra.mid -o obra.harm ; compress obra.mid --harmony obra.harm
   audit   obra.mid [--shuffles 2] [--truth analisis.txt]   # operadores, barajadas, estabilidad
     analisis.txt: «c.9 v1 = c.1 alt» (el compás 9 es el 1 con una nota cambiada)
 
 Códigos de salida: 0 ok · 1 error · 3 (verify) las notas difieren.
 Dependencias: mido, numpy; harmonic_analyzer.py solo para estimar acordes.
-
-────────────────────────────────────────────────────────────────────────────
-El lenguaje (.mprog, versión 2; también lee programas de la v1)
-────────────────────────────────────────────────────────────────────────────
-Tiempos en PULSOS (enteros o fracciones). C4 = 60. «#» abre comentario.
-
-  mprog 2
-  tpb 480
-  voice v1 track=0 channel=0
-  motif   A = 0:0:1 1:2:1 2:4:1          # ataque:semitonos:duración
-  degrees B = 0:0:1 1:1:1 2:2:1          # ataque:grados:duración
-  figure  F = 0:0:1/4 1/4:1:1/4 1/2:2:1/4 3/4:1:1/4   # ataque:orden:duración
-
-  fill  F v1 @0 C/C4                     # posiciones 0,1,2 sobre C desde C4
-  fill  F v1 @4 Dm7/C4{0,1,3}            # posiciones explícitas
-  prog  F v1 @8 every=1 G7/B3 C/C4{0,2,3} F/C4+0      # una progresión
-  play  A v1 @16 C4 alt=2:+1 split=3:0/2 drop=1
-  every B v1 @24 C4 scale=C period=4 times=3 step=1
-  canon A @40 C4 voices=v1,v2,v3 delay=2 interval=7
-  phase A @0 C4 voices=v1,v2 periods=3,25/8 times=8 interval=0
-  note  v1 @90 F#4 1/2
-
-  phrase P @16 C4                        # origen: pulso y altura de referencia
-    play A v1 @16 C4
-    play A v1 @20 G3
-  end
-  use P @16 C4                           # la frase donde está escrita
-  use P @48 D4 without=2                 # otra vez: +32 pulsos, +2 st, sin la 2ª
-
-Acorde «Dm7/C4»: acorde Dm7 contando posiciones hacia arriba desde C4. La
-posición 0 es la primera nota del acorde en o sobre ese bajo; «2+1» es un
-semitono por encima de la posición 2. Tipos: (mayor) m dim aug sus4 sus2 7
-maj7 m7 m7b5 dim7. Cambiar el acorde REARMONIZA la figura.
-alt=i:±st · len=i:dur · split=i:o1/o2[/o3/o4] (partes iguales, en semitonos
-respecto a la nota original). i cuenta desde 1 en la definición del motivo.
-«phrase» no suena hasta que un «use» la invoca.
 
 ────────────────────────────────────────────────────────────────────────────
 Parámetros (spec)
@@ -260,6 +261,7 @@ midi      file  io=in ext=mid required
 @end
 """
 import argparse
+import functools
 import heapq
 import json
 import math
@@ -419,26 +421,45 @@ def transform(shape, retro=False, invert=False, stretch=Fraction(1)):
     return out
 
 
-class Play:
-    __slots__ = ("voice", "t", "p", "retro", "invert", "stretch", "scale", "drop")
+def op_text(kind, val, tpb=1):
+    """Variación tal como la guarda la búsqueda (semitonos, ticks) -> (op, valor) del lenguaje."""
+    if isinstance(val, str):
+        return kind, val
+    semis = lambda x: f"{x:+d}c" if x else "0c"
+    if kind == "alt":
+        return kind, semis(val)
+    if kind == "len":
+        return kind, str(Fraction(val, tpb))
+    return kind, ",".join(map(semis, val))
 
-    def __init__(self, voice, t, p, retro=False, invert=False, stretch=Fraction(1), scale=None, drop=()):
+
+class Play:
+    __slots__ = ("voice", "t", "p", "retro", "invert", "stretch", "scale", "drop", "var")
+
+    def __init__(self, voice, t, p, retro=False, invert=False, stretch=Fraction(1), scale=None,
+                 drop=(), var=()):
         # p es una altura MIDI o, si hay escala, un índice diatónico
         self.voice, self.t, self.p = voice, t, p
         self.retro, self.invert, self.stretch, self.scale = retro, invert, stretch, scale
-        self.drop = tuple(drop)
+        self.drop, self.var = tuple(drop), tuple(var)
 
     @property
     def tr(self):
         return (self.retro, self.invert, self.stretch, self.scale)
 
-    def notes(self, shape):
+    def slots(self, shape):
+        """Las notas sin omisiones ni alteraciones, en el orden de la definición."""
         f = transform(shape, self.retro, self.invert, self.stretch)
         if f is None:
             raise ProgramError(f"stretch={self.stretch} produce tiempos no enteros en ticks")
         pitch = (lambda x: x) if self.scale is None else (lambda x: from_degree(x, self.scale))
-        return [(self.voice, self.t + o, pitch(self.p + s), d)
-                for i, (o, s, d) in enumerate(f) if i + 1 not in self.drop]
+        return [(self.voice, self.t + o, pitch(self.p + s), d) for o, s, d in f]
+
+    def notes(self, shape, key="C", tpb=1):
+        edits = {i: op_text(kind, val, tpb) for i, kind, val in self.var}
+        edits.update({i: ("rest", "-") for i in self.drop})
+        base = [(t - self.t, p, d) for _, t, p, d in self.slots(shape)]
+        return [(self.voice, self.t + o, p, d) for o, p, d in edit_notes(base, key, edits, tpb)]
 
 
 def tr_cost(tr):
@@ -778,7 +799,8 @@ def induce(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=("stretch", "inve
 
     out = []
     for i, (shape, plays, deg) in enumerate(sorted(motifs, key=lambda m: min((p.t, p.voice) for p in m[1]))):
-        out.append((motif_name(i), shape, fold(plays), deg))
+        stms = sorted(fold(plays), key=lambda s: (s[1]["t"], s[1].get("voice", s[1].get("voices", [0])[0]), s[1]["p"]))
+        out.append((motif_name(i), shape, stms, deg))
     return out, idx, covered
 
 
@@ -793,13 +815,12 @@ def motif_name(i):
 
 # ───────────────────────────────── plegado ─────────────────────────────────
 def fold(plays):
-    """Convierte grupos regulares de Play en sentencias ('every'|'canon'|'phase'|'play', dict)."""
+    """Agrupa apariciones regulares: ('every'|'canon'|'phase'|'play', args)."""
     stm, rest = [], []
     plain = defaultdict(list)
     for p in plays:
-        (rest if p.drop else plain[p.tr]).append(p)
+        (rest if p.drop or p.var else plain[p.tr]).append(p)
     for tr, group in plain.items():
-        # 1) every: progresiones de 3+ en la misma voz (periodo y paso constantes)
         runs, loose = [], []
         by_voice = defaultdict(list)
         for p in group:
@@ -828,7 +849,6 @@ def fold(plays):
                     runs.append(dict(voice=a.voice, t=a.t, p=a.p, period=seq[best[1]].t - a.t,
                                      step=seq[best[1]].p - a.p, times=len(best), tr=tr))
             loose += [p for k, p in enumerate(seq) if not used[k]]
-        # 2) phase: dos+ every sin paso, mismo inicio y nº de vueltas, periodos distintos
         groups = defaultdict(list)
         for r in runs:
             groups[(r["t"], r["times"], r["step"])].append(r)
@@ -843,7 +863,6 @@ def fold(plays):
                                           interval=rs[1]["p"] - rs[0]["p"], tr=tr)))
             else:
                 stm += [("every", r) for r in rs]
-        # 3) canon: entradas en voces distintas con retardo e intervalo constantes
         loose.sort(key=lambda p: (p.t, p.voice))
         used = [False] * len(loose)
         for i, a in enumerate(loose):
@@ -864,7 +883,6 @@ def fold(plays):
                         voices.add(c.voice)
                 if len(chain) > len(best):
                     best = chain
-            # con 2 voces un canon (4 símbolos + voces) no ahorra: se exigen 3
             if len(best) >= 3:
                 for k in best:
                     used[k] = True
@@ -872,15 +890,15 @@ def fold(plays):
                 stm.append(("canon", dict(t=a.t, p=a.p, voices=[loose[k].voice for k in best],
                                           delay=b.t - a.t, interval=b.p - a.p, tr=tr)))
         rest += [p for k, p in enumerate(loose) if not used[k]]
-    stm += [("play", dict(voice=p.voice, t=p.t, p=p.p, tr=p.tr, drop=p.drop)) for p in rest]
-    return sorted(stm, key=lambda s: (s[1]["t"], s[1].get("voice", s[1].get("voices", [0])[0]), s[1]["p"]))
+    stm += [("play", dict(voice=p.voice, t=p.t, p=p.p, tr=p.tr, drop=p.drop, var=p.var)) for p in rest]
+    return stm
 
 
 def expand(kind, a):
     """Sentencia -> lista de Play."""
     r, i, s, sc = a["tr"]
     if kind == "play":
-        return [Play(a["voice"], a["t"], a["p"], r, i, s, sc, a.get("drop", ()))]
+        return [Play(a["voice"], a["t"], a["p"], r, i, s, sc, a.get("drop", ()), a.get("var", ()))]
     if kind == "every":
         return [Play(a["voice"], a["t"] + k * a["period"], a["p"] + k * a["step"], r, i, s, sc)
                 for k in range(a["times"])]
@@ -915,7 +933,7 @@ def to_program(piece, motifs, idx, covered, source="", layer=(), rest=None):
     bar = bar_ticks(piece)
     q = lambda ticks: str(Fraction(ticks, tpb))
     vn = lambda v: f"v{v + 1}"
-    lines = ["mprog 1", f"# generado por music_program.py{' desde ' + source if source else ''}",
+    lines = ["mprog 3", f"# generado por music_program.py{' desde ' + source if source else ''}",
              f"tpb {tpb}"]
     lines += [f"voice {vn(i)} track={t} channel={c}" for i, (t, c) in enumerate(piece.voices)]
 
@@ -933,7 +951,7 @@ def to_program(piece, motifs, idx, covered, source="", layer=(), rest=None):
             if kind == "play":
                 txt = f"play  {name} {vn(a['voice'])} @{q(a['t'])} {ref}{trs(a['tr'])}"
                 if a["drop"]:
-                    txt += " drop=" + ",".join(map(str, a["drop"]))
+                    txt += "".join(f" rest {i}=-" for i in a["drop"])
             elif kind == "every":
                 txt = (f"every {name} {vn(a['voice'])} @{q(a['t'])} {ref}{trs(a['tr'])}"
                        f" period={q(a['period'])} times={a['times']}"
@@ -980,13 +998,14 @@ def literal_notes(piece, idx, covered):
     return sorted(count.elements(), key=lambda n: (n[1], n[0], n[2]))
 
 
-def parse_program_f(text):
-    """-> (Piece, estadísticas)"""
+def parse_program(text):
+    """El único intérprete, para «mprog 3». -> (Piece, estadísticas)"""
     tpb, voices, vmap, motifs, events = None, [], {}, {}, []
     in_degrees = set()
     key, chords, figures, phrases, made = "C", {}, {}, {}, {}
     doubles = []
     notes, vels, stats = [], [], dict(motif_symbols=0, call_symbols=0, literal=0, statements=Counter())
+    blocks, block = {}, None                  # frases «phrase … end»: nombre -> (t0, p0, sentencias)
 
     def ticks(s):
         if tpb is None:
@@ -1001,9 +1020,25 @@ def parse_program_f(text):
             raise ProgramError(f"voz no declarada: {s}")
         return vmap[s]
 
+    def emit(ns):
+        """Las notas de una sentencia: a la obra o, dentro de una frase, a su bloque."""
+        nonlocal notes
+        if block is None:
+            notes += ns
+        else:
+            block[3].append(ns)
+        if len(notes) > 2_000_000:
+            raise ProgramError("el programa genera demasiadas notas")
+
+    def read_edits(words):
+        if len(words) % 2 or any(words[i] not in OPS for i in range(0, len(words), 2)):
+            raise ProgramError(f"operador desconocido o incompleto: {' '.join(words)}")
+        return {int(k): (op, val) for op, (k, val) in
+                zip(words[::2], (w.split("=", 1) for w in words[1::2]))}
+
     lines = text.splitlines()
-    if not lines or lines[0].split() != ["mprog", "1"]:
-        raise ProgramError("no es un programa mprog 1")
+    if not lines or lines[0].split() != ["mprog", "3"]:
+        raise ProgramError("no es un programa «mprog 3»")
     for no, line in enumerate(lines[1:], 2):
         try:
             if line.startswith("event "):
@@ -1046,8 +1081,10 @@ def parse_program_f(text):
                 chords[ticks(tok[1].lstrip("@"))] = tok[2]
             elif cmd == "figure":
                 figures[tok[1]] = [(ticks(o), int(r), ticks(d)) for o, r, d in (x.split(":") for x in tok[3:])]
+                if tok[2] != "=" or not figures[tok[1]] or any(r < 1 for _, r, _ in figures[tok[1]]):
+                    raise ProgramError("se esperaba: figure NOMBRE = ataque:orden:duración … (orden desde 1)")
                 stats["motif_symbols"] += C_NOTE * len(figures[tok[1]])
-            elif cmd == "phrase":
+            elif cmd == "seq":
                 phrases[tok[1]] = tok[3:]
                 stats["motif_symbols"] += len(tok) - 3
             elif cmd in ("fill", "var", "mix", "call", "double"):
@@ -1071,11 +1108,12 @@ def parse_program_f(text):
                 stats["call_symbols"] += 2 * (times > 1)
                 starts = [t + i * every for i in range(times)]
                 if cmd == "double":                 # al final: su origen puede venir después
+                    if block is not None:
+                        raise ProgramError("double no puede ir dentro de una frase")
                     kv = dict(x.split("=") for x in rest)
                     doubles += [(no, v, at, voice(kv["of"]), int(kv["interval"])) for at in starts]
                     stats["call_symbols"] += 3
                     continue
-                known = ("alt", "ornament", "divide", "rest", "add")
                 if cmd == "call":
                     size, ons = ticks(rest[0][4:]), rest[1][3:].split("/")
 
@@ -1090,7 +1128,7 @@ def parse_program_f(text):
                         k, val = rest[i + 1].split("=")
                         if rest[i] == "sub":
                             seq[int(k) - 1] = val
-                        elif rest[i] in known:
+                        elif rest[i] in OPS:
                             slot, note = k.split(".")
                             slot_edits[int(slot) - 1][int(note)] = (rest[i], val)
                         else:
@@ -1099,12 +1137,7 @@ def parse_program_f(text):
                         raise ProgramError("call: un on= por cada hueco de la frase")
                     stats["call_symbols"] += C_PLAY + len(ons) + (len(rest) - 2) // 2
                 else:
-                    edits = {}
-                    for i in range(1, len(rest), 2):
-                        k, val = rest[i + 1].split("=")
-                        if rest[i] not in known:
-                            raise ProgramError(f"operador desconocido: {rest[i]}")
-                        edits[int(k)] = (rest[i], val)
+                    edits = read_edits(rest[1:])
                     stats["call_symbols"] += C_PLAY + len(edits) * 2 + (cmd == "mix")
                 for start in starts:
                     if cmd == "call":
@@ -1112,24 +1145,75 @@ def parse_program_f(text):
                         for k, (f, on) in enumerate(zip(seq, ons)):
                             at = start + k * size
                             pit = read_on(rank_chords(figures[f], figures[f], at, chords), on)
-                            new.append((at, apply_ops(figures[f], figures[f], pit, key, slot_edits.get(k, {}))))
+                            new.append((at, apply_ops(figures[f], figures[f], pit, key,
+                                                      slot_edits.get(k, {}), tpb)))
                     else:
                         f = figures[head]
                         ranks = figures[other] if cmd == "mix" else f
-                        pit = read_on(rank_chords(f, ranks, start, chords), rest[0][3:])
-                        new = [(start, apply_ops(f, ranks, pit, key, edits))]
+                        if rest[0].startswith("on="):       # acorde de la línea de armonía
+                            pit = read_on(rank_chords(f, ranks, start, chords), rest[0][3:])
+                        else:                               # acorde en línea
+                            chord, ref, pos = parse_token(rest[0])
+                            need = max(r for _, r, _ in ranks)
+                            if pos is not None and len(pos) != need:
+                                raise ProgramError(f"la figura usa {need} posiciones y hay {len(pos)}")
+                            pit = [ladder(chord, k, ref) + a for k, a in pos or default_positions(need)]
+                        new = [(start, apply_ops(f, ranks, pit, key, edits, tpb))]
                     for at, ns in new:
                         made[(v, at)] = ns
-                        notes += [(v, at + o, p, d) for o, p, d in ns]
-                    if len(notes) > 2_000_000:
-                        raise ProgramError("el programa genera demasiadas notas")
+                    emit([(v, at + o, p, d) for at, ns in new for o, p, d in ns])
+            elif cmd == "prog":
+                f, v, t = figures[tok[1]], voice(tok[2]), ticks(tok[3].lstrip("@"))
+                if not tok[4].startswith("every="):
+                    raise ProgramError("prog: falta every=")
+                every, need = ticks(tok[4][6:]), max(r for _, r, _ in f)
+                ns = []
+                for k, token in enumerate(tok[5:]):
+                    chord, ref, pos = parse_token(token)
+                    if pos is not None and len(pos) != need:
+                        raise ProgramError(f"la figura usa {need} posiciones y hay {len(pos)}")
+                    pit = [ladder(chord, j, ref) + a for j, a in pos or default_positions(need)]
+                    at = t + k * every
+                    made[(v, at)] = apply_ops(f, f, pit, key, {}, tpb)
+                    ns += [(v, at + o, p, d) for o, p, d in made[(v, at)]]
+                stats["statements"][cmd] += 1
+                emit(ns)
+            elif cmd == "phrase":
+                if block is not None:
+                    raise ProgramError("las frases no se anidan en la definición (usa «use» dentro)")
+                block = (tok[1], ticks(tok[2].lstrip("@")), parse_pitch(tok[3]), [])
+            elif cmd == "end":
+                if block is None:
+                    raise ProgramError("«end» sin «phrase»")
+                blocks[block[0]] = block[1:]
+                block = None
+            elif cmd == "use":
+                if tok[1] not in blocks:
+                    raise ProgramError(f"frase no definida: {tok[1]}")
+                t0, p0, content = blocks[tok[1]]
+                dt, dp = ticks(tok[2].lstrip("@")) - t0, parse_pitch(tok[3]) - p0
+                without = ()
+                for x in tok[4:]:
+                    k, _, val = x.partition("=")
+                    if k != "without":
+                        raise ProgramError(f"argumento desconocido: {x}")
+                    without = tuple(int(i) for i in val.split(","))
+                if any(not 1 <= i <= len(content) for i in without):
+                    raise ProgramError("without: índice fuera de la frase")
+                keep = [s for i, s in enumerate(content, 1) if i not in without]
+                if len(notes) + sum(map(len, keep)) > 2_000_000:
+                    raise ProgramError("el programa genera demasiadas notas")
+                stats["statements"][cmd] += 1
+                emit([(v, t + dt, p + dp, d) for s in keep for v, t, p, d in s])
             elif cmd == "vel":
                 for x in tok[1:]:
                     v, _, n = x.partition("*")
+                    if int(n or 1) > 2_000_000:
+                        raise ProgramError("repetición de velocidad desmesurada")
                     vels += [int(v)] * int(n or 1)
             elif cmd == "note":
                 v = voice(tok[1])
-                notes.append((v, ticks(tok[2].lstrip("@")), parse_pitch(tok[3]), ticks(tok[4])))
+                emit([(v, ticks(tok[2].lstrip("@")), parse_pitch(tok[3]), ticks(tok[4]))])
                 stats["literal"] += 1
             elif cmd in ("play", "every", "canon", "phase"):
                 name = tok[1]
@@ -1144,6 +1228,13 @@ def parse_program_f(text):
                 retro = inv = False
                 scale = None
                 stretch = Fraction(1)
+                cut = next((i for i, x in enumerate(rest) if x in OPS), len(rest))
+                rest, words = rest[:cut], rest[cut:]
+                if words and cmd != "play":
+                    raise ProgramError("las variaciones solo se admiten en «play»")
+                edits = read_edits(words)
+                a["drop"] = tuple(sorted(i for i, (op, _) in edits.items() if op == "rest"))
+                a["var"] = tuple((i, op, val) for i, (op, val) in sorted(edits.items()) if op != "rest")
                 for x in rest:
                     k, _, val = x.partition("=")
                     if x == "retro":
@@ -1158,8 +1249,6 @@ def parse_program_f(text):
                         stretch = Fraction(val)
                         if stretch <= 0:
                             raise ProgramError("stretch debe ser > 0")
-                    elif k == "drop" and cmd == "play":
-                        a["drop"] = tuple(int(i) for i in val.split(","))
                     elif k in ("times", "step", "interval"):
                         a[k] = int(val)
                     elif k in ("period", "delay"):
@@ -1184,12 +1273,9 @@ def parse_program_f(text):
                     raise ProgramError("times demasiado grande")
                 if cmd == "phase" and len(a["periods"]) != len(a["voices"]):
                     raise ProgramError("phase: un periodo por voz")
-                for play in expand(cmd, a):
-                    notes += play.notes(motifs[name])
-                stats["call_symbols"] += stm_cost(cmd, a)
+                stats["call_symbols"] += stm_cost(cmd, a) + 2 * len(a["var"])
                 stats["statements"][cmd] += 1
-                if len(notes) > 2_000_000:
-                    raise ProgramError("el programa genera demasiadas notas")
+                emit([n for play in expand(cmd, a) for n in play.notes(motifs[name], key, tpb)])
             else:
                 raise ProgramError(f"sentencia desconocida: {cmd}")
         except ProgramError as e:
@@ -1209,7 +1295,9 @@ def parse_program_f(text):
         doubles = waiting
     if tpb is None:
         raise ProgramError("falta la línea tpb")
-    bad = [n for n in notes if not (0 <= n[2] < 128 and n[1] >= 0)]
+    if block is not None:
+        raise ProgramError(f"la frase {block[0]} no tiene «end»")
+    bad = [n for n in notes if not (0 <= n[2] < 128 and n[1] >= 0 and n[3] >= 0)]
     if bad:
         raise ProgramError(f"{len(bad)} notas fuera del rango MIDI (p. ej. altura {bad[0][2]})")
     order = sorted(range(len(notes)), key=lambda i: notes[i])
@@ -1229,12 +1317,13 @@ def parse_program_f(text):
 
 
 # ─────────────── capa de figuras, armonía, variaciones y frases ─────────────
-# harmony = qué acorde; on = disposición (posiciones en la escalera del acorde);
+# acorde = qué armonía; on = disposición (posiciones en la escalera del acorde);
 # figure  = orden y ritmo sobre esa disposición. Lo que cambia se escribe aparte.
-CHORDS = {"": (0, 4, 7), "m": (0, 3, 7), "dim": (0, 3, 6), "aug": (0, 4, 8),
-          "maj7": (0, 4, 7, 11), "m7": (0, 3, 7, 10), "7": (0, 4, 7, 10),
-          "m7b5": (0, 3, 6, 10), "dim7": (0, 3, 6, 9), "6": (0, 4, 7, 9),
-          "m6": (0, 3, 7, 9), "sus4": (0, 5, 7), "sus2": (0, 2, 7)}
+CHORDS = {"": (0, 4, 7), "m": (0, 3, 7), "dim": (0, 3, 6), "aug": (0, 4, 8), "sus4": (0, 5, 7),
+          "sus2": (0, 2, 7), "7": (0, 4, 7, 10), "maj7": (0, 4, 7, 11), "m7": (0, 3, 7, 10),
+          "m7b5": (0, 3, 6, 10), "dim7": (0, 3, 6, 9), "6": (0, 4, 7, 9), "m6": (0, 3, 7, 9)}
+# los que se ESTIMAN: «6» y «m6» tienen las mismas notas que un m7/m7b5 invertido
+DETECT = tuple(k for k in CHORDS if k not in ("6", "m6"))
 LAYER_OPS = ("figure", "alt", "ornament", "divide", "rest", "add", "mix", "double", "phrase")
 ALL_OPS = ("stretch", "invert", "retro", "diatonic") + LAYER_OPS
 
@@ -1291,34 +1380,61 @@ class InternalAnalyzer:
         unit = max(1, min(weights.values()))
         pcs = [pc for pc, w in weights.items() for _ in range(min(16, max(1, round(w / unit))))]
         # label_chord toma min() como bajo: el bajo va como 0..11 y el resto una octava arriba
-        root, kind = label_chord_a([bass] + [pc + 12 for pc in pcs])
+        root, kind = label_chord([bass] + [pc + 12 for pc in pcs])
         return root, kind, 1.0
 
 
+@functools.lru_cache(maxsize=None)
 def parse_chord(s):
+    """«Dm7», «C/E» (bajo E) -> (clase de altura del bajo, clases de altura del acorde)."""
     m = re.fullmatch(r"([A-G][#b]?)([a-z0-9]*?)(?:/([A-G][#b]?))?", s)
     if not m or m.group(2) not in CHORDS:
         raise ProgramError(f"acorde no válido: {s!r}")
     pc = lambda n: (_PC[n[0]] + {"#": 1, "b": -1}.get(n[1:], 0)) % 12
     root = pc(m.group(1))
     bass = pc(m.group(3)) if m.group(3) else root
-    pcs = {(root + i) % 12 for i in CHORDS[m.group(2)]} | {bass}
-    return bass, sorted((p - bass) % 12 for p in pcs)
+    return bass, tuple({(root + i) % 12 for i in CHORDS[m.group(2)]} | {bass})
 
 
-def ladder(chord, pos):
-    """Posición 1 = bajo del acorde en la octava 4; 2 = siguiente nota del acorde…"""
-    bass, rel = parse_chord(chord)
-    octave, i = divmod(pos - 1, len(rel))
-    return 60 + bass + 12 * octave + rel[i]
+def ladder(chord, pos, ref=None):
+    """Posición 1 = primera nota del acorde en o sobre «ref»; 2 = la siguiente…
+    Sin «ref», la referencia es el bajo del acorde en la octava 4."""
+    bass, pcs = parse_chord(chord)
+    if ref is None:
+        ref = 60 + bass
+    offs = sorted((pc - ref) % 12 for pc in pcs)
+    octave, i = divmod(pos - 1, len(offs))
+    return ref + 12 * octave + offs[i]
 
 
-def to_ladder(chord, pitch):
+def to_ladder(chord, pitch, ref=None):
     """-> (posición, ajuste cromático) con el ajuste más pequeño."""
     n = len(parse_chord(chord)[1])
-    base = (pitch - ladder(chord, 1)) // 12 * n + 1
-    best = min(range(base - 1, base + n + 2), key=lambda k: (abs(pitch - ladder(chord, k)), k))
-    return best, pitch - ladder(chord, best)
+    base = (pitch - ladder(chord, 1, ref)) // 12 * n + 1
+    best = min(range(base - 1, base + n + 2), key=lambda k: (abs(pitch - ladder(chord, k, ref)), k))
+    return best, pitch - ladder(chord, best, ref)
+
+
+def shift(pitch, token, key):
+    """«+1» = un grado de la escala; «+1c» = un semitono."""
+    return pitch + int(token[:-1]) if token.endswith("c") else scale_step(pitch, int(token), key)
+
+
+def parse_token(tok):
+    """Acorde en línea «ACORDE^ALTURA{posiciones}» -> (acorde, ref, [(pos, ajuste)] o None)."""
+    m = re.fullmatch(r"([^^{}]+)(?:\^([A-G][#b]?-?\d+))?(?:\{([^{}]*)\})?", tok)
+    if not m:
+        raise ProgramError(f"acorde no válido: {tok!r}")
+    parse_chord(m.group(1))
+    pos = None
+    if m.group(3) is not None:
+        pos = read_positions(m.group(3))
+    return m.group(1), parse_pitch(m.group(2)) if m.group(2) else None, pos
+
+
+def read_positions(text):
+    """«1,2,4~+1» -> [(1, 0), (2, 0), (4, 1)]."""
+    return [(int(k), int(a or 0)) for k, _, a in (x.partition("~") for x in text.split(","))]
 
 
 def scale_step(pitch, k, key):
@@ -1346,22 +1462,18 @@ def fmt_on(chords, pitches):
 
 
 def read_on(chords, text):
-    out = []
-    for i, x in enumerate(text.split(",")):
-        k, _, a = x.partition("~")
-        out.append(ladder(chords[min(i, len(chords) - 1)], int(k)) + int(a or 0))
-    return out
+    return [ladder(chords[min(i, len(chords) - 1)], k) + a
+            for i, (k, a) in enumerate(read_positions(text))]
 
 
-def apply_ops(rhythm, ranks, pitches, key, edits):
-    """figura + disposición + operadores -> [(o, altura, dur)].
-    rhythm: figura que da ataques y duraciones; ranks: figura que da el orden."""
-    if len(rhythm) != len(ranks):
-        raise ProgramError("rhythm y pitch deben tener el mismo número de notas")
-    if any(not 1 <= i <= len(rhythm) for i in edits):
-        raise ProgramError("operador sobre una nota que la figura no tiene")
-    if any(not 1 <= r <= len(pitches) for _, r, _ in ranks):
-        raise ProgramError(f"on= da {len(pitches)} alturas y la figura pide más")
+OPS = ("alt", "ornament", "divide", "rest", "add", "len")
+
+
+def edit_notes(notes, key, edits, tpb=1):
+    """notes: [(o, altura, dur)] en el orden de la definición; edits: {índice desde 1: (op, valor)}.
+    Es el único ejecutor de operadores: lo usan figuras y motivos."""
+    if any(not 1 <= i <= len(notes) for i in edits):
+        raise ProgramError("operador sobre una nota que no existe")
 
     def part(d, x):
         v = d * Fraction(x)
@@ -1370,16 +1482,16 @@ def apply_ops(rhythm, ranks, pitches, key, edits):
         return int(v)
 
     out = []
-    for i, ((o, _, d), (_, r, _)) in enumerate(zip(rhythm, ranks), 1):
-        p = pitches[r - 1]
+    for i, (o, p, d) in enumerate(notes, 1):
         kind, val = edits.get(i, (None, None))
         if kind == "alt":
-            p = p + int(val[:-1]) if val.endswith("c") else scale_step(p, int(val), key)
-            out.append((o, p, d))
+            out.append((o, shift(p, val, key), d))
+        elif kind == "len":
+            out.append((o, p, part(Fraction(val), tpb)))
         elif kind == "ornament" and val == "passing":
-            if i >= len(ranks):
+            if i >= len(notes):
                 raise ProgramError("passing: hace falta una nota siguiente")
-            step = 1 if pitches[ranks[i][1] - 1] > p else -1
+            step = 1 if notes[i][1] > p else -1
             half = part(d, "1/2")
             out += [(o, p, half), (o + half, scale_step(p, step, key), d - half)]
         elif kind == "ornament":
@@ -1390,23 +1502,34 @@ def apply_ops(rhythm, ranks, pitches, key, edits):
             out += [(o, p, 2 * q), (o + 2 * q, n, q), (o + 3 * q, p, q)]
         elif kind == "divide":
             head, _, w = val.partition(":")
-            steps = [int(x) for x in head.split(",")]
+            steps = head.split(",")
             weights = [int(x) for x in w.split(",")] if w else [1] * len(steps)
             if len(weights) != len(steps):
                 raise ProgramError("divide: un peso por nota")
             at = o
             for st, wt in zip(steps, weights):
                 u = part(d, Fraction(wt, sum(weights)))
-                out.append((at, scale_step(p, st, key), u))
+                out.append((at, shift(p, st, key), u))
                 at += u
         elif kind == "rest":
             pass
         elif kind == "add":
             off, st, dur = val.split(":")
-            out += [(o, p, d), (o + part(d, off), scale_step(p, int(st), key), part(d, dur))]
+            out += [(o, p, d), (o + part(d, off), shift(p, st, key), part(d, dur))]
         else:
             out.append((o, p, d))
     return out
+
+
+def apply_ops(rhythm, ranks, pitches, key, edits, tpb=1):
+    """figura + disposición + operadores -> [(o, altura, dur)].
+    rhythm: figura que da ataques y duraciones; ranks: figura que da el orden."""
+    if len(rhythm) != len(ranks):
+        raise ProgramError("rhythm y pitch deben tener el mismo número de notas")
+    if any(not 1 <= r <= len(pitches) for _, r, _ in ranks):
+        raise ProgramError(f"la figura pide posiciones que on= no da ({len(pitches)} alturas)")
+    base = [(o, pitches[r - 1], d) for (o, _, d), (_, r, _) in zip(rhythm, ranks)]
+    return edit_notes(base, key, edits, tpb)
 
 
 def gamma(x):
@@ -1420,7 +1543,7 @@ def text_bits(text):
     lines = [re.sub(r"(^|\s)#.*$", "", x).split() for x in text.splitlines()
              if not x.startswith(("event ", "vel ", "mprog", "tpb", "voice ", "key "))]
     lines = [x for x in lines if x]
-    defs = ("motif", "degrees", "figure", "phrase")
+    defs = ("motif", "degrees", "figure", "seq")
     names = {x[1] for x in lines if x[0] in defs}
     syms, last_p, last_t = [], 60, {}
 
@@ -1873,7 +1996,7 @@ def layer_text(piece, seg, key, chords, figures, stms, ops):
     lines.append("")
     lines += [f"figure {n} = " + " ".join(f"{q(o)}:{r}:{q(d)}" for o, r, d in s)
               for n, s in sorted(figures.items(), key=lambda x: int(x[0][1:]))]
-    lines += [f"phrase {n} = " + " ".join(s) for n, s in phrases.items()]
+    lines += [f"seq {n} = " + " ".join(s) for n, s in phrases.items()]
     body = []
     for c in calls:
         txt = (f"call {c['name']} v{c['v'] + 1} @* len={q(seg)} on=" + "/".join(c["on"]) + " "
@@ -1962,7 +2085,7 @@ def compress_f(piece, source="", ops=ALL_OPS, layers=True, key=None, harmony=Non
             options.append(build_layered(piece, source, size, kw, layer))
     best = min((o for o in options if o), key=lambda o: o["bits"])
     text, motifs, idx, covered = best["text"], best["motifs"], best["idx"], best["covered"]
-    back, st = parse_program_f(text)
+    back, st = parse_program(text)
     if back.keys() != piece.keys():
         miss, extra = piece.keys() - back.keys(), back.keys() - piece.keys()
         raise ProgramError(f"fallo interno de ida y vuelta: faltan {sum(miss.values())}, "
@@ -1998,7 +2121,7 @@ def compress_f(piece, source="", ops=ALL_OPS, layers=True, key=None, harmony=Non
             figs, done = stats["by_bar"].setdefault(f"c.{c['t'] // bar + 1} v{c['v'] + 1}", ([], []))
             figs.append(c["fig"])
             done[:] = sorted(set(done) | set(c.get("edits", "").split()[::2]))
-    stats["form"] = [x for x in text.splitlines() if x.startswith("phrase ")]
+    stats["form"] = [x for x in text.splitlines() if x.startswith("seq ")]
     lit_bits = text_bits("\n".join(f"note v{v + 1} @{Fraction(t, piece.tpb)} {pname(p)} {Fraction(d, piece.tpb)}"
                                    for v, t, p, d, _ in sorted(piece.notes, key=lambda x: (x[0], x[1]))))
     stats["bits_ratio"] = round(lit_bits / best["bits"], 3) if best["bits"] else 1.0
@@ -2177,7 +2300,7 @@ def selftest_f():
         with tempfile.TemporaryDirectory() as tmp:
             m1, m2 = os.path.join(tmp, "a.mid"), os.path.join(tmp, "b.mid")
             write_midi(piece, m1)
-            write_midi(parse_program_f(text)[0], m2)
+            write_midi(parse_program(text)[0], m2)
             exact = read_midi(m1).keys() == piece.keys() == read_midi(m2).keys()
         ok = exact and expect(text, stats)
         print(f"{'ok ' if ok else 'FALLO'} {label}: explicado {stats['explained']:.0%}, ×{stats['ratio']:.2f}")
@@ -2207,7 +2330,7 @@ def selftest_f():
                           for o, s, d in motif], [(1, 0), (2, 1)],
               lambda x, s: "phase" in x and "times=6" in x and s["literal_notes"] == 0),
         check("variante con nota omitida", put(0, 0, 60) + put(0, 8 * T, 62)[:3] + put(0, 8 * T, 62)[4:]
-              + put(0, 16 * T, 65), [(0, 0)], lambda x, s: "drop=" in x and s["literal_notes"] == 0, tol=0.75),
+              + put(0, 16 * T, 65), [(0, 0)], lambda x, s: " rest " in x and s["literal_notes"] == 0, tol=0.75),
         check("ruido: queda como residuo",
               [(0, k * T, rng.randrange(40, 90), rng.choice([60, 120, 180, 240, 360, 480]), 50 + k)
                for k in range(30)], [(0, 0)], lambda x, s: s["explained"] < 0.3),
@@ -2241,7 +2364,7 @@ def selftest_f():
     third = [[(o, scale_step(p, 2, "C"), d) for o, p, d in row] for row in form]
     fixed = {b * 4 * T: "C" for b in range(13)}
     results.append(check("frase, bordadura y doblaje", bars(form) + bars(third, 1), [(1, 0), (2, 1)],
-                         lambda x, s: all(w in x for w in ("phrase P1", "ornament 3=upper", "double v2"))
+                         lambda x, s: all(w in x for w in ("seq P1", "ornament 3=upper", "double v2"))
                          and s["literal_notes"] == 0, key="C", harmony=fixed))
     for label, pitch, edit in (("alt de una nota ajena", 69, "alt 3=+1"), ("alt de una nota del acorde", 72, "alt 3=+3")):
         rows = [[(j * T, p, T) for j, p in enumerate((60, 64, pitch if b == 2 else 67, 64))] for b in range(4)]
@@ -2272,30 +2395,30 @@ def selftest_f():
     A, B = rung([0, 1, 2, 1]), rung([2, 0, 1, 0])
     V = A[:3] + [(3 * T, 3, T)]
     results.append(check("frase con variación", under([A, B, A, A, A, B, A, V]), [(1, 0)],
-                         lambda x, s: "phrase P1 = F1 F2 F1 F1" in x and "alt 4." in x,
+                         lambda x, s: "seq P1 = F1 F2 F1 F1" in x and "alt 4." in x,
                          key="C", harmony=moving, ops=LAYER_OPS, seg=4 * T))
     C_, D_ = rung([1, 2, 0, 2]), rung([0, 2, 1, 2])
     results.append(check("frases de frases", under([A, B, A, A, C_, D_, C_, C_] * 3), [(1, 0)],
-                         lambda x, s: "phrase Q1 = P1 P2" in x,
+                         lambda x, s: "seq Q1 = P1 P2" in x,
                          key="C", harmony=moving, ops=LAYER_OPS, seg=4 * T))
     two = [mk([0, 1, 2, 1]), [(j * T, (62, 65, 69)[r], T) for j, r in enumerate((0, 1, 2, 1))]]
     results.append(check("dos acordes en un segmento", bars(two * 4), [(1, 0)],
                          lambda x, s: "~" not in x.split("vel ")[0], key="C", ops=LAYER_OPS, seg=8 * T,
                          harmony={b * 4 * T: ("C", "Dm")[b % 2] for b in range(8)}))
-    piece, _ = parse_program_f("mprog 1\ntpb 480\nvoice v1 track=0 channel=0\nvoice v2 track=1 channel=1\n"
+    piece, _ = parse_program("mprog 3\ntpb 480\nvoice v1 track=0 channel=0\nvoice v2 track=1 channel=1\n"
                              "key C\nharmony @0 C\nharmony @4 Dm\nfigure F = 0:1:1 1:2:1\n"
                              "double v2 @0 of=v1 interval=2 every=4 times=2\nfill F v1 @0 on=1,2 every=4 times=2\n")
     ok = sorted(n[1] * 1000 + n[2] for n in piece.notes if n[0] == 0) == [60, 480064, 1920062, 2400065] \
         and len(piece.notes) == 8
     print(f"{'ok ' if ok else 'FALLO'} every/times con cambio de armonía")
     results.append(ok)
-    piece, _ = parse_program_f("mprog 1\ntpb 480\nvoice v1 track=0 channel=0\nkey C\nharmony @0 C\n"
+    piece, _ = parse_program("mprog 3\ntpb 480\nvoice v1 track=0 channel=0\nkey C\nharmony @0 C\n"
                              "figure F = 0:1:1 1:2:1\nfigure G = 0:2:2 2:1:2\nmix rhythm=G pitch=F v1 @0 on=1,2\n")
     ok = sorted(n[1:4] for n in piece.notes) == [(0, 60, 960), (960, 64, 960)]
     print(f"{'ok ' if ok else 'FALLO'} mix escrito a mano")
     results.append(ok)
     # un programa editado a mano se ejecuta
-    piece, _ = parse_program_f("mprog 1\ntpb 480\nvoice v1 track=0 channel=0\n"
+    piece, _ = parse_program("mprog 3\ntpb 480\nvoice v1 track=0 channel=0\n"
                              "motif A = 0:0:1 1:4:1\nevery A v1 @0 C4 period=2 times=3 step=2\n"
                              "note v1 @6 F#4 3/2  # final\n")
     hand = len(piece.notes) == 7 and max(n[2] for n in piece.notes) == 72 - 4
@@ -2306,134 +2429,27 @@ def selftest_f():
 
 # ═════════════════════════════ motor «acordes» ════════════════════════════
 # ──────────────────────────────── búsqueda ─────────────────────────────────
-class Index_a:
-    """Puntos únicos (voz, t, pitch, dur) codificados como enteros para buscar en bloque."""
-    def __init__(self, piece):
-        pts = sorted({(v, t, p, d) for v, t, p, d, _ in piece.notes})
-        self.pts = pts
-        a = np.array(pts, dtype=np.int64).reshape(-1, 4)
-        self.v, self.t, self.p, self.d = a[:, 0], a[:, 1], a[:, 2], a[:, 3]
-        self.durs = np.unique(self.d)
-        self.NT = int(self.t.max()) + 1 if len(pts) else 1
-        self.ND = len(self.durs) + 1
-        self.NV = len(piece.voices) + 1
-        if self.NV * self.NT * 128 * self.ND >= 2 ** 62:
-            raise ProgramError("obra demasiado larga o con demasiada resolución; usa --grid")
-        self.did = np.searchsorted(self.durs, self.d)
-        self.keys = self.encode(self.v, self.t, self.p, self.did)     # ordenado como pts
-        self.drum = np.array([ch == DRUM for _, ch in piece.voices], dtype=bool)
-        self.freq = np.bincount(self.did, minlength=len(self.durs))
-        is_drum = self.drum[self.v] if len(pts) else np.zeros(0, dtype=bool)
-        self.by_dur = {flag: [np.nonzero((self.did == k) & (is_drum == flag))[0] for k in range(len(self.durs))]
-                       for flag in (False, True)}
-
-    def encode(self, v, t, p, did):
-        return ((v * self.NT + t) * 128 + p) * self.ND + did
-
-    def occurrences(self, shape, drum, tol, fixed_pitch=None):
-        """shape ya transformada. -> (ids [n_occ, len], anclas (v, t, p)); -1 = nota ausente."""
-        L = len(shape)
-        need = max(2, int(np.ceil(tol * L - 1e-9)))
-        offs = np.array(shape, dtype=np.int64)
-        dur_id = np.searchsorted(self.durs, offs[:, 2])
-        exists = (dur_id < len(self.durs))
-        exists[exists] = self.durs[dur_id[exists]] == offs[exists, 2]
-        if exists.sum() < need:
-            return None
-        usable = np.nonzero(exists)[0]
-        usable = usable[np.argsort(self.freq[dur_id[usable]], kind="stable")]
-        found = []
-        for k in usable[:1 + L - need]:
-            sel = self.by_dur[drum][dur_id[k]]
-            t0, p0 = self.t[sel] - offs[k, 0], self.p[sel] - offs[k, 1]
-            ok = (t0 >= 0) & (p0 >= -127) & (p0 <= 254)
-            if fixed_pitch is not None:      # percusión: la altura es el instrumento
-                ok &= p0 == fixed_pitch
-            found.append(np.stack([self.v[sel][ok], t0[ok], p0[ok]], axis=1))
-        if len(found) == 1:
-            anchors = found[0]
-        else:
-            a = np.concatenate(found)
-            code = (a[:, 0] * self.NT + a[:, 1]) * 512 + a[:, 2] + 128      # ancla en un entero
-            code.sort()
-            code = code[np.concatenate(([True], code[1:] != code[:-1]))]
-            anchors = np.stack([code // 512 // self.NT, code // 512 % self.NT, code % 512 - 128], axis=1)
-        if need == L:                        # exacta: descartar anclas nota a nota
-            for k in usable[1:]:
-                if len(anchors) < 1:
-                    break
-                t, p = anchors[:, 1] + offs[k, 0], anchors[:, 2] + offs[k, 1]
-                valid = (t >= 0) & (t < self.NT) & (p >= 0) & (p < 128)
-                key = self.encode(anchors[:, 0], np.where(valid, t, 0), np.where(valid, p, 0), dur_id[k])
-                pos = np.minimum(np.searchsorted(self.keys, key), len(self.keys) - 1)
-                anchors = anchors[valid & (self.keys[pos] == key)]
-        if not len(anchors):
-            return None
-        t = anchors[:, 1:2] + offs[:, 0]
-        p = anchors[:, 2:3] + offs[:, 1]
-        valid = (t >= 0) & (t < self.NT) & (p >= 0) & (p < 128) & exists
-        keys = self.encode(anchors[:, 0:1], np.where(valid, t, 0), np.where(valid, p, 0),
-                           np.where(exists, dur_id, 0))
-        pos = np.minimum(np.searchsorted(self.keys, keys), len(self.keys) - 1)
-        ids = np.where(valid & (self.keys[pos] == keys), pos, -1)
-        keep = (ids >= 0).sum(axis=1) >= need
-        return (ids[keep], anchors[keep]) if keep.any() else None
 
 
-def degree_views_a(piece, idx):
-    """Una vista por escala: las notas de la escala con la altura sustituida por su grado.
-    -> [(escala, Index, ids_en_idx)], las escalas que más notas contienen primero."""
-    main_a = {pt: i for i, pt in enumerate(idx.pts)}
-    pitched = [pt for pt in idx.pts if not idx.drum[pt[0]]]
-    views = []
-    for scale in SCALES:
-        notes, back = [], {}
-        for v, t, p, d in pitched:
-            q = to_degree(p, scale)
-            if q is not None:
-                notes.append((v, t, q, d, 1))
-                back[(v, t, q, d)] = main_a[(v, t, p, d)]
-        if notes:
-            view = Index_a(Piece(piece.tpb, piece.voices, notes))
-            views.append((scale, view, np.array([back[pt] for pt in view.pts], dtype=np.int64)))
-    views.sort(key=lambda x: -len(x[2]))
-    return views
 
 
 # ────────────────────────────── acordes ────────────────────────────────────
-CHORDS_a = {"": (0, 4, 7), "m": (0, 3, 7), "dim": (0, 3, 6), "aug": (0, 4, 8), "sus4": (0, 5, 7),
-          "sus2": (0, 2, 7), "7": (0, 4, 7, 10), "maj7": (0, 4, 7, 11), "m7": (0, 3, 7, 10),
-          "m7b5": (0, 3, 6, 10), "dim7": (0, 3, 6, 9)}
 
 
-def chord_offsets(root, kind, ref):
-    return sorted((root + i - ref) % 12 for i in CHORDS_a[kind])
 
 
-def pos_pitch(pos, root, kind, ref):
-    k, alt = pos
-    offs = chord_offsets(root, kind, ref)
-    return ref + offs[k % len(offs)] + 12 * (k // len(offs)) + alt
 
 
-def pitch_pos(p, root, kind, ref):
-    """Altura -> (posición del acorde más alta que no la supera, semitonos de más)."""
-    offs = chord_offsets(root, kind, ref)
-    m = len(offs)
-    k = m * ((p - ref) // 12 + 1)
-    while ref + offs[k % m] + 12 * (k // m) > p:
-        k -= 1
-    return k, p - (ref + offs[k % m] + 12 * (k // m))
 
 
-def label_chord_a(pitches):
+def label_chord(pitches):
     """Acorde que mejor cubre un conjunto de notas. -> (fundamental, tipo)."""
     weight = Counter(p % 12 for p in pitches)
     bass = min(pitches) % 12
     best = None
     for root in range(12):
-        for kind, ivs in CHORDS_a.items():
-            pcs = {(root + i) % 12 for i in ivs}
+        for kind in DETECT:
+            pcs = {(root + i) % 12 for i in CHORDS[kind]}
             inside = sum(w for pc, w in weight.items() if pc in pcs)
             score = (2 * inside - sum(weight.values()) - 0.6 * len(pcs - set(weight))
                      - 0.1 * len(pcs) + 0.3 * (root == bass)
@@ -2444,45 +2460,30 @@ def label_chord_a(pitches):
 
 
 def default_positions(n):
-    return tuple((k, 0) for k in range(n))
+    return tuple((k, 0) for k in range(1, n + 1))
+
+
+def fmt_positions(positions):
+    return ",".join(f"{k}~{a:+d}" if a else str(k) for k, a in positions)
 
 
 class Fill:
-    """Una aparición de una figura: voz, tiempo, acorde, bajo de referencia y posiciones."""
-    def __init__(self, voice, t, root, kind, ref, positions):
-        self.voice, self.t, self.root, self.kind, self.ref = voice, t, root, kind, ref
+    """Una aparición de una figura: voz, tiempo, acorde, altura de referencia y posiciones."""
+    def __init__(self, voice, t, chord, ref, positions):
+        self.voice, self.t, self.chord, self.ref = voice, t, chord, ref
         self.positions = tuple(positions)
 
     def notes(self, shape):
-        need = 1 + max(r for _, r, _ in shape)
-        if len(self.positions) != need:
-            raise ProgramError(f"la figura usa {need} posiciones y hay {len(self.positions)}")
-        ps = [pos_pitch(x, self.root, self.kind, self.ref) for x in self.positions]
-        return [(self.voice, self.t + o, ps[r], d) for o, r, d in shape]
+        ps = [ladder(self.chord, k, self.ref) + a for k, a in self.positions]
+        return [(self.voice, self.t + o, p, d) for o, p, d in apply_ops(shape, shape, ps, "C", {})]
 
     def chord_text(self):
-        txt = f"{NAMES[self.root]}{self.kind}/{pname(self.ref)}"
+        txt = f"{self.chord}^{pname(self.ref)}"
         if self.positions != default_positions(len(self.positions)):
-            txt += "{" + ",".join(f"{k}{a:+d}" if a else str(k) for k, a in self.positions) + "}"
+            txt += "{" + fmt_positions(self.positions) + "}"
         return txt
 
 
-def parse_chord_a(token, n):
-    m = re.fullmatch(r"([A-G][#b]?)([a-z0-9]*?)/([A-G][#b]?-?\d+)(?:\{([-+\d,]+)\})?([+-]\d+)?", token)
-    if not m or m.group(2) not in CHORDS_a:
-        raise ProgramError(f"acorde no válido: {token!r}")
-    name = m.group(1)
-    root = (_PC[name[0]] + {"#": 1, "b": -1, "": 0}[name[1:]]) % 12
-    if m.group(4):
-        pos = []
-        for x in m.group(4).split(","):
-            g = re.fullmatch(r"(-?\d+)([+-]\d+)?", x)
-            if not g:
-                raise ProgramError(f"posición no válida: {x!r}")
-            pos.append((int(g.group(1)), int(g.group(2) or 0)))
-    else:
-        pos = default_positions(n)
-    return root, m.group(2), parse_pitch(m.group(3)), tuple(pos)
 
 
 # ──────────────────────────────── coste ────────────────────────────────────
@@ -2503,10 +2504,11 @@ class Cost:
         self.literal = self.KIND + self.V + self.T + self.PITCH + self.D
         self.head = self.KIND + self.NAME + self.V + self.T       # sentencia: tipo, nombre, voz, tiempo
 
-    def definition(self, shape):
+    def definition(self, shape, first=0):
+        """first: primer valor posible del segundo campo (1 en las figuras, cuyo orden empieza en 1)."""
         bits, prev = self.KIND + self.NAME, 0
         for o, s, d in shape:
-            bits += gam((o - prev) // self.grid) + gam(s) + self.D
+            bits += gam((o - prev) // self.grid) + gam(s - first) + self.D
             prev = o
         return bits
 
@@ -2524,7 +2526,7 @@ class Cost:
     def chord(self, fill):
         bits = self.CHORD + self.PITCH + 1
         if fill.positions != default_positions(len(fill.positions)):
-            bits += sum(gam(k - i) + 1 + (gam(a) if a else 0) for i, (k, a) in enumerate(fill.positions))
+            bits += sum(gam(k - i) + 1 + (gam(a) if a else 0) for i, (k, a) in enumerate(fill.positions, 1))
         return bits
 
     def statement(self, kind, a, length):
@@ -2542,49 +2544,6 @@ class Cost:
 
 
 # ──────────────────────────── transformar apariciones ──────────────────────
-class Play_a:
-    __slots__ = ("voice", "t", "p", "retro", "invert", "stretch", "scale", "drop", "var")
-
-    def __init__(self, voice, t, p, retro=False, invert=False, stretch=Fraction(1), scale=None,
-                 drop=(), var=()):
-        # p es una altura MIDI o, si hay escala, un índice diatónico
-        self.voice, self.t, self.p = voice, t, p
-        self.retro, self.invert, self.stretch, self.scale = retro, invert, stretch, scale
-        self.drop, self.var = tuple(drop), tuple(var)
-
-    @property
-    def tr(self):
-        return (self.retro, self.invert, self.stretch, self.scale)
-
-    def slots(self, shape):
-        """Las notas sin omisiones ni alteraciones, en el orden de la definición."""
-        f = transform(shape, self.retro, self.invert, self.stretch)
-        if f is None:
-            raise ProgramError(f"stretch={self.stretch} produce tiempos no enteros en ticks")
-        pitch = (lambda x: x) if self.scale is None else (lambda x: from_degree(x, self.scale))
-        return [(self.voice, self.t + o, pitch(self.p + s), d) for o, s, d in f]
-
-    def notes(self, shape):
-        edits = {i: (kind, val) for i, kind, val in self.var}
-        if any(not 1 <= i <= len(shape) for i in list(edits) + list(self.drop)):
-            raise ProgramError("índice de nota fuera del motivo")
-        out = []
-        for i, (v, t, p, d) in enumerate(self.slots(shape), 1):
-            if i in self.drop:
-                continue
-            kind, val = edits.get(i, (None, None))
-            if kind == "alt":
-                out.append((v, t, p + val, d))
-            elif kind == "len":
-                out.append((v, t, p, val))
-            elif kind == "split":
-                k = len(val)
-                if d % k:
-                    raise ProgramError(f"split: la duración no se divide en {k}")
-                out += [(v, t + j * d // k, p + off, d // k) for j, off in enumerate(val)]
-            else:
-                out.append((v, t, p, d))
-        return out
 
 
 def repair(slot, pool, free):
@@ -2609,7 +2568,7 @@ def repair(slot, pool, free):
             ids.append(i)
             offs.append(off)
         if len(ids) == k:
-            return "split", tuple(offs), ids
+            return "divide", tuple(offs), ids
     for i, q, e in here:
         if q == p and e != d:
             return "len", e, [i]
@@ -2649,7 +2608,7 @@ def pick_motif(shape, occs, st):
         if len(mine) < need:
             continue
         v, t, p = (int(x) for x in anchors[r])
-        play = Play_a(v, t, p, *tr)
+        play = Play(v, t, p, *tr)
         drop, var = [], []
         if missing:
             slots = play.slots(shape)
@@ -2683,7 +2642,7 @@ def figure_candidates(idx, piece, min_tnotes):
         for i, (v, t, p, d) in notes:
             cells[(v, t // size)].append((t % size, p, d, i))
             span[t // size].append(p)
-        chords = {c: label_chord_a(ps) for c, ps in span.items()}
+        chords = {c: label_chord(ps) for c, ps in span.items()}
         for (v, c), cell in cells.items():
             if len(cell) < min_tnotes:
                 continue
@@ -2691,10 +2650,11 @@ def figure_candidates(idx, piece, min_tnotes):
             pitches = sorted({x[1] for x in cell})
             if len(pitches) > 8:
                 continue
-            shape = tuple((o, pitches.index(p), d) for o, p, d, _ in cell)
+            shape = tuple((o, pitches.index(p) + 1, d) for o, p, d, _ in cell)
             root, kind = chords[c]
             ref = pitches[0]
-            fill = Fill(v, c * size, root, kind, ref, [pitch_pos(p, root, kind, ref) for p in pitches])
+            chord = NAMES[root] + kind
+            fill = Fill(v, c * size, chord, ref, [to_ladder(chord, p, ref) for p in pitches])
             figures[shape].append((fill, [x[3] for x in cell]))
     return figures
 
@@ -2712,7 +2672,7 @@ def pick_figure(shape, instances, st):
             total += gain
     if len(chosen) < 2:
         return 0, []
-    return total - cost.definition(shape), chosen
+    return total - cost.definition(shape, 1), chosen
 
 
 # ──────────────────────────────── sentencias ───────────────────────────────
@@ -2724,99 +2684,8 @@ class Stm:
         self.kind, self.a, self.name, self.notes, self.bits = kind, a, name, sorted(notes, key=lambda n: (n[1], n[0], n[2], n[3])), bits
 
 
-def fold_a(plays):
-    """Agrupa apariciones regulares: ('every'|'canon'|'phase'|'play', args)."""
-    stm, rest = [], []
-    plain = defaultdict(list)
-    for p in plays:
-        (rest if p.drop or p.var else plain[p.tr]).append(p)
-    for tr, group in plain.items():
-        runs, loose = [], []
-        by_voice = defaultdict(list)
-        for p in group:
-            by_voice[p.voice].append(p)
-        for seq in by_voice.values():
-            seq.sort(key=lambda p: (p.t, p.p))
-            used = [False] * len(seq)
-            for i, a in enumerate(seq):
-                if used[i]:
-                    continue
-                best = [i]
-                for j in range(i + 1, min(i + 40, len(seq))):
-                    per, step = seq[j].t - a.t, seq[j].p - a.p
-                    if used[j] or per <= 0:
-                        continue
-                    chain, nxt = [i, j], 2
-                    for k in range(j + 1, len(seq)):
-                        if not used[k] and seq[k].t == a.t + nxt * per and seq[k].p == a.p + nxt * step:
-                            chain.append(k)
-                            nxt += 1
-                    if len(chain) > len(best):
-                        best = chain
-                if len(best) >= 3:
-                    for k in best:
-                        used[k] = True
-                    runs.append(dict(voice=a.voice, t=a.t, p=a.p, period=seq[best[1]].t - a.t,
-                                     step=seq[best[1]].p - a.p, times=len(best), tr=tr))
-            loose += [p for k, p in enumerate(seq) if not used[k]]
-        groups = defaultdict(list)
-        for r in runs:
-            groups[(r["t"], r["times"], r["step"])].append(r)
-        for (t, times, step), rs in groups.items():
-            rs.sort(key=lambda r: r["voice"])
-            intervals = {rs[k]["p"] - rs[0]["p"] - k * (rs[1]["p"] - rs[0]["p"])
-                         for k in range(len(rs))} if len(rs) > 1 else set()
-            if (step == 0 and len(rs) > 1 and intervals == {0}
-                    and len({r["voice"] for r in rs}) == len(rs) and len({r["period"] for r in rs}) > 1):
-                stm.append(("phase", dict(t=t, p=rs[0]["p"], voices=[r["voice"] for r in rs],
-                                          periods=[r["period"] for r in rs], times=times,
-                                          interval=rs[1]["p"] - rs[0]["p"], tr=tr)))
-            else:
-                stm += [("every", r) for r in rs]
-        loose.sort(key=lambda p: (p.t, p.voice))
-        used = [False] * len(loose)
-        for i, a in enumerate(loose):
-            if used[i]:
-                continue
-            best = [i]
-            for j in range(i + 1, min(i + 30, len(loose))):
-                b = loose[j]
-                delay, itv = b.t - a.t, b.p - a.p
-                if used[j] or b.voice == a.voice:
-                    continue
-                chain, voices = [i, j], {a.voice, b.voice}
-                for k in range(j + 1, len(loose)):
-                    c, m = loose[k], len(chain)
-                    if (not used[k] and c.voice not in voices and c.t == a.t + m * delay
-                            and c.p == a.p + m * itv):
-                        chain.append(k)
-                        voices.add(c.voice)
-                if len(chain) > len(best):
-                    best = chain
-            if len(best) >= 3:
-                for k in best:
-                    used[k] = True
-                b = loose[best[1]]
-                stm.append(("canon", dict(t=a.t, p=a.p, voices=[loose[k].voice for k in best],
-                                          delay=b.t - a.t, interval=b.p - a.p, tr=tr)))
-        rest += [p for k, p in enumerate(loose) if not used[k]]
-    stm += [("play", dict(voice=p.voice, t=p.t, p=p.p, tr=p.tr, drop=p.drop, var=p.var)) for p in rest]
-    return stm
 
 
-def expand_a(kind, a):
-    """Sentencia -> lista de Play."""
-    r, i, s, sc = a["tr"]
-    if kind == "play":
-        return [Play_a(a["voice"], a["t"], a["p"], r, i, s, sc, a.get("drop", ()), a.get("var", ()))]
-    if kind == "every":
-        return [Play_a(a["voice"], a["t"] + k * a["period"], a["p"] + k * a["step"], r, i, s, sc)
-                for k in range(a["times"])]
-    if kind == "canon":
-        return [Play_a(v, a["t"] + k * a["delay"], a["p"] + k * a["interval"], r, i, s, sc)
-                for k, v in enumerate(a["voices"])]
-    return [Play_a(v, a["t"] + k * per, a["p"] + j * a["interval"], r, i, s, sc)
-            for j, (v, per) in enumerate(zip(a["voices"], a["periods"])) for k in range(a["times"])]
 
 
 def group_fills(name, shape, fills, cost):
@@ -2956,7 +2825,7 @@ ALL_OPS_a = ("stretch", "invert", "retro", "diatonic", "figure", "alter", "phras
 def induce_a(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=ALL_OPS_a, tol=0.75, window=200,
            min_phrase=MIN_PHRASE_a):
     """-> dict(defs, phrases, stms)."""
-    idx = Index_a(piece)
+    idx = Index(piece)
     cost = Cost(idx.pts)
     covered = np.zeros(len(idx.pts), dtype=bool)
     pool = defaultdict(list)
@@ -3032,7 +2901,7 @@ def induce_a(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=ALL_OPS_a, tol=
             n += 1
         if "diatonic" in ops:
             degrees = degree_candidates(cands, example, min_tnotes)
-            views = degree_views_a(piece, idx)
+            views = degree_views(piece, idx)
             for shape in sorted(degrees, key=lambda c: (-degrees[c] * (len(c) - 1), -len(c), c))[:2000]:
                 push(n, "degrees", shape, search_degrees(shape, views))
                 n += 1
@@ -3064,8 +2933,8 @@ def induce_a(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=ALL_OPS_a, tol=
         else:
             name = motif_name(nm)
             nm += 1
-            for k, a in fold_a(items):
-                notes = [x for p in expand_a(k, a) for x in p.notes(shape)]
+            for k, a in fold(items):
+                notes = [x for p in expand(k, a) for x in p.notes(shape)]
                 stms.append(Stm(k, a, name, notes, cost.statement(k, a, len(shape))))
         defs.append((kind, name, shape))
 
@@ -3084,10 +2953,10 @@ def induce_a(piece, min_notes=3, max_notes=64, min_tnotes=5, ops=ALL_OPS_a, tol=
                 break
             phrases += found
     stms.sort(key=lambda s: (s.notes[0][1], s.notes[0][0], s.notes[0][2]))
-    return dict(defs=defs, phrases=phrases, stms=stms)
+    return dict(defs=defs, phrases=phrases, stms=stms, cost=cost)
 
 
-def statement_text(s, q, vn):
+def statement_text(s, q, vn, tpb):
     a = s.a
     if s.kind == "note":
         v, t, p, d = s.notes[0]
@@ -3108,13 +2977,11 @@ def statement_text(s, q, vn):
         txt = f"{s.kind:<5} {s.name} {vn(a['voice'])} @{q(a['t'])} {ref}{flags}"
         if s.kind == "every":
             txt += f" period={q(a['period'])} times={a['times']}" + (f" step={a['step']}" if a["step"] else "")
-        by_kind = defaultdict(list)
         for i, kind, val in a.get("var", ()):
-            text = f"{val:+d}" if kind == "alt" else q(val) if kind == "len" else "/".join(map(str, val))
-            by_kind[kind].append(f"{i}:{text}")
-        txt += "".join(f" {k}={','.join(v)}" for k, v in by_kind.items())
-        if a.get("drop"):
-            txt += " drop=" + ",".join(map(str, a["drop"]))
+            kind, val = op_text(kind, val, tpb)
+            txt += f" {kind} {i}={val}"
+        for i in a.get("drop", ()):
+            txt += f" rest {i}=-"
         return txt
     head = f"{s.kind} {s.name} @{q(a['t'])} {ref}{flags} voices={','.join(vn(v) for v in a['voices'])}"
     if s.kind == "canon":
@@ -3126,7 +2993,7 @@ def to_program_a(piece, model, source=""):
     tpb, bar = piece.tpb, bar_ticks(piece)
     q = lambda ticks: str(Fraction(ticks, tpb))
     vn = lambda v: f"v{v + 1}"
-    lines = ["mprog 2", f"# generado por music_program2.py{' desde ' + source if source else ''}", f"tpb {tpb}"]
+    lines = ["mprog 3", f"# generado por music_program.py{' desde ' + source if source else ''}", f"tpb {tpb}"]
     lines += [f"voice {vn(i)} track={t} channel={c}" for i, (t, c) in enumerate(piece.voices)]
     words = {"motif": "motif  ", "degrees": "degrees", "figure": "figure "}
     lines.append("")
@@ -3134,7 +3001,7 @@ def to_program_a(piece, model, source=""):
         lines.append(f"{words[kind]} {name} = " + " ".join(f"{q(o)}:{s}:{q(d)}" for o, s, d in shape))
 
     def put(s, indent=""):
-        lines.append(f"{indent + statement_text(s, q, vn):<56} # c.{s.notes[0][1] // bar + 1}")
+        lines.append(f"{indent + statement_text(s, q, vn, tpb):<56} # c.{s.notes[0][1] // bar + 1}")
 
     for name, t0, p0, content in model["phrases"]:
         lines.append("")
@@ -3161,233 +3028,17 @@ def to_program_a(piece, model, source=""):
     return "\n".join(lines) + "\n"
 
 
-def parse_program_a(text):
-    """-> (Piece, estadísticas). El coste en bits se calcula aquí, igual para cualquier programa."""
-    tpb, voices, vmap, events, vels = None, [], {}, [], []
-    defs, phrases, top, body = {}, {}, [], None       # top/body: (tipo, args, notas, longitud)
-    total_notes = 0
-
-    def ticks(s):
-        if tpb is None:
-            raise ProgramError("falta la línea tpb antes de usar tiempos")
-        f = Fraction(s) * tpb
-        if f.denominator != 1 or f < 0:
-            raise ProgramError(f"tiempo {s} negativo o no representable con tpb={tpb}")
-        return int(f)
-
-    def voice(s):
-        if s not in vmap:
-            raise ProgramError(f"voz no declarada: {s}")
-        return vmap[s]
-
-    def definition(name, kind):
-        if name not in defs:
-            raise ProgramError(f"no definido: {name}")
-        if (defs[name][0] == "figure") != (kind == "figure"):
-            raise ProgramError(f"{name}: «fill/prog» son para figuras; play/every… para motivos")
-        return defs[name]
-
-    def emit(kind, a, notes):
-        nonlocal total_notes
-        total_notes += len(notes) if body is None else 0
-        if total_notes > 2_000_000:
-            raise ProgramError("el programa genera demasiadas notas")
-        (top if body is None else body[3]).append((kind, a, notes))
-
-    lines = text.splitlines()
-    if not lines or lines[0].split() not in (["mprog", "1"], ["mprog", "2"]):
-        raise ProgramError("no es un programa mprog")
-    for no, line in enumerate(lines[1:], 2):
-        try:
-            if line.startswith("event "):
-                _, ti, t, meta, js = line.split(" ", 4)
-                events.append((int(ti), ticks(t), json.loads(js), bool(int(meta))))
-                continue
-            tok = re.sub(r"(^|\s)#.*$", "", line).split()
-            if not tok:
-                continue
-            cmd = tok[0]
-            if cmd == "tpb":
-                tpb = int(tok[1])
-                if not 0 < tpb < 32768:
-                    raise ProgramError("tpb fuera de rango")
-            elif cmd == "voice":
-                kv = dict(x.split("=") for x in tok[2:])
-                tr, ch = int(kv["track"]), int(kv["channel"])
-                if not (0 <= tr < 1024 and 0 <= ch < 16):
-                    raise ProgramError("track/channel fuera de rango")
-                vmap[tok[1]] = len(voices)
-                voices.append((tr, ch))
-            elif cmd in ("motif", "degrees", "figure"):
-                shape = [(ticks(o), int(s), ticks(d)) for o, s, d in (x.split(":") for x in tok[3:])]
-                if tok[2] != "=" or not shape:
-                    raise ProgramError(f"se esperaba: {cmd} NOMBRE = a:s:d …")
-                if cmd == "figure" and {r for _, r, _ in shape} != set(range(1 + max(r for _, r, _ in shape))):
-                    raise ProgramError("figure: los órdenes deben ser 0..n-1")
-                defs[tok[1]] = (cmd, shape)
-            elif cmd == "vel":
-                for x in tok[1:]:
-                    v, _, n = x.partition("*")
-                    if int(n or 1) > 2_000_000:
-                        raise ProgramError("repetición de velocidad desmesurada")
-                    vels += [int(v)] * int(n or 1)
-            elif cmd == "note":
-                emit("note", None, [(voice(tok[1]), ticks(tok[2].lstrip("@")), parse_pitch(tok[3]), ticks(tok[4]))])
-            elif cmd in ("fill", "prog"):
-                _, shape = definition(tok[1], "figure")
-                v, t = voice(tok[2]), ticks(tok[3].lstrip("@"))
-                every, chords = 0, tok[4:]
-                if cmd == "prog":
-                    if not chords[0].startswith("every="):
-                        raise ProgramError("prog: falta every=")
-                    every, chords = ticks(chords[0][6:]), chords[1:]
-                elif len(chords) != 1:
-                    raise ProgramError("fill admite un solo acorde")
-                n = 1 + max(r for _, r, _ in shape)
-                fills = [Fill(v, t + k * every, *parse_chord_a(c, n)) for k, c in enumerate(chords)]
-                emit(cmd, fills, [x for f in fills for x in f.notes(shape)])
-            elif cmd in ("play", "every", "canon", "phase"):
-                kind_def, shape = definition(tok[1], "motif")
-                rest, a = tok[2:], {}
-                if cmd in ("play", "every"):
-                    a["voice"] = voice(rest.pop(0))
-                a["t"] = ticks(rest.pop(0).lstrip("@"))
-                a["p"] = parse_pitch(rest.pop(0))
-                retro, inv, scale, stretch = False, False, None, Fraction(1)
-                var, drop = [], ()
-                for x in rest:
-                    k, _, val = x.partition("=")
-                    if x == "retro":
-                        retro = True
-                    elif x == "invert":
-                        inv = True
-                    elif k == "scale":
-                        if val not in SCALES:
-                            raise ProgramError(f"escala desconocida: {val}")
-                        scale = val
-                    elif k == "stretch":
-                        stretch = Fraction(val)
-                        if stretch <= 0:
-                            raise ProgramError("stretch debe ser > 0")
-                    elif k == "drop" and cmd == "play":
-                        drop = tuple(int(i) for i in val.split(","))
-                    elif k in ("alt", "len", "split") and cmd == "play":
-                        for item in val.split(","):
-                            i, _, w = item.partition(":")
-                            w = (int(w) if k == "alt" else ticks(w) if k == "len"
-                                 else tuple(int(y) for y in w.split("/")))
-                            if k == "split" and not 2 <= len(w) <= 16:
-                                raise ProgramError("split: de 2 a 16 partes")
-                            var.append((int(i), k, w))
-                    elif k in ("times", "step", "interval"):
-                        a[k] = int(val)
-                    elif k in ("period", "delay"):
-                        a[k] = ticks(val)
-                    elif k == "periods":
-                        a[k] = [ticks(y) for y in val.split(",")]
-                    elif k == "voices":
-                        a[k] = [voice(y) for y in val.split(",")]
-                    else:
-                        raise ProgramError(f"argumento desconocido: {x}")
-                if (scale is not None) != (kind_def == "degrees"):
-                    raise ProgramError("scale= es obligatorio con «degrees» y no se admite con «motif»")
-                if scale is not None:
-                    degree = to_degree(a["p"], scale)
-                    if degree is None:
-                        raise ProgramError(f"{pname(a['p'])} no pertenece a la escala {scale}")
-                    a["p"] = degree
-                a.update(tr=(retro, inv, stretch, scale), var=tuple(var), drop=drop)
-                a.setdefault("step", 0)
-                a.setdefault("interval", 0)
-                if a.get("times", 0) > 100000:
-                    raise ProgramError("times demasiado grande")
-                if cmd == "phase" and len(a["periods"]) != len(a["voices"]):
-                    raise ProgramError("phase: un periodo por voz")
-                a["_len"] = len(shape)
-                emit(cmd, a, [x for p in expand_a(cmd, a) for x in p.notes(shape)])
-            elif cmd == "phrase":
-                if body is not None:
-                    raise ProgramError("las frases no se anidan en la definición (usa «use» dentro)")
-                body = (tok[1], ticks(tok[2].lstrip("@")), parse_pitch(tok[3]), [])
-            elif cmd == "end":
-                if body is None:
-                    raise ProgramError("«end» sin «phrase»")
-                phrases[body[0]] = body[1:]
-                body = None
-            elif cmd == "use":
-                if tok[1] not in phrases:
-                    raise ProgramError(f"frase no definida: {tok[1]}")
-                t0, p0, content = phrases[tok[1]]
-                dt, dp = ticks(tok[2].lstrip("@")) - t0, parse_pitch(tok[3]) - p0
-                without = ()
-                for x in tok[4:]:
-                    k, _, val = x.partition("=")
-                    if k != "without":
-                        raise ProgramError(f"argumento desconocido: {x}")
-                    without = tuple(int(i) for i in val.split(","))
-                if any(not 1 <= i <= len(content) for i in without):
-                    raise ProgramError("without: índice fuera de la frase")
-                size = sum(len(s[2]) for i, s in enumerate(content, 1) if i not in without)
-                if total_notes + size > 2_000_000:
-                    raise ProgramError("el programa genera demasiadas notas")
-                notes = [(v, t + dt, p + dp, d) for i, s in enumerate(content, 1) if i not in without
-                         for v, t, p, d in s[2]]
-                emit("use", dict(without=without, _len=len(content)), notes)
-            else:
-                raise ProgramError(f"sentencia desconocida: {cmd}")
-        except ProgramError as e:
-            raise ProgramError(f"línea {no}: {e}")
-        except (ValueError, KeyError, IndexError, ZeroDivisionError) as e:
-            raise ProgramError(f"línea {no}: sintaxis no válida ({type(e).__name__}: {e})")
-    if tpb is None:
-        raise ProgramError("falta la línea tpb")
-    if body is not None:
-        raise ProgramError(f"la frase {body[0]} no tiene «end»")
-
-    notes = [n for _, _, ns in top for n in ns]
-    bad = [n for n in notes if not (0 <= n[2] < 128 and n[1] >= 0 and n[3] >= 0)]
-    if bad:
-        raise ProgramError(f"{len(bad)} notas fuera del rango MIDI (p. ej. altura {bad[0][2]})")
-    order = sorted(range(len(notes)), key=lambda i: notes[i])
-    if len(vels) != len(notes):
-        common = Counter(vels).most_common(1)[0][0] if vels else 80
-        if vels:
-            print(f"aviso: el programa genera {len(notes)} notas y hay {len(vels)} velocidades; "
-                  f"se usa {common} en todas", file=sys.stderr)
-        vels = [common] * len(notes)
-    if any(not 1 <= v <= 127 for v in vels):
-        raise ProgramError("velocidad fuera de 1..127")
-    full = [None] * len(notes)
-    for vel, i in zip(vels, order):
-        full[i] = notes[i] + (vel,)
-
-    cost = Cost(notes) if notes else None
-    bits, statements = 0.0, Counter()
-    if cost:
-        bits = sum(cost.definition(shape) for _, shape in defs.values())
-
-        def price(kind, a, ns):
-            if kind == "note":
-                return cost.literal
-            if kind == "fill":
-                return cost.head + cost.chord(a[0])
-            if kind == "prog":
-                return cost.head + cost.T + sum(cost.chord(f) for f in a)
-            if kind == "use":
-                return cost.use(a["without"], a["_len"])
-            return cost.statement(kind, a, a["_len"])
-
-        for kind, a, ns in top + [s for _, _, content in phrases.values() for s in content]:
-            bits += price(kind, a, ns)
-            statements[kind] += 1
-        bits += 2 * cost.KIND * len(phrases)
-    stats = dict(notes=len(notes), statements=dict(statements), phrases=len(phrases),
-                 definitions=dict(Counter(k for k, _ in defs.values())),
-                 bits_program=round(bits), bits_literal=round(cost.literal * len(notes)) if cost else 0,
-                 ratio=round(cost.literal * len(notes) / bits, 3) if bits else 1.0,
-                 literal_notes=sum(k == "note" for k, _, _ in top)
-                 + sum(k == "note" for c in phrases.values() for k, _, _ in c[2]))
-    return Piece(tpb, voices, full, events), stats
+def model_stats(piece, model):
+    """Tamaño del programa del motor «acordes» en sus bits (código de Elias)."""
+    cost = model["cost"]
+    stms = model["stms"] + [s for _, _, _, content in model["phrases"] for s in content]
+    bits = sum(cost.definition(shape, 1 if kind == "figure" else 0) for kind, _, shape in model["defs"])
+    bits += sum(s.bits for s in stms) + 2 * cost.KIND * len(model["phrases"])
+    literal = cost.literal * len(piece.notes)
+    return dict(notes=len(piece.notes), statements=dict(Counter(s.kind for s in stms)),
+                phrases=len(model["phrases"]), definitions=dict(Counter(k for k, _, _ in model["defs"])),
+                bits_program=round(bits), bits_literal=round(literal),
+                ratio=round(literal / bits, 3) if bits else 1.0)
 
 
 # ─────────────────────────────── alto nivel ────────────────────────────────
@@ -3412,7 +3063,8 @@ def compress_a(piece, source="", **kw):
     """-> (texto, estadísticas, modelo). Lanza ProgramError si la ida y vuelta no es exacta."""
     model = induce_a(piece, **kw)
     text = to_program_a(piece, model, source)
-    back, stats = parse_program_a(text)
+    back, _ = parse_program(text)
+    stats = model_stats(piece, model)
     if back.keys() != piece.keys():
         miss, extra = piece.keys() - back.keys(), back.keys() - piece.keys()
         raise ProgramError(f"fallo interno de ida y vuelta: faltan {sum(miss.values())}, "
@@ -3450,10 +3102,10 @@ def variations_a(piece, model):
                 continue
             if kind == "figure":
                 for f in (s.a if s.kind == "prog" else [s.a]):
-                    rows.append(dict(t=f.t, voice=f.voice + 1, chord=f"{NAMES[f.root]}{f.kind}",
+                    rows.append(dict(t=f.t, voice=f.voice + 1, chord=f.chord,
                                      bass=pname(f.ref), positions=[list(x) for x in f.positions]))
             else:
-                for p in expand_a(s.kind, s.a):
+                for p in expand(s.kind, s.a):
                     row = dict(t=p.t, voice=p.voice + 1,
                                pitch=p.p if p.scale is None else from_degree(p.p, p.scale))
                     changes = {k: v for k, v in (("retro", p.retro), ("invert", p.invert),
@@ -3500,17 +3152,6 @@ def describe_a(kind, row):
     return "  ".join(bits)
 
 
-def shuffled_a(piece, seed=1):
-    """Misma obra (ritmo, voces, alturas disponibles) con el orden de las alturas al azar."""
-    rng = random.Random(seed)
-    by_voice = defaultdict(list)
-    for n in piece.notes:
-        by_voice[n[0]].append(n[2])
-    for pitches in by_voice.values():
-        rng.shuffle(pitches)
-    it = {v: iter(x) for v, x in by_voice.items()}
-    return Piece(piece.tpb, piece.voices, [(v, t, next(it[v]), d, vel) for v, t, _, d, vel in piece.notes],
-                 piece.events)
 
 
 # ──────────────────────────────── selftest ─────────────────────────────────
@@ -3530,7 +3171,7 @@ def selftest_a():
         with tempfile.TemporaryDirectory() as tmp:
             m1, m2 = os.path.join(tmp, "a.mid"), os.path.join(tmp, "b.mid")
             write_midi(piece, m1)
-            write_midi(parse_program_a(text)[0], m2)
+            write_midi(parse_program(text)[0], m2)
             exact = read_midi(m1).keys() == piece.keys() == read_midi(m2).keys()
         ok = exact and expect(text, stats)
         variations_a(piece, model)
@@ -3557,7 +3198,7 @@ def selftest_a():
     results = [
         check("figura y armonía", prelude, one, lambda x, s: "figure  F1" in x and s["literal_notes"] == 0),
         check("alteración y disminución", varied + third, one,
-              lambda x, s: "alt=" in x and "split=1:0/2" in x and s["literal_notes"] == 0,
+              lambda x, s: " alt " in x and "divide 1=0c,+2c" in x and s["literal_notes"] == 0,
               ops=("stretch", "invert", "retro", "alter")),   # sin grados: daría otra lectura válida
         check("jerarquía: frase repetida y transportada", form, one,
               lambda x, s: x.count("\nuse ") >= 3 and "phrase P1" in x, max_notes=4, min_phrase=2),
@@ -3579,10 +3220,10 @@ def selftest_a():
                for o, p in ((0, 36), (T // 2, 42), (3 * T // 4, 38))] + [(0, 0, 36, T // 4, 100)],
               [(1, DRUM)], lambda x, s: " invert" not in x and s["literal_notes"] >= 1),
     ]
-    piece, _ = parse_program_a(
-        "mprog 2\ntpb 480\nvoice v1 track=0 channel=0\nfigure F = 0:0:1 1:1:1 2:2:1\n"
-        "phrase P @0 C4\n  fill F v1 @0 C/C4\nend\nuse P @0 C4\nuse P @3 D4\n"
-        "prog F v1 @6 every=3 Am/A3 G7/B3{0,1,3+1}\n")
+    piece, _ = parse_program(
+        "mprog 3\ntpb 480\nvoice v1 track=0 channel=0\nfigure F = 0:1:1 1:2:1 2:3:1\n"
+        "phrase P @0 C4\n  fill F v1 @0 C^C4\nend\nuse P @0 C4\nuse P @3 D4\n"
+        "prog F v1 @6 every=3 Am^A3 G7^B3{1,2,4~+1}\n")
     got = [n[2] for n in sorted(piece.notes, key=lambda n: n[1])]
     hand = got == [60, 64, 67, 62, 66, 69, 57, 60, 64, 59, 62, 68]
     print(f"{'ok ' if hand else 'FALLO'} programa escrito a mano" + ("" if hand else f" {got}"))
@@ -3597,7 +3238,7 @@ ANY_OPS = tuple(dict.fromkeys(ALL_OPS + ALL_OPS_a))
 
 
 def neutral_bits(text):
-    """Vara común para comparar programas de los dos lenguajes (ni sus bits propios son
+    """Vara común para comparar los programas de los dos motores (sus bits propios no son
     comparables entre sí): modelo adaptativo de orden 1 sobre los tokens, sin vel,
     event, cabecera ni comentarios. Es una heurística, no un tamaño absoluto."""
     seen, total, bits, prev = Counter(), Counter(), 0.0, ""
@@ -3615,12 +3256,6 @@ def neutral_bits(text):
             if not tok.isdigit():
                 prev = tok
     return bits
-
-
-def parse_program(text):
-    """Elige el intérprete por la cabecera: «mprog 1» (figuras) o «mprog 2» (acordes)."""
-    head = text.split("\n", 1)[0].split()
-    return (parse_program_a if head == ["mprog", "2"] else parse_program_f)(text)
 
 
 def compress(piece, source="", engine="auto", ops=ANY_OPS, tol=None, min_phrase=MIN_PHRASE_a,
@@ -3722,8 +3357,8 @@ def cmd_report(a):
         print("\nforma\n" + "\n".join(s["form"]))
     if a.control:
         _, c, _ = compress(shuffled(piece), **{**args, "engine": extra["engine"]})
-        s["control_ratio"] = c["ratio"]
         key = "bits_ratio" if extra["engine"] == "figuras" else "ratio"
+        s["control_ratio"] = c[key]
         print(f"\ncontrol (mismas notas con las alturas barajadas por voz): ×{c[key]:.2f} "
               f"frente a ×{s[key]:.2f} de la obra")
     if a.json:
